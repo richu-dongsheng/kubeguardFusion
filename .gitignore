@@ -1,0 +1,37 @@
+# Runtime data
+var/*
+!var/.gitkeep
+
+# Local configuration / secrets
+configs/local/
+.env
+.env.*
+!.env.example
+
+# Kubernetes credentials
+*kubeconfig*
+.kube/
+
+# Private keys
+*.key
+
+# Go
+*.exe
+*.test
+*.out
+
+# Frontend
+web/node_modules/
+web/dist/
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
