@@ -1,0 +1,424 @@
+// Package kubernetes implements the platform's Kubernetes read plane with
+// client-go.
+//
+// Boundary rule (TASK-M1-001, 05 §9, §48): this adapter imports client-go, and
+// nothing else in the platform does. It implements
+// internal/foundation/cluster.Reader and returns only platform snapshot types, so
+// no k8s.io/api or *kubernetes.Clientset type crosses the package boundary.
+//
+// M1-001 scope is deliberately read-only:
+//
+//   - no create/update/patch/delete call exists in this package;
+//   - no kubectl subprocess is used;
+//   - the write plane is a separate credential and a separate future adapter.
+package kubernetes
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/cluster"
+)
+
+// Options configures the read-plane adapter.
+type Options struct {
+	// Cluster is the platform-configured logical cluster identifier recorded on
+	// every snapshot. When empty, the kubeconfig context name is used.
+	Cluster string
+
+	// KubeconfigPath is the kubeconfig file to use. Empty means: use
+	// rest.InClusterConfig() when running inside a cluster, otherwise fall back
+	// to the standard kubeconfig discovery rules.
+	KubeconfigPath string
+
+	// Context selects a kubeconfig context. Empty means the current context.
+	Context string
+
+	// Timeout bounds a single API call.
+	Timeout time.Duration
+
+	// QPS / Burst bound client-side throttling. The competition platform is
+	// single-node and mostly reads on demand, so modest values avoid hammering
+	// the lab API server.
+	QPS   float32
+	Burst int
+}
+
+const (
+	defaultTimeout = 10 * time.Second
+	defaultQPS     = 5
+	defaultBurst   = 10
+)
+
+// Reader is the client-go implementation of cluster.Reader.
+//
+// It exposes no client-go type: the underlying clientset is unexported.
+type Reader struct {
+	clientset kubernetes.Interface
+	cluster   string
+	timeout   time.Duration
+}
+
+// Compile-time proof that the adapter satisfies the foundation port.
+var _ cluster.Reader = (*Reader)(nil)
+
+// Open builds a read-plane reader.
+//
+// Construction errors are explicit and never echo credential material:
+// kubeconfig parsing failures are replaced with a generic message because
+// client-go errors can embed file paths and credential fragments.
+func Open(opts Options) (*Reader, error) {
+	cfg, err := buildConfig(opts)
+	if err != nil {
+		return nil, err
+	}
+
+	clientset, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("kubernetes: build clientset: %w", err)
+	}
+
+	name := strings.TrimSpace(opts.Cluster)
+	if name == "" {
+		name = strings.TrimSpace(opts.Context)
+	}
+	if name == "" {
+		name = "default"
+	}
+
+	return &Reader{
+		clientset: clientset,
+		cluster:   name,
+		timeout:   resolveTimeout(opts.Timeout),
+	}, nil
+}
+
+// NewReaderWithClientset builds a reader around a caller-supplied clientset.
+//
+// It exists so tests can inject a fake clientset, and so future in-cluster wiring
+// can reuse an existing client. Application code should call Open instead.
+func NewReaderWithClientset(clientset kubernetes.Interface, clusterName string, timeout time.Duration) (*Reader, error) {
+	if clientset == nil {
+		return nil, errors.New("kubernetes: clientset must not be nil")
+	}
+	name := strings.TrimSpace(clusterName)
+	if name == "" {
+		name = "default"
+	}
+	return &Reader{clientset: clientset, cluster: name, timeout: resolveTimeout(timeout)}, nil
+}
+
+// buildConfig assembles the client-go REST configuration.
+func buildConfig(opts Options) (*rest.Config, error) {
+	// Prefer the explicitly configured kubeconfig. rest.InClusterConfig is only
+	// attempted when no kubeconfig path is given, because the competition
+	// architecture is out-of-cluster (04 §2).
+	if strings.TrimSpace(opts.KubeconfigPath) != "" {
+		rules := clientcmd.NewDefaultClientConfigLoadingRules()
+		rules.ExplicitPath = opts.KubeconfigPath
+
+		overrides := &clientcmd.ConfigOverrides{}
+		if strings.TrimSpace(opts.Context) != "" {
+			overrides.CurrentContext = opts.Context
+		}
+
+		cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(rules, overrides).ClientConfig()
+		if err != nil {
+			return nil, errors.New("kubernetes: load kubeconfig failed: check cluster.read_kubeconfig_path and cluster.context")
+		}
+		return applyLimits(cfg, opts), nil
+	}
+
+	if cfg, err := rest.InClusterConfig(); err == nil {
+		return applyLimits(cfg, opts), nil
+	}
+
+	// Fall back to the standard discovery rules (KUBECONFIG env var, then
+	// ~/.kube/config) so local development works without extra configuration.
+	cfg, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+		clientcmd.NewDefaultClientConfigLoadingRules(),
+		&clientcmd.ConfigOverrides{},
+	).ClientConfig()
+	if err != nil {
+		return nil, errors.New("kubernetes: no usable kubeconfig found: set cluster.read_kubeconfig_path")
+	}
+	return applyLimits(cfg, opts), nil
+}
+
+// applyLimits applies the platform's client-side throttling and timeout defaults.
+func applyLimits(cfg *rest.Config, opts Options) *rest.Config {
+	if cfg == nil {
+		return cfg
+	}
+	cfg.QPS = resolveQPS(opts.QPS)
+	cfg.Burst = resolveBurst(opts.Burst)
+	// A per-request timeout keeps a hung API server from stalling an analysis run.
+	cfg.Timeout = resolveTimeout(opts.Timeout)
+	return cfg
+}
+
+func resolveTimeout(d time.Duration) time.Duration {
+	if d <= 0 {
+		return defaultTimeout
+	}
+	return d
+}
+
+func resolveQPS(q float32) float32 {
+	if q <= 0 {
+		return defaultQPS
+	}
+	return q
+}
+
+func resolveBurst(b int) int {
+	if b <= 0 {
+		return defaultBurst
+	}
+	return b
+}
+
+// ClusterName returns the logical cluster identifier.
+func (r *Reader) Cluster() string {
+	if r == nil {
+		return ""
+	}
+	return r.cluster
+}
+
+// Health probes connectivity and reports server version.
+//
+// It never returns an error for an unreachable cluster: the result carries the
+// status and a non-sensitive error summary instead, so callers can record
+// SourceHealth without branching on error types. Classifying the failure matters
+// because "we cannot see the cluster" must never be reported as "clean"
+// (03 §3, §40).
+func (r *Reader) Health(ctx context.Context) cluster.ClusterInfo {
+	started := time.Now()
+
+	info := cluster.ClusterInfo{
+		Cluster:   r.Cluster(),
+		Status:    cluster.ConnectivityUnknown,
+		CheckedAt: started.UTC(),
+	}
+
+	if r == nil || r.clientset == nil {
+		info.Error = "read plane is not initialized"
+		info.LatencyMS = time.Since(started).Milliseconds()
+		return info
+	}
+
+	// 注意：k8s.io/client-go v0.35.x 的 discovery.DiscoveryInterface 没有
+	// ServerVersionWithContext，只有 ServerVersion()。
+	// 调用超时由 rest.Config.Timeout（见 applyLimits）保证，
+	// 因此这里不需要额外包一层 context 超时。
+	version, err := r.clientset.Discovery().ServerVersion()
+	info.LatencyMS = time.Since(started).Milliseconds()
+	if err != nil {
+		info.Error = classifyError(err).Error()
+		return info
+	}
+
+	info.Status = cluster.ConnectivityReachable
+	info.GitVersion = version.GitVersion
+	info.ServerVersion = strings.TrimPrefix(version.String(), "v")
+	return info
+}
+
+// GetServerVersion reports the API server version string.
+func (r *Reader) GetServerVersion(ctx context.Context) (string, error) {
+	if r == nil || r.clientset == nil {
+		return "", errors.New("kubernetes: read plane is not initialized")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("kubernetes: get server version: %w", err)
+	}
+
+	// 同上：超时由 rest.Config.Timeout 保证。
+	version, err := r.clientset.Discovery().ServerVersion()
+	if err != nil {
+		return "", fmt.Errorf("kubernetes: get server version: %w", classifyError(err))
+	}
+	return version.GitVersion, nil
+}
+
+// ListNamespaces lists namespaces, used for smoke validation.
+func (r *Reader) ListNamespaces(ctx context.Context, opts cluster.ListOptions) (cluster.ListResult[cluster.NamespaceSnapshot], error) {
+	var out cluster.ListResult[cluster.NamespaceSnapshot]
+
+	if r == nil || r.clientset == nil {
+		return out, errors.New("kubernetes: read plane is not initialized")
+	}
+	callCtx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	list, err := r.clientset.CoreV1().Namespaces().List(callCtx, metav1.ListOptions{
+		LabelSelector: opts.LabelSelector,
+		Limit:         int64(opts.Limit),
+		Continue:      opts.Continue,
+	})
+	if err != nil {
+		return out, fmt.Errorf("kubernetes: list namespaces: %w", classifyError(err))
+	}
+
+	out.Continue = list.Continue
+	out.RemainingItemCount = list.RemainingItemCount
+	out.Items = make([]cluster.NamespaceSnapshot, 0, len(list.Items))
+	for i := range list.Items {
+		out.Items = append(out.Items, r.toNamespaceSnapshot(&list.Items[i]))
+	}
+	return out, nil
+}
+
+// ListWorkloads lists Deployments.
+//
+// M1 scope covers Deployment only. StatefulSet and DaemonSet are deliberately not
+// read yet: the roadmap adds Workload kinds later, and reading them now would
+// imply resolver behaviour nobody has asked for.
+func (r *Reader) ListWorkloads(ctx context.Context, opts cluster.ListOptions) (cluster.ListResult[cluster.WorkloadSnapshot], error) {
+	var out cluster.ListResult[cluster.WorkloadSnapshot]
+
+	if r == nil || r.clientset == nil {
+		return out, errors.New("kubernetes: read plane is not initialized")
+	}
+	namespace := strings.TrimSpace(opts.Namespace)
+	if namespace == "" {
+		namespace = metav1.NamespaceAll
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	list, err := r.clientset.AppsV1().Deployments(namespace).List(callCtx, metav1.ListOptions{
+		LabelSelector: opts.LabelSelector,
+		Limit:         int64(opts.Limit),
+		Continue:      opts.Continue,
+	})
+	if err != nil {
+		return out, fmt.Errorf("kubernetes: list deployments: %w", classifyError(err))
+	}
+
+	out.Continue = list.Continue
+	out.RemainingItemCount = list.RemainingItemCount
+	out.Items = make([]cluster.WorkloadSnapshot, 0, len(list.Items))
+	for i := range list.Items {
+		out.Items = append(out.Items, r.toWorkloadSnapshot(&list.Items[i]))
+	}
+	return out, nil
+}
+
+// ListReplicaSets lists ReplicaSets.
+//
+// 仍然只读：ReplicaSet 只用于 OwnerReference 解析（Pod → ReplicaSet → Deployment），
+// 读取它不代表可以修改它。
+func (r *Reader) ListReplicaSets(ctx context.Context, opts cluster.ListOptions) (cluster.ListResult[cluster.ReplicaSetSnapshot], error) {
+	var out cluster.ListResult[cluster.ReplicaSetSnapshot]
+
+	if r == nil || r.clientset == nil {
+		return out, errors.New("kubernetes: read plane is not initialized")
+	}
+	namespace := strings.TrimSpace(opts.Namespace)
+	if namespace == "" {
+		namespace = metav1.NamespaceAll
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	list, err := r.clientset.AppsV1().ReplicaSets(namespace).List(callCtx, metav1.ListOptions{
+		LabelSelector: opts.LabelSelector,
+		Limit:         int64(opts.Limit),
+		Continue:      opts.Continue,
+	})
+	if err != nil {
+		return out, fmt.Errorf("kubernetes: list replicasets: %w", classifyError(err))
+	}
+
+	out.Continue = list.Continue
+	out.RemainingItemCount = list.RemainingItemCount
+	out.Items = make([]cluster.ReplicaSetSnapshot, 0, len(list.Items))
+	for i := range list.Items {
+		out.Items = append(out.Items, r.toReplicaSetSnapshot(&list.Items[i]))
+	}
+	return out, nil
+}
+
+// ListPods lists pods.
+func (r *Reader) ListPods(ctx context.Context, opts cluster.ListOptions) (cluster.ListResult[cluster.PodSnapshot], error) {
+	var out cluster.ListResult[cluster.PodSnapshot]
+
+	if r == nil || r.clientset == nil {
+		return out, errors.New("kubernetes: read plane is not initialized")
+	}
+	namespace := strings.TrimSpace(opts.Namespace)
+	if namespace == "" {
+		namespace = metav1.NamespaceAll
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	list, err := r.clientset.CoreV1().Pods(namespace).List(callCtx, metav1.ListOptions{
+		LabelSelector: opts.LabelSelector,
+		Limit:         int64(opts.Limit),
+		Continue:      opts.Continue,
+	})
+	if err != nil {
+		return out, fmt.Errorf("kubernetes: list pods: %w", classifyError(err))
+	}
+
+	out.Continue = list.Continue
+	out.RemainingItemCount = list.RemainingItemCount
+	out.Items = make([]cluster.PodSnapshot, 0, len(list.Items))
+	for i := range list.Items {
+		out.Items = append(out.Items, r.toPodSnapshot(&list.Items[i]))
+	}
+	return out, nil
+}
+
+// classifyError maps a client-go error onto a cluster sentinel error.
+//
+// The message never includes the raw client-go text, because that text can embed
+// request URLs, header fragments or credential material.
+//
+// A string fallback is used in addition to the API-machinery helpers, because a
+// transport or proxy layer can surface an authorization failure as a plain error
+// rather than a StatusError. Classifying that as "unreachable" would be a
+// semantic mistake: a permissions problem must be visible as a permissions
+// problem, not as a blind spot (03 §40).
+func classifyError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case apierrors.IsForbidden(err), apierrors.IsUnauthorized(err), mentionsAny(err, "forbidden", "unauthorized", "cannot list resource", "cannot get resource"):
+		return fmt.Errorf("%w: the read credential lacks the required permission", cluster.ErrForbidden)
+	case apierrors.IsNotFound(err), mentionsAny(err, "not found"):
+		return fmt.Errorf("%w: object does not exist", cluster.ErrNotFound)
+	case apierrors.IsTimeout(err), apierrors.IsServerTimeout(err), apierrors.IsTooManyRequests(err),
+		mentionsAny(err, "timeout", "timed out", "deadline exceeded", "connection refused", "no such host"):
+		return fmt.Errorf("%w: the API server did not respond in time", cluster.ErrUnreachable)
+	default:
+		return fmt.Errorf("%w: request to the Kubernetes API failed", cluster.ErrUnreachable)
+	}
+}
+
+// mentionsAny reports whether the lower-cased error text contains any needle.
+func mentionsAny(err error, needles ...string) bool {
+	msg := strings.ToLower(err.Error())
+	for _, needle := range needles {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}

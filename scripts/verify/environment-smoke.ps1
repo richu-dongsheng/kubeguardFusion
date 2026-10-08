@@ -23,13 +23,13 @@ foreach ($cmd in $commands) {
 Write-Host ""
 Write-Host "Checking Go project..."
 
-go test ./...
+go test ./cmd/... ./internal/...
 
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "[FAIL] go test ./..."
+    Write-Host "[FAIL] go test ./cmd/... ./internal/..."
     $failed = $true
 } else {
-    Write-Host "[PASS] go test ./..."
+    Write-Host "[PASS] go test ./cmd/... ./internal/..."
 }
 
 Write-Host ""

@@ -721,6 +721,32 @@ cluster_context_summary
 last_updated_at
 ```
 
+**可空风险字段（TASK-M1-004 补充）**：
+
+当 Q5 尚未生成权威 `RiskDecision` 时，`unified_risk_level`、`priority_score`、
+`confidence`、`decision_state` **允许 absent / null**（序列化时既不出现，也不写成空串）。
+
+语义：
+
+```text
+absent / null
+=
+尚未产生权威风险结论
+```
+
+它**绝不等价于**：
+
+```text
+LOW
+NORMAL
+SAFE
+UNKNOWN enum
+空字符串 pseudo-enum
+```
+
+即：不存在风险字段值只能被表述为“尚无结论”，不得被渲染、聚合或解释为“安全”。
+`RiskLevel` / `Confidence` / `DecisionState` 的 canonical enum 取值集合**不做任何修改**。
+
 它只聚合 Finding、AttackPath、RuntimeIncident、RiskDecision、ResponseAction，不重新计算风险。
 
 ---

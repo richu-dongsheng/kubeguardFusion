@@ -1,0 +1,31 @@
+server:
+  host: "127.0.0.1"
+  port: 8080
+
+# 路径语义（TASK-M1-004 冻结）：
+#   本文件中的相对路径一律相对于**本配置文件所在目录**解析，
+#   而不是相对于 Go Server 的进程工作目录。
+#   因此无论从哪里启动，下面这些路径的结果都一致。
+storage:
+  sqlite_path: "../var/kubeguard-fusion.db"
+  evidence_dir: "../var/evidence"
+
+cluster:
+  # Local secrets belong in configs/local/, not here.
+  #
+  # read_kubeconfig_path 指向本机 kubeconfig 文件**路径**（不是内容）。
+  # 留空表示不启用 Kubernetes Read Plane，服务器仍可以启动（degraded）。
+  #
+  # 相对路径示例：本文件放在 configs/local/app.yaml 时，
+  #   read_kubeconfig_path: "./kubeconfig-readonly.yaml"
+  # 解析为 configs/local/kubeconfig-readonly.yaml。
+  read_kubeconfig_path: ""
+  # write_kubeconfig_path 保留给未来的 Write Plane，本阶段不启用。
+  write_kubeconfig_path: ""
+  # context 选择 kubeconfig 中的 context；留空表示使用当前 context。
+  context: ""
+
+evidence_store:
+  # 单个原始证据文件的大小上限（字节），默认 67108864 = 64 MiB。
+  # 这是防御性上限：原始 Trivy/KubeGuard/Falco 输出不应无界写入磁盘。
+  max_bytes: 67108864

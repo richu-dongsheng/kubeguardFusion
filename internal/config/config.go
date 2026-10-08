@@ -1,0 +1,385 @@
+// Package config loads the minimal KubeGuard Fusion application configuration.
+//
+// Scope for TASK-M1-001: server, storage (SQLite metadata + evidence store),
+// the Kubernetes read plane and the evidence store limits. Configuration for
+// modules that do not exist yet is deliberately NOT modelled, so the loader
+// cannot drift ahead of the implementation.
+//
+// Secret handling rules (agent.md §14, 05 §37, TASK-M1-001 security section):
+//
+//   - kubeconfig *paths* are configuration, kubeconfig *contents* are never
+//     read, logged, returned or persisted by this package;
+//   - no credential material, bearer token, client certificate, private key or
+//     API key may appear in a Config value or in an error message;
+//   - errors reference field names, never values, for anything credential-like.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Defaults are the built-in local-development defaults. They mirror
+// configs/app.example.yaml.
+const (
+	DefaultServerHost = "127.0.0.1"
+	DefaultServerPort = 8080
+
+	DefaultSQLitePath  = "./var/kubeguard-fusion.db"
+	DefaultEvidenceDir = "./var/evidence"
+
+	// DefaultEvidenceMaxBytes bounds a single raw artifact. Raw tool output can
+	// be large, but unbounded writes into the evidence store are a denial-of-
+	// service risk for a competition box.
+	DefaultEvidenceMaxBytes int64 = 64 << 20 // 64 MiB
+)
+
+// Config is the root application configuration.
+type Config struct {
+	Server        ServerConfig        `yaml:"server"`
+	Storage       StorageConfig       `yaml:"storage"`
+	Cluster       ClusterConfig       `yaml:"cluster"`
+	EvidenceStore EvidenceStoreConfig `yaml:"evidence_store"`
+
+	// sourcePath is the file this configuration was loaded from, if any. It is
+	// unexported so it is never serialized back out.
+	sourcePath string
+
+	// baseDir 是解析相对路径的基准目录。
+	//
+	// 加载配置文件时它等于**配置文件所在目录**，这正是冻结的语义：
+	// 配置里的相对路径相对于配置文件自身，而不是进程工作目录。
+	baseDir string
+}
+
+// ServerConfig configures the HTTP transport.
+type ServerConfig struct {
+	Host string `yaml:"host"`
+	Port Port   `yaml:"port"`
+}
+
+// Addr renders the listen address.
+func (s ServerConfig) Addr() string {
+	return net.JoinHostPort(s.Host, strconv.Itoa(int(s.Port)))
+}
+
+// StorageConfig configures platform persistence.
+//
+// SQLite holds queryable canonical metadata and state. Raw artifacts live in the
+// filesystem evidence store and are linked by raw_ref (05 §28).
+type StorageConfig struct {
+	SQLitePath  string `yaml:"sqlite_path"`
+	EvidenceDir string `yaml:"evidence_dir"`
+}
+
+// ClusterConfig configures the Kubernetes access planes.
+//
+// The competition architecture is out-of-cluster: kubeconfig -> client-go ->
+// Kubernetes API. Read and write credentials are configured separately and
+// M1-001 only implements the read plane (05 §37).
+type ClusterConfig struct {
+	// ReadKubeconfigPath is the kubeconfig used for all read-only analysis.
+	ReadKubeconfigPath string `yaml:"read_kubeconfig_path"`
+	// WriteKubeconfigPath is reserved for the future write plane. It is parsed
+	// so the configuration contract stays stable, but nothing in M1-001 uses it.
+	WriteKubeconfigPath string `yaml:"write_kubeconfig_path"`
+	// Context selects the kubeconfig context. Empty means "current context".
+	Context string `yaml:"context"`
+}
+
+// ReadPlaneConfigured reports whether read-plane access is configured at all.
+// It deliberately does not reveal the path value.
+func (c ClusterConfig) ReadPlaneConfigured() bool {
+	return strings.TrimSpace(c.ReadKubeconfigPath) != ""
+}
+
+// EvidenceStoreConfig bounds the generic filesystem evidence store.
+type EvidenceStoreConfig struct {
+	// MaxBytes is the largest single artifact accepted by the store. Zero means
+	// "use DefaultEvidenceMaxBytes".
+	MaxBytes int64 `yaml:"max_bytes"`
+}
+
+// Port accepts either a YAML integer (port: 8080) or a quoted string
+// (port: "8080"), so a copied example file cannot fail to parse.
+type Port int
+
+// UnmarshalYAML implements yaml.Unmarshaler for Port.
+func (p *Port) UnmarshalYAML(value *yaml.Node) error {
+	var asInt int
+	if err := value.Decode(&asInt); err == nil {
+		*p = Port(asInt)
+		return nil
+	}
+
+	var asString string
+	if err := value.Decode(&asString); err != nil {
+		return fmt.Errorf("config: server.port must be an integer or numeric string")
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(asString))
+	if err != nil {
+		return fmt.Errorf("config: server.port must be numeric")
+	}
+	*p = Port(n)
+	return nil
+}
+
+// Default returns the built-in defaults. Paths stay exactly as written so the
+// caller decides how to resolve them.
+func Default() Config {
+	return Config{
+		Server: ServerConfig{
+			Host: DefaultServerHost,
+			Port: DefaultServerPort,
+		},
+		Storage: StorageConfig{
+			SQLitePath:  DefaultSQLitePath,
+			EvidenceDir: DefaultEvidenceDir,
+		},
+		Cluster: ClusterConfig{},
+		EvidenceStore: EvidenceStoreConfig{
+			MaxBytes: DefaultEvidenceMaxBytes,
+		},
+	}
+}
+
+// Load reads configuration from path.
+//
+// The file is decoded with strict, case-sensitive field matching so that a
+// typo or a stale key is reported instead of silently ignored (01 §16 rule 4
+// forbids silently changing meaning).
+func Load(path string) (Config, error) {
+	cfg := Default()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("config: read file: %w", err)
+	}
+
+	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		// yaml reports unknown keys and type mismatches; it never echoes file
+		// contents, so no credential material can leak through this message.
+		return Config{}, fmt.Errorf("config: parse file: %w", err)
+	}
+
+	// 基准目录必须是**绝对路径**。
+	//
+	// 否则当调用方传入相对配置文件路径（例如 "configs/local/app.yaml"）时，
+	// filepath.Dir 只会返回 "configs/local"，解析结果会变成
+	// "configs/local/var/..." 这种"相对但被拼过"的半成品路径 ——
+	// 它仍然依赖进程工作目录，正好违背本次修正的目的。
+	absolutePath, err := filepath.Abs(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("config: resolve config file path: %w", err)
+	}
+
+	cfg.sourcePath = absolutePath
+	cfg.baseDir = filepath.Dir(absolutePath)
+
+	// 路径解析必须发生在校验之前：
+	// 配置文件里的相对路径是相对于“配置文件所在目录”解析的，
+	// 而校验（例如 kubeconfig 是否存在）需要看到解析后的真实位置。
+	if err := cfg.resolvePaths(); err != nil {
+		return Config{}, err
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// LoadOrDefault reads configuration from path when the file exists and returns
+// the built-in defaults otherwise.
+//
+// This keeps local development and the existing /health smoke path working on a
+// machine with no config file yet. A file that exists but is invalid is an
+// error, never a silent fallback.
+func LoadOrDefault(path string) (Config, bool, error) {
+	_, err := os.Stat(path)
+	switch {
+	case err == nil:
+		cfg, loadErr := Load(path)
+		return cfg, true, loadErr
+	case errors.Is(err, os.ErrNotExist):
+		cfg := Default()
+		if vErr := cfg.Validate(); vErr != nil {
+			return Config{}, false, vErr
+		}
+		return cfg, false, nil
+	default:
+		return Config{}, false, fmt.Errorf("config: stat file: %w", err)
+	}
+}
+
+// SourcePath returns the file this configuration came from, or "" for defaults.
+func (c Config) SourcePath() string { return c.sourcePath }
+
+// Validate checks the configuration for internally impossible values.
+//
+// It intentionally does not require a kubeconfig to exist: a machine with no
+// cluster must still be able to start the server in a degraded, read-only-off
+// state (05 §47).
+func (c Config) Validate() error {
+	if strings.TrimSpace(c.Server.Host) == "" {
+		return errors.New("config: server.host must not be empty")
+	}
+	if c.Server.Port < 1 || c.Server.Port > 65535 {
+		return fmt.Errorf("config: server.port must be between 1 and 65535, got %d", c.Server.Port)
+	}
+	if strings.TrimSpace(c.Storage.SQLitePath) == "" {
+		return errors.New("config: storage.sqlite_path must not be empty")
+	}
+	if strings.TrimSpace(c.Storage.EvidenceDir) == "" {
+		return errors.New("config: storage.evidence_dir must not be empty")
+	}
+	if c.EvidenceStore.MaxBytes < 0 {
+		return errors.New("config: evidence_store.max_bytes must not be negative")
+	}
+	if err := c.Cluster.validate(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validate checks the cluster section.
+//
+// A configured kubeconfig path must point at an existing regular file, so the
+// failure is reported at startup as a clear configuration error instead of
+// surfacing later as an opaque client-go error. The path value itself is never
+// included in the error message, because kubeconfig locations are treated as
+// sensitive (agent.md §14).
+func (c ClusterConfig) validate() error {
+	p := strings.TrimSpace(c.ReadKubeconfigPath)
+	if p == "" {
+		return nil
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return errors.New("config: cluster.read_kubeconfig_path does not exist")
+		}
+		return fmt.Errorf("config: cluster.read_kubeconfig_path is not readable: %w", err)
+	}
+	if info.IsDir() {
+		return errors.New("config: cluster.read_kubeconfig_path must be a file, not a directory")
+	}
+	return nil
+}
+
+// ResolvePaths resolves relative paths against baseDir and returns a copy of the
+// configuration with absolute paths.
+//
+// 语义（真实 K3s Gate 后正式确定）：
+//
+//	配置文件内部的相对文件路径一律相对于**配置文件所在目录**解析，
+//	而不是相对于 process current working directory。
+//
+// 因此 configs/local/app.yaml 里的
+//
+//	read_kubeconfig_path: "./kubeconfig-readonly.yaml"
+//
+// 解析为 configs/local/kubeconfig-readonly.yaml，
+// 无论 Go Server 从哪个 working directory 启动。
+//
+// Load 已经用配置文件目录解析过一遍，所以对已加载的配置再次调用本方法
+// 是幂等的（绝对路径保持不变）。baseDir 为空时沿用配置自身的 baseDir，
+// 仍未设置则回退到进程工作目录（仅用于手工构造配置的测试场景）。
+func (c Config) ResolvePaths(baseDir string) (Config, error) {
+	resolved := c
+
+	if strings.TrimSpace(baseDir) != "" {
+		absoluteBase, err := filepath.Abs(baseDir)
+		if err != nil {
+			return Config{}, fmt.Errorf("config: resolve base directory: %w", err)
+		}
+		resolved.baseDir = absoluteBase
+	}
+
+	if err := resolved.resolvePaths(); err != nil {
+		return Config{}, err
+	}
+	return resolved, nil
+}
+
+// resolvePaths 按 baseDir 把配置中的所有文件路径字段解析为绝对路径。
+//
+// baseDir 的确定顺序：
+//
+//  1. 已显式设置的 baseDir（来自 Load 的配置文件目录）；
+//  2. 否则退回到进程工作目录。
+func (c *Config) resolvePaths() error {
+	baseDir := strings.TrimSpace(c.baseDir)
+	if baseDir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("config: determine working directory: %w", err)
+		}
+		baseDir = wd
+	}
+
+	c.Storage.SQLitePath = resolvePath(baseDir, c.Storage.SQLitePath)
+	c.Storage.EvidenceDir = resolvePath(baseDir, c.Storage.EvidenceDir)
+
+	// kubeconfig 路径与 storage 路径采用完全一致的规则：
+	// 相对路径相对于配置文件目录，绝对路径保持绝对语义。
+	c.Cluster.ReadKubeconfigPath = resolveOptionalPath(baseDir, c.Cluster.ReadKubeconfigPath)
+	c.Cluster.WriteKubeconfigPath = resolveOptionalPath(baseDir, c.Cluster.WriteKubeconfigPath)
+
+	if c.EvidenceStore.MaxBytes == 0 {
+		c.EvidenceStore.MaxBytes = DefaultEvidenceMaxBytes
+	}
+	return nil
+}
+
+// resolvePath makes p absolute relative to baseDir.
+//
+// 使用 filepath.IsAbs / filepath.Join / filepath.Clean，Windows 与 Linux 行为一致。
+func resolvePath(baseDir, p string) string {
+	if strings.TrimSpace(p) == "" {
+		return p
+	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return filepath.Clean(filepath.Join(baseDir, p))
+}
+
+// resolveOptionalPath 与 resolvePath 相同，但保留空值语义（未配置就是未配置）。
+func resolveOptionalPath(baseDir, p string) string {
+	if strings.TrimSpace(p) == "" {
+		return p
+	}
+	return resolvePath(baseDir, p)
+}
+
+// Redacted returns a copy of the configuration safe for structured logging.
+//
+// Kubeconfig paths are replaced with a placeholder. The context name is kept
+// because it is a non-secret selector that operators need in order to diagnose
+// which cluster is in use.
+func (c Config) Redacted() Config {
+	out := c
+	out.Storage.SQLitePath = redactIfSet(c.Storage.SQLitePath)
+	out.Storage.EvidenceDir = redactIfSet(c.Storage.EvidenceDir)
+	out.Cluster.ReadKubeconfigPath = redactIfSet(c.Cluster.ReadKubeconfigPath)
+	out.Cluster.WriteKubeconfigPath = redactIfSet(c.Cluster.WriteKubeconfigPath)
+	out.sourcePath = redactIfSet(c.sourcePath)
+	return out
+}
+
+func redactIfSet(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return ""
+	}
+	return "<redacted>"
+}

@@ -130,8 +130,19 @@ Sensor 状态未知
 SourceHealth
 ├── HEALTHY
 ├── DEGRADED
-└── UNAVAILABLE
+├── UNAVAILABLE
+└── UNKNOWN
 ```
+
+`UNKNOWN` 表示“尚无足够健康信息”，典型情况是数据源刚刚注册、还没有完成任何一次探测。
+它不是一个“看起来正常”的状态：
+
+```text
+UNKNOWN ≠ HEALTHY
+UNKNOWN 不得被解释成 CLEAN / SAFE
+```
+
+因此只有在 `HEALTHY` 时，平台才可以认为“没有发现风险”是有意义的结论。
 
 适用于：
 
@@ -204,12 +215,28 @@ INCIDENT_CONTEXT_REFRESH
 `status`：
 
 ```text
+PENDING
 RUNNING
 SUCCEEDED
 PARTIAL
 FAILED
 INVALIDATED
 ```
+
+生命周期：
+
+```text
+PENDING
+→ RUNNING
+→ SUCCEEDED / PARTIAL / FAILED
+                ↘ INVALIDATED
+```
+
+`PENDING`：AnalysisRun 已创建并持久化，但 bounded worker pool 尚未真正开始执行。
+`RUNNING`：worker 已取得任务并开始执行。
+
+这两者都是**非终态**：进程异常重启后必须由 startup reconciliation 收尾为 `FAILED`，
+不能停留在 `PENDING` 或 `RUNNING`。
 
 `PARTIAL` 仅表示运行未完整覆盖所有阶段，**不能直接产生新的权威 Unified RiskDecision**。
 

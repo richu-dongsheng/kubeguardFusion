@@ -1,64 +1,51 @@
+/**
+ * KubeGuard Fusion M1 界面样式。
+ *
+ * 目标：可读、可演示，不做设计系统重构。
+ * 语义色只用于区分状态，不改变 canonical enum 值。
+ */
+
 :root {
-  --text: #6b6375;
-  --text-h: #08060d;
-  --bg: #fff;
-  --border: #e5e4e7;
-  --code-bg: #f4f3ec;
-  --accent: #aa3bff;
-  --accent-bg: rgba(170, 59, 255, 0.1);
-  --accent-border: rgba(170, 59, 255, 0.5);
-  --social-bg: rgba(244, 243, 236, 0.5);
-  --shadow:
-    rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
+  --text: #1f2430;
+  --text-muted: #6b7280;
+  --bg: #f7f8fa;
+  --panel-bg: #ffffff;
+  --border: #dfe3e8;
+  --accent: #1f6feb;
+  --ok-bg: #e6f4ea;
+  --ok-text: #12643a;
+  --warn-bg: #fdf3d8;
+  --warn-text: #8a5a00;
+  --bad-bg: #fdecec;
+  --bad-text: #a11717;
+  --neutral-bg: #eef0f3;
+  --neutral-text: #454b57;
 
-  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
-  --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
-  --mono: ui-monospace, Consolas, monospace;
+  /* 交互状态色（TASK-M1-004 修正 1）。 */
+  --accent-hover: #1a5fd0;
+  --accent-active: #164fae;
+  --accent-bg: rgb(31 111 235 / 8%);
+  --accent-bg-strong: rgb(31 111 235 / 16%);
+  --focus-ring: #1f6feb;
+  --disabled-bg: #e9ecf0;
+  --disabled-border: #d5dae1;
+  --disabled-text: #9aa3af;
 
-  font: 18px/145% var(--sans);
-  letter-spacing: 0.18px;
-  color-scheme: light dark;
+  /* Workload 持续选择状态。 */
+  --selected-bg: #dce9fd;
+  --selected-bg-hover: #cfe0fb;
+  --selected-border: #1f6feb;
+  --selected-border-hover: #1a5fd0;
+  --selected-text: #103b7d;
+  --row-selected-bg: #f0f6ff;
+
+  font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
   color: var(--text);
-  background: var(--bg);
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-
-  @media (max-width: 1024px) {
-    font-size: 16px;
-  }
+  background-color: var(--bg);
+  accent-color: var(--accent);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --text: #9ca3af;
-    --text-h: #f3f4f6;
-    --bg: #16171d;
-    --border: #2e303a;
-    --code-bg: #1f2028;
-    --accent: #c084fc;
-    --accent-bg: rgba(192, 132, 252, 0.15);
-    --accent-border: rgba(192, 132, 252, 0.5);
-    --social-bg: rgba(47, 48, 58, 0.5);
-    --shadow:
-      rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
-  }
-
-  #social .button-icon {
-    filter: invert(1) brightness(2);
-  }
-}
-
-#root {
-  width: 1126px;
-  max-width: 100%;
-  margin: 0 auto;
-  text-align: center;
-  border-inline: 1px solid var(--border);
-  min-height: 100svh;
-  display: flex;
-  flex-direction: column;
+* {
   box-sizing: border-box;
 }
 
@@ -66,46 +53,299 @@ body {
   margin: 0;
 }
 
-h1,
-h2 {
-  font-family: var(--heading);
-  font-weight: 500;
-  color: var(--text-h);
+#root {
+  min-height: 100vh;
 }
 
-h1 {
-  font-size: 56px;
-  letter-spacing: -1.68px;
-  margin: 32px 0;
-  @media (max-width: 1024px) {
-    font-size: 36px;
-    margin: 20px 0;
-  }
+.app {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 24px 20px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
-h2 {
+
+.app-header h1 {
+  margin: 0 0 4px;
   font-size: 24px;
-  line-height: 118%;
-  letter-spacing: -0.24px;
-  margin: 0 0 8px;
-  @media (max-width: 1024px) {
-    font-size: 20px;
-  }
 }
-p {
+
+.app-footer {
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}
+
+.panel {
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+}
+
+.panel h2 {
+  margin: 0 0 12px;
+  font-size: 17px;
+}
+
+.panel h3 {
+  margin: 20px 0 8px;
+  font-size: 14px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.row-wrap {
+  flex-wrap: wrap;
+}
+
+.row-between {
+  justify-content: space-between;
+}
+
+.muted {
+  color: var(--text-muted);
+}
+
+.small {
+  font-size: 12px;
+}
+
+.mono {
+  font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+}
+
+.error-text {
+  color: var(--bad-text);
+}
+
+.warn-text {
+  color: var(--warn-text);
+}
+
+.badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.badge-ok {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.badge-warn {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+}
+
+.badge-bad {
+  background: var(--bad-bg);
+  color: var(--bad-text);
+}
+
+.badge-neutral {
+  background: var(--neutral-bg);
+  color: var(--neutral-text);
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.table th,
+.table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.table th {
+  color: var(--text-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.row-selected {
+  background: var(--row-selected-bg);
+}
+
+/* 选中的 Workload 行用左侧强调边加一条视觉锚点，
+   让"当前分析的是哪一个"一眼可见。 */
+.row-selected td:first-child {
+  box-shadow: inset 3px 0 0 var(--selected-border);
+}
+
+.kv {
+  display: grid;
+  grid-template-columns: 180px 1fr;
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 13px;
+}
+
+.kv dt {
+  color: var(--text-muted);
+}
+
+.kv dd {
   margin: 0;
 }
 
-code,
-.counter {
-  font-family: var(--mono);
-  display: inline-flex;
-  border-radius: 4px;
-  color: var(--text-h);
+.stage-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
 }
 
-code {
-  font-size: 15px;
-  line-height: 135%;
-  padding: 4px 8px;
-  background: var(--code-bg);
+.stage-card {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  background: var(--panel-bg);
 }
+
+.stage-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.stage-state {
+  margin-top: 6px;
+  font-size: 12px;
+}
+
+.state-neutral .stage-state {
+  color: var(--neutral-text);
+}
+
+.state-ok .stage-state {
+  color: var(--ok-text);
+}
+
+.state-warn .stage-state {
+  color: var(--warn-text);
+}
+
+.state-bad .stage-state {
+  color: var(--bad-text);
+}
+
+.state-busy .stage-state {
+  color: var(--accent);
+}
+
+/* ---------------------------------------------------------------------------
+   按钮交互状态（TASK-M1-004 修正 1）
+   
+   所有主要可交互按钮共用同一套状态：
+     normal / hover / active / focus-visible / disabled / selected
+   
+   selected 由 React selection state 通过 aria-pressed 驱动，
+   不依赖 :active —— :active 只代表鼠标正在按下，鼠标移开就会消失。
+   --------------------------------------------------------------------------- */
+
+button {
+  font: inherit;
+  padding: 6px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #fff;
+  cursor: pointer;
+
+  /* 状态切换的基础过渡：克制，不做夸张动画。 */
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease,
+    transform 60ms ease;
+}
+
+/* hover：明显但克制的颜色变化，不是只靠 cursor:pointer。 */
+button:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+/* active：鼠标按下瞬间的按压反馈（背景 + 轻微下沉 + 内阴影）。 */
+button:active:not(:disabled) {
+  background: var(--accent-active);
+  border-color: var(--accent-active);
+  transform: translateY(1px);
+  box-shadow: inset 0 1px 3px rgb(0 0 0 / 25%);
+}
+
+/* focus-visible：键盘 Tab 导航必须看得见焦点。
+   绝不能 outline:none 删掉可访问性反馈。 */
+button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* disabled：必须看起来不可点击，而不是"还能点只是没反应"。 */
+button:disabled {
+  background: var(--disabled-bg);
+  border-color: var(--disabled-border);
+  color: var(--disabled-text);
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+/* secondary 变体：透明底 + 主色文字。 */
+button.secondary {
+  background: transparent;
+  color: var(--accent);
+}
+
+button.secondary:hover:not(:disabled) {
+  background: var(--accent-bg);
+  border-color: var(--accent-hover);
+  color: var(--accent-hover);
+}
+
+button.secondary:active:not(:disabled) {
+  background: var(--accent-bg-strong);
+  border-color: var(--accent-active);
+  color: var(--accent-active);
+}
+
+button.secondary:disabled {
+  background: transparent;
+  border-color: var(--disabled-border);
+  color: var(--disabled-text);
+}
+
+/* selected：持续选择语义。
+   由 aria-pressed="true" 驱动，鼠标移开后必须保持。 */
+button[aria-pressed='true'] {
+  background: var(--selected-bg);
+  border-color: var(--selected-border);
+  color: var(--selected-text);
+}
+
+button[aria-pressed='true']:hover:not(:disabled) {
+  background: var(--selected-bg-hover);
+  border-color: var(--selected-border-hover);
+}
+
+/* selected 状态的次要按钮同样保持可见。 */
+button.secondary[aria-pressed='true'] {
+  background: var(--selected-bg);
+  border-color: var(--selected-border);
+  color: var(--selected-text);
+}
+

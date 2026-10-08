@@ -1,0 +1,10 @@
+# Competition defaults. Final schema will follow architecture contracts.
+
+workload:
+  current_window_seconds: 120
+
+vulnerability_scan:
+  max_age_hours: 24
+
+cis:
+  max_age_hours: 24

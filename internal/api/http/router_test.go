@@ -1,0 +1,622 @@
+package http_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	httpapi "github.com/richu-dongsheng/kubeguard-fusion/internal/api/http"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	workloadcontext "github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/context"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/workload"
+)
+
+// fakeAPI 是 AnalysisAPI 的测试替身。
+//
+// 它让 HTTP 层可以在没有真实集群、没有数据库的情况下被完整测试
+// （本任务测试要求第 13 项），同时不引入 mock 框架。
+type fakeAPI struct {
+	workloads []workload.Discovery
+
+	createResult analysis.CreateResult
+	createErr    error
+
+	run    domain.AnalysisRun
+	getErr error
+
+	profile    analysis.ProfileSkeleton
+	profileErr error
+
+	lastCreate analysis.CreateRequest
+	lastNS     string
+	lastRunID  string
+}
+
+func (f *fakeAPI) ListWorkloads(_ context.Context, namespace string) ([]workload.Discovery, error) {
+	f.lastNS = namespace
+	return f.workloads, nil
+}
+
+func (f *fakeAPI) Create(_ context.Context, req analysis.CreateRequest) (analysis.CreateResult, error) {
+	f.lastCreate = req
+	if f.createErr != nil {
+		return analysis.CreateResult{}, f.createErr
+	}
+	return f.createResult, nil
+}
+
+func (f *fakeAPI) Get(_ context.Context, runID string) (domain.AnalysisRun, error) {
+	f.lastRunID = runID
+	if f.getErr != nil {
+		return domain.AnalysisRun{}, f.getErr
+	}
+	return f.run, nil
+}
+
+func (f *fakeAPI) Profile(_ context.Context, _ domain.WorkloadRef) (analysis.ProfileSkeleton, error) {
+	if f.profileErr != nil {
+		return analysis.ProfileSkeleton{}, f.profileErr
+	}
+	return f.profile, nil
+}
+
+func (f *fakeAPI) ProfileByRun(_ context.Context, runID string) (analysis.ProfileSkeleton, error) {
+	f.lastRunID = runID
+	if f.profileErr != nil {
+		return analysis.ProfileSkeleton{}, f.profileErr
+	}
+	return f.profile, nil
+}
+
+// paymentRef 返回比赛主角 Workload 引用。
+func paymentRef() domain.WorkloadRef {
+	return domain.WorkloadRef{
+		Cluster: "demo-cluster", Namespace: "payment", Kind: "Deployment", Name: "payment-api",
+	}
+}
+
+// sampleProfile 返回一个符合 M1 语义的 Profile Skeleton。
+func sampleProfile() analysis.ProfileSkeleton {
+	now := time.Date(2026, 10, 4, 10, 0, 0, 0, time.UTC)
+	stages := analysis.NewNotAnalyzedStages()
+
+	return analysis.ProfileSkeleton{
+		SchemaVersion: domain.SchemaVersion,
+		Profile: domain.WorkloadSecurityProfile{
+			SchemaVersion: domain.SchemaVersion,
+			WorkloadRef:   paymentRef(),
+			// nil（JSON 缺失）：表示“尚无风险结论”，而不是 LOW，也不是空字符串。
+			UnifiedRiskLevel:  nil,
+			PriorityScore:     nil,
+			Confidence:        nil,
+			DecisionState:     nil,
+			StageRisks:        []domain.StageRisk{},
+			TopRiskDriverRefs: []domain.ObjectRef{},
+			Freshness:         domain.FreshnessFresh,
+			LastUpdatedAt:     now,
+		},
+		RunStatus:         domain.RunStatusSucceeded,
+		AnalysisRunID:     "run_01J8ZN00000000000000000001",
+		StartedAt:         now,
+		StageAnalysis:     stages,
+		NotAnalyzedStages: analysis.NotAnalyzedStageList(stages),
+		LastUpdatedAt:     now,
+	}
+}
+
+// newServer 构造被测 HTTP 服务。
+func newServer(api httpapi.AnalysisAPI) http.Handler {
+	handlers := httpapi.New(httpapi.Options{
+		API:    api,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	return handlers.Routes()
+}
+
+// doRequest 执行一次请求并返回 recorder。
+func doRequest(t *testing.T, handler http.Handler, method, target, body string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, target, reader)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, req)
+	return recorder
+}
+
+// TestListWorkloadsSuccess 覆盖 GET /api/v1/workloads 的正常路径。
+func TestListWorkloadsSuccess(t *testing.T) {
+	api := &fakeAPI{
+		workloads: []workload.Discovery{{
+			Ref:                paymentRef(),
+			Generation:         3,
+			ResourceVersion:    "918273",
+			ReplicasDesired:    2,
+			ReplicasReady:      2,
+			ServiceAccountName: "payment-sa",
+			TemplateImages: []domain.ImageRef{
+				{Registry: "ghcr.io", Repository: "demo/payment-api", Tag: "v1.2.3"},
+			},
+		}},
+	}
+
+	recorder := doRequest(t, newServer(api), http.MethodGet, "/api/v1/workloads?namespace=payment", "")
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", recorder.Code, recorder.Body.String())
+	}
+	if api.lastNS != "payment" {
+		t.Errorf("namespace passed to service = %q, want payment", api.lastNS)
+	}
+
+	var response struct {
+		Items []struct {
+			Ref struct {
+				Cluster   string `json:"cluster"`
+				Namespace string `json:"namespace"`
+				Kind      string `json:"kind"`
+				Name      string `json:"name"`
+			} `json:"workload_ref"`
+			Generation      int64    `json:"generation"`
+			RequestedImages []string `json:"requested_images"`
+		} `json:"items"`
+		SupportedKinds []string `json:"supported_kinds"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+
+	if len(response.Items) != 1 {
+		t.Fatalf("items = %d, want 1", len(response.Items))
+	}
+	if response.Items[0].Ref.Name != "payment-api" || response.Items[0].Ref.Namespace != "payment" {
+		t.Errorf("workload ref = %+v", response.Items[0].Ref)
+	}
+	if response.Items[0].Generation != 3 {
+		t.Errorf("generation = %d, want 3", response.Items[0].Generation)
+	}
+	// 本阶段只支持 Deployment，必须显式声明。
+	if len(response.SupportedKinds) != 1 || response.SupportedKinds[0] != "Deployment" {
+		t.Errorf("supported_kinds = %v, want [Deployment]", response.SupportedKinds)
+	}
+}
+
+// TestListWorkloadsUnavailableWhenServiceMissing 验证服务缺失时返回 503。
+//
+// 关键：不能返回空列表，否则调用方会误以为“集群里没有 Workload”。
+func TestListWorkloadsUnavailableWhenServiceMissing(t *testing.T) {
+	recorder := doRequest(t, newServer(nil), http.MethodGet, "/api/v1/workloads", "")
+
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 (不得用空列表掩盖不可用)", recorder.Code)
+	}
+}
+
+// TestCreateAnalysisReturnsAcceptedAndRunID 覆盖 POST /api/v1/analyses。
+//
+// 必须立即返回 analysis_run_id，且状态码为 202：不阻塞等待分析完成。
+// 创建后的 canonical 状态必须是 PENDING（已落库但 worker 未开始）。
+func TestCreateAnalysisReturnsAcceptedAndRunID(t *testing.T) {
+	api := &fakeAPI{
+		createResult: analysis.CreateResult{
+			AnalysisRunID: "run_01J8ZN00000000000000000001",
+			Status:        domain.RunStatusPending,
+			WorkloadRef:   paymentRef(),
+			StartedAt:     time.Date(2026, 10, 4, 10, 0, 0, 0, time.UTC),
+			PollAfterMS:   1000,
+		},
+	}
+
+	body := `{"cluster":"demo-cluster","namespace":"payment","kind":"Deployment","name":"payment-api"}`
+	recorder := doRequest(t, newServer(api), http.MethodPost, "/api/v1/analyses", body)
+
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202 (body=%s)", recorder.Code, recorder.Body.String())
+	}
+
+	var response struct {
+		AnalysisRunID string `json:"analysis_run_id"`
+		Status        string `json:"status"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if response.AnalysisRunID != "run_01J8ZN00000000000000000001" {
+		t.Errorf("analysis_run_id = %q", response.AnalysisRunID)
+	}
+	if response.Status != string(domain.RunStatusPending) {
+		t.Errorf("status = %q, want PENDING", response.Status)
+	}
+
+	// 扁平字段必须被正确归一化后传给 service。
+	if api.lastCreate.Ref.LogicalKey() != paymentRef().LogicalKey() {
+		t.Errorf("service received ref %q", api.lastCreate.Ref.LogicalKey())
+	}
+}
+
+// TestCreateAnalysisAcceptsNestedWorkloadRef 验证嵌套写法。
+func TestCreateAnalysisAcceptsNestedWorkloadRef(t *testing.T) {
+	api := &fakeAPI{createResult: analysis.CreateResult{AnalysisRunID: "run_1"}}
+
+	body := `{"workload_ref":{"cluster":"demo-cluster","namespace":"payment","kind":"Deployment","name":"payment-api"},"requested_by":"USER"}`
+	recorder := doRequest(t, newServer(api), http.MethodPost, "/api/v1/analyses", body)
+
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("status = %d, want 202 (body=%s)", recorder.Code, recorder.Body.String())
+	}
+	if api.lastCreate.Ref.Name != "payment-api" {
+		t.Errorf("service received ref %+v", api.lastCreate.Ref)
+	}
+}
+
+// TestCreateAnalysisRejectsMalformedJSON 验证请求体校验。
+func TestCreateAnalysisRejectsMalformedJSON(t *testing.T) {
+	recorder := doRequest(t, newServer(&fakeAPI{}), http.MethodPost, "/api/v1/analyses", "{not json")
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", recorder.Code)
+	}
+}
+
+// TestCreateAnalysisRejectsUnknownFields 验证严格解析。
+func TestCreateAnalysisRejectsUnknownFields(t *testing.T) {
+	body := `{"cluster":"c","namespace":"n","kind":"Deployment","name":"x","unexpected":"field"}`
+	recorder := doRequest(t, newServer(&fakeAPI{}), http.MethodPost, "/api/v1/analyses", body)
+
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for an unknown field", recorder.Code)
+	}
+}
+
+// TestGetAnalysisReturnsRunState 覆盖 GET /api/v1/analyses/{id}。
+//
+// 运行状态只来自 canonical run_status；响应中不再有平行的 analysis_state。
+func TestGetAnalysisReturnsRunState(t *testing.T) {
+	completed := time.Date(2026, 10, 4, 10, 0, 5, 0, time.UTC)
+	api := &fakeAPI{
+		run: domain.AnalysisRun{
+			AnalysisRunID: "run_01J8ZN00000000000000000001",
+			RunType:       domain.RunTypeFullAnalysis,
+			WorkloadRef:   paymentRef(),
+			Status:        domain.RunStatusSucceeded,
+			StartedAt:     time.Date(2026, 10, 4, 10, 0, 0, 0, time.UTC),
+			CompletedAt:   &completed,
+			StageStatuses: []domain.StageRunStatus{
+				{Stage: domain.StageQ1, Status: domain.StageStatusSkipped, Freshness: domain.FreshnessUnknown},
+			},
+		},
+		profile: sampleProfile(),
+	}
+
+	recorder := doRequest(t, newServer(api), http.MethodGet, "/api/v1/analyses/run_01J8ZN00000000000000000001", "")
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", recorder.Code, recorder.Body.String())
+	}
+	if api.lastRunID != "run_01J8ZN00000000000000000001" {
+		t.Errorf("run id passed to service = %q", api.lastRunID)
+	}
+
+	var response struct {
+		AnalysisRunID string `json:"analysis_run_id"`
+		Status        string `json:"status"`
+		// AnalysisState 必须**不再存在**（不得维护两套运行状态真相）。
+		AnalysisState *string `json:"analysis_state"`
+		StageStatuses []struct {
+			Stage  string `json:"stage"`
+			Status string `json:"status"`
+		} `json:"stage_statuses"`
+		Profile *struct {
+			RunStatus         string   `json:"run_status"`
+			NotAnalyzedStages []string `json:"not_analyzed_stages"`
+		} `json:"profile"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+
+	if response.Status != string(domain.RunStatusSucceeded) {
+		t.Errorf("status = %q, want SUCCEEDED", response.Status)
+	}
+	if response.AnalysisState != nil {
+		t.Errorf("response still exposes analysis_state=%q; 运行状态只允许一份真相", *response.AnalysisState)
+	}
+	// 阶段状态必须是 SKIPPED，不能伪装成 SUCCEEDED。
+	if len(response.StageStatuses) != 1 || response.StageStatuses[0].Status != string(domain.StageStatusSkipped) {
+		t.Errorf("stage_statuses = %+v, want SKIPPED", response.StageStatuses)
+	}
+	if response.Profile == nil {
+		t.Fatal("terminal run response must embed the profile")
+	}
+	if response.Profile.RunStatus != string(domain.RunStatusSucceeded) {
+		t.Errorf("profile run_status = %q, want SUCCEEDED", response.Profile.RunStatus)
+	}
+	if len(response.Profile.NotAnalyzedStages) != 5 {
+		t.Errorf("not_analyzed_stages = %v, want five stages", response.Profile.NotAnalyzedStages)
+	}
+}
+
+// TestProfileEndpointByWorkloadPath 覆盖按 Workload 路径读取 Profile。
+//
+// 关键语义：未分析时风险字段必须是 JSON null/缺失，
+// 绝不是空字符串 pseudo-enum，也绝不是 LOW。
+func TestProfileEndpointByWorkloadPath(t *testing.T) {
+	api := &fakeAPI{profile: sampleProfile()}
+
+	target := "/api/v1/workloads/demo-cluster/payment/Deployment/payment-api/profile"
+	recorder := doRequest(t, newServer(api), http.MethodGet, target, "")
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", recorder.Code, recorder.Body.String())
+	}
+
+	// 用原始 JSON 断言字段存在性，而不是依赖解码后的零值
+	// —— 这正是"空字符串 vs null"必须区分的场景。
+	rawBody := recorder.Body.String()
+
+	var response struct {
+		RunStatus string `json:"run_status"`
+		Profile   struct {
+			UnifiedRiskLevel *string `json:"unified_risk_level"`
+			Confidence       *string `json:"confidence"`
+			DecisionState    *string `json:"decision_state"`
+			PriorityScore    *int    `json:"priority_score"`
+			WorkloadRef      struct {
+				Name string `json:"name"`
+			} `json:"workload_ref"`
+		} `json:"profile"`
+		StageAnalysis []struct {
+			Stage     string  `json:"stage"`
+			State     string  `json:"state"`
+			RiskLevel *string `json:"risk_level"`
+		} `json:"stage_analysis"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+
+	if response.Profile.WorkloadRef.Name != "payment-api" {
+		t.Errorf("workload name = %q", response.Profile.WorkloadRef.Name)
+	}
+	if response.RunStatus != string(domain.RunStatusSucceeded) {
+		t.Errorf("run_status = %q, want SUCCEEDED", response.RunStatus)
+	}
+
+	// 未分析：字段必须缺失（nil），不能是空字符串。
+	for name, value := range map[string]*string{
+		"unified_risk_level": response.Profile.UnifiedRiskLevel,
+		"confidence":         response.Profile.Confidence,
+		"decision_state":     response.Profile.DecisionState,
+	} {
+		if value != nil {
+			t.Errorf("%s = %q, want null/missing（不得用空字符串冒充枚举）", name, *value)
+		}
+	}
+	if response.Profile.PriorityScore != nil {
+		t.Errorf("priority_score = %d, want null/missing", *response.Profile.PriorityScore)
+	}
+	// 原始 JSON 中不得出现空字符串风险字段。
+	for _, forbidden := range []string{`"unified_risk_level":""`, `"confidence":""`, `"decision_state":""`} {
+		if strings.Contains(rawBody, forbidden) {
+			t.Errorf("raw JSON contains empty-string pseudo-enum %s", forbidden)
+		}
+	}
+	// 更不得出现 LOW。
+	if strings.Contains(rawBody, `"unified_risk_level":"LOW"`) {
+		t.Error("unanalyzed profile must never report LOW")
+	}
+
+	// 五个阶段必须全部 NOT_ANALYZED 且没有 risk_level。
+	if len(response.StageAnalysis) != 5 {
+		t.Fatalf("stage_analysis = %d, want 5", len(response.StageAnalysis))
+	}
+	for _, stage := range response.StageAnalysis {
+		if stage.State != string(analysis.StageAnalysisNotAnalyzed) {
+			t.Errorf("stage %s state = %s, want NOT_ANALYZED", stage.Stage, stage.State)
+		}
+		if stage.RiskLevel != nil {
+			t.Errorf("stage %s risk_level = %q, want null/missing", stage.Stage, *stage.RiskLevel)
+		}
+	}
+}
+
+// TestProfileSerializesRealRiskValuesWhenPresent 验证有真实结论时能正常序列化。
+//
+// 与"未分析必须为 null"配套：一旦 Q5 真的产出结论，
+// 这里必须能把 canonical 值原样输出（而不是被 nullable 改造吃掉）。
+func TestProfileSerializesRealRiskValuesWhenPresent(t *testing.T) {
+	profile := sampleProfile()
+	// 模拟 Q5 已经产出权威结论的场景。
+	profile.Profile.UnifiedRiskLevel = domain.RiskPtr(domain.RiskLevelCritical)
+	profile.Profile.PriorityScore = domain.IntPtr(91)
+	profile.Profile.Confidence = domain.ConfidencePtr(domain.ConfidenceHigh)
+	profile.Profile.DecisionState = domain.DecisionStatePtr(domain.DecisionStateContainmentRecommended)
+	profile.StageAnalysis[0].RiskLevel = domain.RiskPtr(domain.RiskLevelHigh)
+
+	api := &fakeAPI{profile: profile}
+	target := "/api/v1/workloads/demo-cluster/payment/Deployment/payment-api/profile"
+	recorder := doRequest(t, newServer(api), http.MethodGet, target, "")
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", recorder.Code, recorder.Body.String())
+	}
+
+	var response struct {
+		Profile struct {
+			UnifiedRiskLevel string `json:"unified_risk_level"`
+			Confidence       string `json:"confidence"`
+			DecisionState    string `json:"decision_state"`
+			PriorityScore    int    `json:"priority_score"`
+		} `json:"profile"`
+		StageAnalysis []struct {
+			Stage     string `json:"stage"`
+			RiskLevel string `json:"risk_level"`
+		} `json:"stage_analysis"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+
+	if response.Profile.UnifiedRiskLevel != string(domain.RiskLevelCritical) {
+		t.Errorf("unified_risk_level = %q, want CRITICAL", response.Profile.UnifiedRiskLevel)
+	}
+	if response.Profile.Confidence != string(domain.ConfidenceHigh) {
+		t.Errorf("confidence = %q, want HIGH", response.Profile.Confidence)
+	}
+	if response.Profile.DecisionState != string(domain.DecisionStateContainmentRecommended) {
+		t.Errorf("decision_state = %q", response.Profile.DecisionState)
+	}
+	if response.Profile.PriorityScore != 91 {
+		t.Errorf("priority_score = %d, want 91", response.Profile.PriorityScore)
+	}
+	if response.StageAnalysis[0].RiskLevel != string(domain.RiskLevelHigh) {
+		t.Errorf("stage Q1 risk_level = %q, want HIGH", response.StageAnalysis[0].RiskLevel)
+	}
+}
+
+// TestProfileEndpointRejectsUnknownPath 验证路径校验。
+func TestProfileEndpointRejectsUnknownPath(t *testing.T) {
+	targets := []string{
+		"/api/v1/workloads/demo-cluster/payment/Deployment/profile",
+		"/api/v1/workloads/demo-cluster/payment/Deployment/payment-api/other",
+		"/api/v1/workloads/demo-cluster/Deployment/payment-api/profile",
+	}
+
+	for _, target := range targets {
+		t.Run(target, func(t *testing.T) {
+			recorder := doRequest(t, newServer(&fakeAPI{}), http.MethodGet, target, "")
+			if recorder.Code != http.StatusNotFound {
+				t.Errorf("status = %d, want 404", recorder.Code)
+			}
+		})
+	}
+}
+
+// TestMethodNotAllowed 验证非预期方法被拒绝。
+func TestMethodNotAllowed(t *testing.T) {
+	cases := []struct{ method, target string }{
+		{http.MethodPost, "/api/v1/workloads"},
+		{http.MethodDelete, "/api/v1/analyses/run_x"},
+		{http.MethodGet, "/api/v1/analyses"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
+			recorder := doRequest(t, newServer(&fakeAPI{}), tc.method, tc.target, "")
+			if recorder.Code != http.StatusMethodNotAllowed {
+				t.Errorf("status = %d, want 405", recorder.Code)
+			}
+		})
+	}
+}
+
+// TestServiceErrorsMapToSafeHTTPStatus 是本任务的安全与语义测试：
+// 应用层错误必须映射为合适的状态码，并且响应体绝不能包含内部细节。
+func TestServiceErrorsMapToSafeHTTPStatus(t *testing.T) {
+	cases := []struct {
+		name       string
+		apiErr     error
+		wantStatus int
+	}{
+		{"invalid request", analysis.ErrInvalidRequest, http.StatusBadRequest},
+		{"workload not found", analysis.ErrWorkloadNotFound, http.StatusNotFound},
+		{"run not found", analysis.ErrRunNotFound, http.StatusNotFound},
+		{"profile not ready", analysis.ErrProfileNotReady, http.StatusNotFound},
+		{"queue full", analysis.ErrQueueFull, http.StatusServiceUnavailable},
+		{"read plane unavailable", analysis.ErrReadPlaneUnavailable, http.StatusServiceUnavailable},
+		{"internal error is generic", errors.New("sqlite: database is locked at C:\\secret\\path.db"), http.StatusInternalServerError},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &fakeAPI{getErr: tc.apiErr, profileErr: tc.apiErr, createErr: tc.apiErr}
+
+			// 通过 GET /analyses/{id} 触发错误映射。
+			recorder := doRequest(t, newServer(api), http.MethodGet, "/api/v1/analyses/run_x", "")
+
+			if recorder.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%s)", recorder.Code, tc.wantStatus, recorder.Body.String())
+			}
+
+			body := recorder.Body.String()
+			// 绝不能回显原始内部错误。
+			for _, leaked := range []string{"sqlite", "C:\\secret", "database is locked", "analysis:"} {
+				if strings.Contains(body, leaked) {
+					t.Errorf("response leaked internal detail %q: %s", leaked, body)
+				}
+			}
+		})
+	}
+}
+
+// TestErrorResponseShape 验证统一错误响应结构。
+func TestErrorResponseShape(t *testing.T) {
+	recorder := doRequest(t, newServer(nil), http.MethodGet, "/api/v1/workloads", "")
+
+	var response struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if response.Error == "" {
+		t.Error("error field must be populated")
+	}
+}
+
+// TestProfileEndpointWithAnalysisRunQuery 验证按运行 ID 读取 Profile。
+func TestProfileEndpointWithAnalysisRunQuery(t *testing.T) {
+	api := &fakeAPI{profile: sampleProfile()}
+
+	target := "/api/v1/workloads/demo-cluster/payment/Deployment/payment-api/profile?analysis_run_id=run_01J8ZN00000000000000000001"
+	recorder := doRequest(t, newServer(api), http.MethodGet, target, "")
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", recorder.Code, recorder.Body.String())
+	}
+	if api.lastRunID != "run_01J8ZN00000000000000000001" {
+		t.Errorf("run id passed to service = %q", api.lastRunID)
+	}
+}
+
+// TestHealthinessOfEmptyWorkloadList 验证空列表仍然返回 200 与 supported_kinds。
+//
+// 空列表与“读不到集群”是两件事：前者是有效结论，后者必须报错。
+func TestHealthinessOfEmptyWorkloadList(t *testing.T) {
+	recorder := doRequest(t, newServer(&fakeAPI{}), http.MethodGet, "/api/v1/workloads", "")
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+
+	var response struct {
+		Items          []any    `json:"items"`
+		SupportedKinds []string `json:"supported_kinds"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if response.Items == nil {
+		t.Error("items must be an empty array, not null")
+	}
+	if len(response.SupportedKinds) != 1 {
+		t.Errorf("supported_kinds = %v", response.SupportedKinds)
+	}
+}
+
+// guard: 确保测试替身完整实现接口。
+var _ httpapi.AnalysisAPI = (*fakeAPI)(nil)
+
+// guard: 上下文类型在测试中可用（避免未使用导入）。
+var _ = workloadcontext.WorkloadContext{}

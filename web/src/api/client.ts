@@ -1,0 +1,148 @@
+/**
+ * KubeGuard Fusion 前端 HTTP 客户端。
+ *
+ * 约定：
+ *   - 前端只调用后端 HTTP API，不直接接触 Kubernetes；
+ *   - 所有请求走 /api/v1（开发期由 Vite proxy 转发到 Go 服务）；
+ *   - 错误消息只使用后端返回的安全文案，不回显原始响应体。
+ */
+
+import type {
+  AnalysisRunResponse,
+  AnalysisRunStatus,
+  CreateAnalysisResponse,
+  HealthResponse,
+  ProfileSkeleton,
+  ListWorkloadsResponse,
+  WorkloadRef,
+} from './types'
+
+const API_BASE = '/api/v1'
+
+/** ApiError 携带 HTTP 状态码与安全错误消息。 */
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+/** 统一请求封装。 */
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      headers: { 'Content-Type': 'application/json' },
+      ...init,
+    })
+  } catch {
+    // 网络层失败：不暴露底层细节。
+    throw new ApiError(0, '无法连接到后端服务')
+  }
+
+  if (!response.ok) {
+    // 后端已经保证错误文案是安全的；解析失败时回退到通用文案。
+    let message = `请求失败（HTTP ${response.status}）`
+    try {
+      const body = (await response.json()) as { error?: string }
+      if (body?.error) {
+        message = body.error
+      }
+    } catch {
+      // 保持通用文案
+    }
+    throw new ApiError(response.status, message)
+  }
+
+  return (await response.json()) as T
+}
+
+/** 查询基础设施健康状态。 */
+export async function fetchHealth(): Promise<HealthResponse> {
+  // /health 不在 /api/v1 之下（M1-001 冻结的既有端点），因此直接 fetch。
+  let response: Response
+  try {
+    response = await fetch('/health')
+  } catch {
+    throw new ApiError(0, '无法连接到后端服务')
+  }
+  if (!response.ok) {
+    throw new ApiError(response.status, `请求失败（HTTP ${response.status}）`)
+  }
+  return (await response.json()) as HealthResponse
+}
+
+/** 列出 Workload（仅 Deployment）。 */
+export function fetchWorkloads(namespace?: string): Promise<ListWorkloadsResponse> {
+  const query = namespace ? `?namespace=${encodeURIComponent(namespace)}` : ''
+  return request<ListWorkloadsResponse>(`/workloads${query}`)
+}
+
+/** 创建一个分析运行，立即返回 analysis_run_id。 */
+export function createAnalysis(ref: WorkloadRef): Promise<CreateAnalysisResponse> {
+  return request<CreateAnalysisResponse>('/analyses', {
+    method: 'POST',
+    body: JSON.stringify({
+      cluster: ref.cluster,
+      namespace: ref.namespace,
+      kind: ref.kind,
+      name: ref.name,
+    }),
+  })
+}
+
+/** 查询一次分析的当前状态。 */
+export function fetchAnalysis(runId: string): Promise<AnalysisRunResponse> {
+  return request<AnalysisRunResponse>(`/analyses/${encodeURIComponent(runId)}`)
+}
+
+/** 查询某个 Workload 最新的 Profile。 */
+export function fetchProfile(ref: WorkloadRef): Promise<ProfileSkeleton> {
+  const path = `/workloads/${encodeURIComponent(ref.cluster)}/${encodeURIComponent(
+    ref.namespace,
+  )}/${encodeURIComponent(ref.kind)}/${encodeURIComponent(ref.name)}/profile`
+  return request<ProfileSkeleton>(path)
+}
+
+/** 轮询一次分析直到进入终态。 */
+export async function pollAnalysis(
+  runId: string,
+  onUpdate: (response: AnalysisRunResponse) => void,
+  options: { intervalMs?: number; timeoutMs?: number } = {},
+): Promise<AnalysisRunResponse> {
+  const intervalMs = options.intervalMs ?? 1000
+  const timeoutMs = options.timeoutMs ?? 60_000
+  const deadline = Date.now() + timeoutMs
+
+  for (;;) {
+    const response = await fetchAnalysis(runId)
+    onUpdate(response)
+
+    // 终态判定直接使用 canonical AnalysisRunStatus。
+    if (isTerminalRunStatus(response.status)) {
+      return response
+    }
+    if (Date.now() > deadline) {
+      throw new ApiError(0, '分析超时，请稍后重试')
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs))
+  }
+}
+
+/**
+ * 判断 canonical 运行状态是否为终态。
+ *
+ * 与后端 domain.AnalysisRunStatus.IsTerminal 保持一致：
+ * PENDING 与 RUNNING 都不是终态。
+ */
+export function isTerminalRunStatus(status: AnalysisRunStatus): boolean {
+  return (
+    status === 'SUCCEEDED' ||
+    status === 'PARTIAL' ||
+    status === 'FAILED' ||
+    status === 'INVALIDATED'
+  )
+}
