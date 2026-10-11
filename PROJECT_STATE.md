@@ -6,15 +6,17 @@
 > 若与 architecture docs 冲突，以 architecture docs 为准。
 
 ---
-## 1.Current Milestone: M1 Platform Skeleton
-Status: PASS / FROZEN
+## 1.Current Milestone: M2 Preventive Security Loop
+Status: IN PROGRESS（TASK-M2-001B 已实现，等待人工审查）
+
+Previous Milestone: M1 Platform Skeleton — PASS / FROZEN
 
 TASK-M1-005: PASS
 Real K3s Gate: PASS
 Frontend Gate: PASS
 Runtime Health Positive/Negative Tests: PASS
 
-Next Milestone: M2 Preventive Security Loop
+Next Milestone: M3 Attack Surface
 
 ---
 
@@ -29,6 +31,7 @@ Next Milestone: M2 Preventive Security Loop
 | TASK-M1-004 M1 Final Freeze & UX Closeout | **PASS** |
 | TASK-M1-005 Runtime Health Semantics Final Fix | **PASS** |
 | **M1 Platform Skeleton** | **PASS / FROZEN**（待人工回归确认） |
+| TASK-M2-001B KubeGuard-Lite v0.2.0 Go Adapter | PASS（真实 Python Contract 测试 4/4；Codex 本地验收，待人工审查） |
 
 M1 三级状态（全部达成）：
 
@@ -273,8 +276,12 @@ SourceHealth 持久化
 ## 7. Current Task
 
 ```text
-TASK-M1-005（Runtime Health Semantics Final Fix）—— 已完成。
-M1 Freeze 在本任务人工回归后正式确认。
+TASK-M2-001B KubeGuard-Lite v0.2.0 Go Adapter —— 实现与最终验收完成，等待人工审查。
+M0/M1 的 PASS / FROZEN 状态保持不变。
+go fmt ./...、go vet ./...、go test -count=1 ./cmd/... ./internal/...、
+go test -race -count=1 ./internal/adapters/kubeguard、git diff --check 均通过。
+真实 Python 子进程 Contract 测试 4/4 通过：COMPLETED/0 Findings、COMPLETED/有 Findings、
+PARTIAL、结构化 FAILED/非零退出码；schema_version=1.0、scanner_version=0.2.0。
 ```
 
 ---
@@ -282,10 +289,12 @@ M1 Freeze 在本任务人工回归后正式确认。
 ## 8. Next Task
 
 ```text
-M2 Preventive Security Loop（`06` 10/09–10/11），在新的 DSH Session 中开始。
+TASK-M2-002 建议：Live Workload Manifest Normalizer → KubeGuard Adapter 编排。
+  Adapter 已准备好受控 YAML 文件/目录扫描接口；下一步只负责从现有 Workload 模型生成临时、只读候选 YAML 并接入 Q2 分析端口。
+  集成测试优先使用 KUBEGUARD_LITE_PYTHON；未设置时自动发现仓库内 var/venvs/kgl。当前本机真实集成验收已通过。
 
 建议顺序（`06` §1 的 vertical slice 原则，不要"模块学完再集成"）：
-  1. Q2 KubeGuard-Lite 集成（最成熟、最可控的既有资产）
+  1. 完成 M2-002 Manifest Normalizer 与 Q2 Analyzer 接口
      → 产出 Finding + ControlDecision，进入 Scenario A
   2. Q1 Trivy / Cosign（供应链证据）
   3. Scenario A 端到端：unsafe candidate → detect → deny/prevent → fix → verify

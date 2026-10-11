@@ -1,0 +1,3 @@
+[submodule "engines/kubeguard-lite"]
+	path = engines/kubeguard-lite
+	url = https://github.com/richu-dongsheng/kubeguard-lite-k8s-yaml-security-scanner.git
