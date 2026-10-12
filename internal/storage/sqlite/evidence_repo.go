@@ -33,6 +33,16 @@ func (r *EvidenceRepo) Save(ctx context.Context, e domain.Evidence) error {
 	if r == nil || r.db == nil {
 		return errors.New("sqlite: evidence repository is not open")
 	}
+	return insertEvidence(ctx, r.db, e)
+}
+
+type contextSQLExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+// insertEvidence is shared by the single-row repository and the Q2 batch
+// transaction so both paths apply identical validation and column mapping.
+func insertEvidence(ctx context.Context, execer contextSQLExecer, e domain.Evidence) error {
 	if err := requireNonEmpty("evidence_id", e.EvidenceID); err != nil {
 		return err
 	}
@@ -47,7 +57,7 @@ func (r *EvidenceRepo) Save(ctx context.Context, e domain.Evidence) error {
 
 	loc := locationOf(e.SubjectRef)
 
-	_, err = r.db.ExecContext(ctx, `
+	_, err = execer.ExecContext(ctx, `
 		INSERT INTO evidence (
 			evidence_id, schema_version, source, evidence_type,
 			subject_kind, cluster, namespace, workload_kind, workload_name, workload_key, image_digest,

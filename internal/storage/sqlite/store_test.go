@@ -80,6 +80,66 @@ func TestMigrationsAreIdempotent(t *testing.T) {
 	}
 }
 
+// TestMigrationUpgradeFromV3PreservesExistingData exercises the migration-v4
+// path against a populated, temporary database that represents a prior schema
+// version. It never opens or mutates a project-owner database.
+func TestMigrationUpgradeFromV3PreservesExistingData(t *testing.T) {
+	store := newStore(t)
+	ctx := context.Background()
+	runID := "run_01J8ZN00000000000000000094"
+	saveRunFor(t, store, runID)
+
+	evidence := domain.Evidence{
+		SchemaVersion:  domain.SchemaVersion,
+		EvidenceID:     "evd_01J8ZN00000000000000000094",
+		Source:         "TRIVY",
+		EvidenceType:   "SCAN_RESULT",
+		SubjectRef:     domain.Subject{Kind: domain.SubjectKindImage, Image: &domain.ImageRef{Registry: "ghcr.io", Repository: "demo/api", Digest: "sha256:abc"}},
+		AssertionLevel: domain.AssertionObserved,
+		Summary:        "existing sanitized scan evidence",
+		CollectedAt:    testTime,
+		Producer:       "trivy-adapter",
+		AnalysisRunID:  runID,
+	}
+	if err := store.Repositories().Evidence.Save(ctx, evidence); err != nil {
+		t.Fatalf("save pre-upgrade evidence: %v", err)
+	}
+
+	// Recreate the exact upgrade boundary: version 1-3 objects and data remain,
+	// while the v4-only index and migration marker are absent.
+	if _, err := store.DB().ExecContext(ctx, `DROP INDEX IF EXISTS idx_q2_kubeguard_scan_run`); err != nil {
+		t.Fatalf("remove v4 index from test database: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 4`); err != nil {
+		t.Fatalf("remove v4 marker from test database: %v", err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("upgrade populated v3 test database: %v", err)
+	}
+
+	got, err := store.Repositories().Evidence.GetByID(ctx, evidence.EvidenceID)
+	if err != nil {
+		t.Fatalf("read evidence after upgrade: %v", err)
+	}
+	assertEvidenceEqual(t, got, evidence)
+
+	var version int
+	if err := store.DB().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
+		t.Fatalf("read migration version: %v", err)
+	}
+	if version != 4 {
+		t.Fatalf("schema migration version = %d, want 4", version)
+	}
+	var unique int
+	if err := store.DB().QueryRowContext(ctx, `
+		SELECT "unique" FROM pragma_index_list('evidence') WHERE name = 'idx_q2_kubeguard_scan_run'`).Scan(&unique); err != nil {
+		t.Fatalf("read Q2 uniqueness index: %v", err)
+	}
+	if unique != 1 {
+		t.Fatalf("Q2 migration index unique = %d, want 1", unique)
+	}
+}
+
 // TestOpenRejectsEmptyPath verifies construction validation.
 func TestOpenRejectsEmptyPath(t *testing.T) {
 	if _, err := sqlite.Open(context.Background(), sqlite.Options{Path: "  "}); err == nil {

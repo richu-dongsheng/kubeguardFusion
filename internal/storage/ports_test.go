@@ -23,6 +23,21 @@ func (f *fakeAnalysisRuns) Save(_ context.Context, run domain.AnalysisRun) error
 	return nil
 }
 
+func (f *fakeAnalysisRuns) ClaimPending(_ context.Context, id string) (domain.AnalysisRun, bool, error) {
+	run, exists := f.byID[id]
+	if !exists || run.Status != domain.RunStatusPending {
+		return domain.AnalysisRun{}, false, nil
+	}
+	run.Status = domain.RunStatusRunning
+	for i := range run.StageStatuses {
+		if run.StageStatuses[i].Status == domain.StageStatusPending {
+			run.StageStatuses[i].Status = domain.StageStatusRunning
+		}
+	}
+	f.byID[id] = run
+	return run, true, nil
+}
+
 func (f *fakeAnalysisRuns) Update(_ context.Context, run domain.AnalysisRun) error {
 	if _, exists := f.byID[run.AnalysisRunID]; !exists {
 		return storage.ErrNotFound

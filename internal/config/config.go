@@ -47,6 +47,7 @@ type Config struct {
 	Storage       StorageConfig       `yaml:"storage"`
 	Cluster       ClusterConfig       `yaml:"cluster"`
 	EvidenceStore EvidenceStoreConfig `yaml:"evidence_store"`
+	Q2            Q2Config            `yaml:"q2"`
 
 	// sourcePath is the file this configuration was loaded from, if any. It is
 	// unexported so it is never serialized back out.
@@ -106,6 +107,18 @@ type EvidenceStoreConfig struct {
 	// "use DefaultEvidenceMaxBytes".
 	MaxBytes int64 `yaml:"max_bytes"`
 }
+
+// Q2Config optionally enables the local KubeGuard-Lite scanner for live
+// Deployment analysis. An empty PythonExecutable leaves the existing M1
+// AnalysisRun skeleton available with Q2 explicitly unanalysed.
+type Q2Config struct {
+	PythonExecutable string `yaml:"python_executable"`
+	EngineDir        string `yaml:"engine_dir"`
+	SnapshotDir      string `yaml:"snapshot_dir"`
+}
+
+// Configured reports whether the complete Q2 scanner boundary is configured.
+func (c Q2Config) Configured() bool { return strings.TrimSpace(c.PythonExecutable) != "" }
 
 // Port accepts either a YAML integer (port: 8080) or a quoted string
 // (port: "8080"), so a copied example file cannot fail to parse.
@@ -245,6 +258,20 @@ func (c Config) Validate() error {
 	if c.EvidenceStore.MaxBytes < 0 {
 		return errors.New("config: evidence_store.max_bytes must not be negative")
 	}
+	q2Fields := []string{c.Q2.PythonExecutable, c.Q2.EngineDir, c.Q2.SnapshotDir}
+	configured := 0
+	for _, field := range q2Fields {
+		if strings.TrimSpace(field) != "" {
+			configured++
+		}
+	}
+	if configured != 0 && configured != len(q2Fields) {
+		return errors.New("config: q2 requires python_executable, engine_dir, and snapshot_dir together")
+	}
+	if strings.ContainsRune(c.Q2.PythonExecutable, '\x00') || strings.ContainsRune(c.Q2.EngineDir, '\x00') ||
+		strings.ContainsRune(c.Q2.SnapshotDir, '\x00') {
+		return errors.New("config: q2 paths contain an invalid character")
+	}
 	if err := c.Cluster.validate(); err != nil {
 		return err
 	}
@@ -334,6 +361,12 @@ func (c *Config) resolvePaths() error {
 	// 相对路径相对于配置文件目录，绝对路径保持绝对语义。
 	c.Cluster.ReadKubeconfigPath = resolveOptionalPath(baseDir, c.Cluster.ReadKubeconfigPath)
 	c.Cluster.WriteKubeconfigPath = resolveOptionalPath(baseDir, c.Cluster.WriteKubeconfigPath)
+	c.Q2.EngineDir = resolveOptionalPath(baseDir, c.Q2.EngineDir)
+	c.Q2.SnapshotDir = resolveOptionalPath(baseDir, c.Q2.SnapshotDir)
+	if strings.TrimSpace(c.Q2.PythonExecutable) != "" &&
+		(filepath.IsAbs(c.Q2.PythonExecutable) || strings.ContainsAny(c.Q2.PythonExecutable, `/\\`) || filepath.VolumeName(c.Q2.PythonExecutable) != "") {
+		c.Q2.PythonExecutable = resolvePath(baseDir, c.Q2.PythonExecutable)
+	}
 
 	if c.EvidenceStore.MaxBytes == 0 {
 		c.EvidenceStore.MaxBytes = DefaultEvidenceMaxBytes
@@ -373,6 +406,9 @@ func (c Config) Redacted() Config {
 	out.Storage.EvidenceDir = redactIfSet(c.Storage.EvidenceDir)
 	out.Cluster.ReadKubeconfigPath = redactIfSet(c.Cluster.ReadKubeconfigPath)
 	out.Cluster.WriteKubeconfigPath = redactIfSet(c.Cluster.WriteKubeconfigPath)
+	out.Q2.PythonExecutable = redactIfSet(c.Q2.PythonExecutable)
+	out.Q2.EngineDir = redactIfSet(c.Q2.EngineDir)
+	out.Q2.SnapshotDir = redactIfSet(c.Q2.SnapshotDir)
 	out.sourcePath = redactIfSet(c.sourcePath)
 	return out
 }

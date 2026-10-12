@@ -56,6 +56,28 @@ func TestParseContractFindingShapeAndSeverityCounts(t *testing.T) {
 	}
 }
 
+func TestParseContractAcceptsCriticalSeverityExtension(t *testing.T) {
+	contract := `{"schema_version":"1.0","scanner_version":"0.2.0","status":"COMPLETED","resource_counts":{"total":1,"scanned":1,"skipped":0},"finding_counts":{"CRITICAL":1,"HIGH":0,"MEDIUM":0,"LOW":0,"UNKNOWN":0,"total":1},"findings":[{"rule_id":"KGL-SEC-001","severity":"CRITICAL","category":"Workload","message":"risk message","reason":"risk reason","suggestion":"risk suggestion","resource":{"kind":"Deployment","namespace":"default","name":"demo"},"path":"spec.template.spec.containers[0].securityContext.privileged","container":{"name":"app","type":"container","index":0},"auto_fixable":false}],"skipped_resources":[],"diagnostics":[]}`
+	result, err := parseContract([]byte(contract))
+	if err != nil {
+		t.Fatalf("parseContract() error = %v", err)
+	}
+	if result.FindingCounts.Critical != 1 || result.Findings[0].Severity != "CRITICAL" {
+		t.Fatalf("CRITICAL severity was not preserved: %#v", result)
+	}
+}
+
+func TestParseContractAcceptsUnknownSeverity(t *testing.T) {
+	contract := `{"schema_version":"1.0","scanner_version":"0.2.0","status":"COMPLETED","resource_counts":{"total":1,"scanned":1,"skipped":0},"finding_counts":{"HIGH":0,"MEDIUM":0,"LOW":0,"UNKNOWN":1,"total":1},"findings":[{"rule_id":"KGL-SEC-999","severity":"UNKNOWN","category":"Workload","message":"risk message","reason":"risk reason","suggestion":"risk suggestion","resource":{"kind":"Deployment","namespace":"default","name":"demo"},"path":"spec.template.spec.securityContext.runAsUser","container":null,"auto_fixable":null}],"skipped_resources":[],"diagnostics":[]}`
+	result, err := parseContract([]byte(contract))
+	if err != nil {
+		t.Fatalf("parseContract() rejected legal UNKNOWN severity: %v", err)
+	}
+	if result.FindingCounts.Unknown != 1 || result.Findings[0].Severity != "UNKNOWN" {
+		t.Fatalf("UNKNOWN severity/count were not preserved: %#v", result)
+	}
+}
+
 func TestParseContractRejectsSchemaStatusCountsAndRequiredFields(t *testing.T) {
 	tests := []struct {
 		name    string

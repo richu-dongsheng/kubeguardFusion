@@ -129,7 +129,10 @@ func integrationPython(repoRoot string) (string, string) {
 }
 
 func pythonScannerReadiness(python string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// On Windows, importing the scanner dependencies can take several seconds
+	// on a cold interpreter start. Keep readiness bounded without mistaking a
+	// slow but healthy local venv for missing dependencies.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	version, ok := runPythonPreflight(ctx, python, "--version")
 	if !ok {

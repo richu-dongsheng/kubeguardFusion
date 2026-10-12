@@ -349,3 +349,70 @@ button.secondary[aria-pressed='true'] {
   color: var(--selected-text);
 }
 
+/* Q2 Profile projection: keep scan facts visually separate from risk decisions. */
+.q2-panel {
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.q2-kv {
+  margin: 14px 0;
+}
+
+.q2-diagnostics,
+.q2-findings {
+  margin-top: 14px;
+}
+
+.q2-diagnostics {
+  padding: 10px 12px;
+  border-left: 3px solid var(--warn-text);
+  background: var(--panel-bg);
+}
+
+.q2-diagnostics ul {
+  margin: 8px 0 0;
+  padding-left: 20px;
+}
+
+.q2-findings h4 {
+  margin: 0 0 8px;
+}
+
+.q2-finding {
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-bg);
+}
+
+.q2-finding > :last-child {
+  margin-bottom: 0;
+}
+
+.q2-suggestion {
+  padding-left: 10px;
+  border-left: 2px solid var(--accent);
+}
+
+.q2-complete-zero,
+.q2-complete-findings {
+  padding: 10px 12px;
+  border-left: 3px solid var(--ok-text);
+  background: var(--panel-bg);
+}
+
+@media (max-width: 640px) {
+  .q2-kv {
+    grid-template-columns: 1fr;
+    gap: 2px;
+  }
+
+  .q2-kv dd {
+    margin-bottom: 8px;
+    overflow-wrap: anywhere;
+  }
+}
+

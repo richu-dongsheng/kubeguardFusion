@@ -431,6 +431,66 @@ func TestProfileEndpointByWorkloadPath(t *testing.T) {
 	}
 }
 
+func TestProfileEndpointReturnsQ2FindingAndCoverageWithoutFilesystemReference(t *testing.T) {
+	profile := sampleProfile()
+	profile.RunStatus = domain.RunStatusPartial
+	profile.StageAnalysis[1].State = analysis.StageAnalysisSucceeded
+	containerIndex := int64(0)
+	profile.Q2Scan = &analysis.Q2ScanProfile{
+		AnalysisRunID: profile.AnalysisRunID, WorkloadUID: "uid-123", WorkloadGeneration: 4,
+		WorkloadResourceVersion: "opaque-rv", ScannerStatus: "COMPLETED", ScannerVersion: "0.2.0",
+		SchemaVersion: "1.0", CompleteCoverage: true, TotalResources: 1, ScannedResources: 1,
+		FindingCount: 1, EvidenceID: "evd_01J8ZN00000000000000000001", EvidenceSummary: "KubeGuard-Lite COMPLETED scan for payment-api: 1 finding(s).",
+		Findings: []analysis.Q2FindingProfile{{
+			FindingID: "fnd_01J8ZN00000000000000000001", EvidenceID: "evd_01J8ZN00000000000000000001",
+			RuleID: "KGL-SEC-001", Severity: domain.RiskLevelHigh, Message: "Privileged container",
+			Suggestion: "disable privileged mode", ResourceKind: "Deployment", Namespace: "payment", ResourceName: "payment-api",
+			Path:      "spec.template.spec.containers[0].securityContext.privileged",
+			Container: &analysis.Q2ContainerLocation{Type: "container", Name: "app", Index: &containerIndex},
+		}}, SkippedResources: []analysis.Q2SkippedResource{}, Diagnostics: []analysis.Q2ProfileDiagnostic{},
+	}
+	recorder := doRequest(t, newServer(&fakeAPI{profile: profile}), http.MethodGet,
+		"/api/v1/workloads/demo-cluster/payment/Deployment/payment-api/profile", "")
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", recorder.Code, recorder.Body.String())
+	}
+	var response struct {
+		RunStatus string `json:"run_status"`
+		Q2Scan    struct {
+			ScannerStatus string `json:"scanner_status"`
+			EvidenceID    string `json:"evidence_id"`
+			Findings      []struct {
+				RuleID     string `json:"rule_id"`
+				Severity   string `json:"severity"`
+				EvidenceID string `json:"evidence_id"`
+				Container  struct {
+					Name  string `json:"name"`
+					Index *int64 `json:"index"`
+				} `json:"container"`
+			} `json:"findings"`
+		} `json:"q2_scan"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode Q2 Profile: %v", err)
+	}
+	if response.Q2Scan.ScannerStatus != "COMPLETED" || response.Q2Scan.EvidenceID == "" || len(response.Q2Scan.Findings) != 1 ||
+		response.Q2Scan.Findings[0].RuleID != "KGL-SEC-001" || response.Q2Scan.Findings[0].Severity != "HIGH" ||
+		response.Q2Scan.Findings[0].EvidenceID != response.Q2Scan.EvidenceID || response.Q2Scan.Findings[0].Container.Name != "app" ||
+		response.Q2Scan.Findings[0].Container.Index == nil || *response.Q2Scan.Findings[0].Container.Index != 0 {
+		t.Fatalf("Q2 finding/coverage projection incomplete: %#v", response.Q2Scan)
+	}
+	if response.RunStatus != string(domain.RunStatusPartial) {
+		// A Q2-complete scan can coexist with an overall PARTIAL AnalysisRun
+		// because Q1/Q3/Q4/Q5 remain outside the current execution plan.
+		t.Fatalf("fixture run_status = %q, want the independent AnalysisRun status", response.RunStatus)
+	}
+	for _, forbidden := range []string{"evidence://", "private/path", "RawRef", "kubeconfig", "token"} {
+		if strings.Contains(strings.ToLower(recorder.Body.String()), strings.ToLower(forbidden)) {
+			t.Errorf("Profile API leaked %q: %s", forbidden, recorder.Body.String())
+		}
+	}
+}
+
 // TestProfileSerializesRealRiskValuesWhenPresent 验证有真实结论时能正常序列化。
 //
 // 与"未分析必须为 null"配套：一旦 Q5 真的产出结论，

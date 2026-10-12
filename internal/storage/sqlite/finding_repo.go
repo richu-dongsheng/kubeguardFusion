@@ -25,6 +25,12 @@ func (r *FindingRepo) Save(ctx context.Context, f domain.Finding) error {
 	if r == nil || r.db == nil {
 		return errors.New("sqlite: finding repository is not open")
 	}
+	return insertFinding(ctx, r.db, f)
+}
+
+// insertFinding is shared with the Q2 batch transaction to keep validation,
+// canonical JSON and indexed columns consistent with the single-row port.
+func insertFinding(ctx context.Context, execer contextSQLExecer, f domain.Finding) error {
 	if err := requireNonEmpty("finding_id", f.FindingID); err != nil {
 		return err
 	}
@@ -39,7 +45,7 @@ func (r *FindingRepo) Save(ctx context.Context, f domain.Finding) error {
 
 	loc := locationOf(f.SubjectRef)
 
-	_, err = r.db.ExecContext(ctx, `
+	_, err = execer.ExecContext(ctx, `
 		INSERT INTO findings (
 			finding_id, schema_version, stage, scope,
 			subject_kind, cluster, namespace, workload_kind, workload_name, workload_key, image_digest,

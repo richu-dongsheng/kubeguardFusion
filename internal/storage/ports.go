@@ -36,6 +36,11 @@ var (
 type AnalysisRunRepository interface {
 	// Save inserts a new run.
 	Save(ctx context.Context, run domain.AnalysisRun) error
+	// ClaimPending atomically transitions one PENDING run to RUNNING. It returns
+	// claimed=false when another worker already claimed or completed the run.
+	// This is the worker's idempotency boundary; a duplicate queue delivery must
+	// never start a second scan for the same AnalysisRun.
+	ClaimPending(ctx context.Context, analysisRunID string) (run domain.AnalysisRun, claimed bool, err error)
 	// Update replaces an existing run. It is used for status transitions such as
 	// RUNNING -> SUCCEEDED/PARTIAL/FAILED/INVALIDATED and for attaching the
 	// completed_at timestamp.
@@ -86,6 +91,13 @@ type FindingRepository interface {
 	// The Risk Engine and correlators use it to avoid counting the same risk
 	// essence twice (01 §5.3, 02 §14).
 	ListByCanonicalKey(ctx context.Context, canonicalKey string, limit int) ([]domain.Finding, error)
+}
+
+// Q2ResultWriter writes one Q2 scan Evidence record and all of its Findings in
+// a single metadata transaction. Raw Evidence bytes remain in EvidenceFS.
+// Repeated writes for the same AnalysisRun must fail as a controlled conflict.
+type Q2ResultWriter interface {
+	SaveQ2Result(ctx context.Context, evidence domain.Evidence, findings []domain.Finding) error
 }
 
 // Repositories bundles the repositories this layer owns.

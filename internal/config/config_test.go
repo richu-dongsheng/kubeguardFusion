@@ -233,6 +233,55 @@ func TestLoadKeepsAbsoluteKubeconfigPathAbs(t *testing.T) {
 	}
 }
 
+func TestQ2PathsResolveFromConfigDirectoryAndRedact(t *testing.T) {
+	root := t.TempDir()
+	configDir := filepath.Join(root, "configs", "local")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(configDir, "app.yaml")
+	contents := "q2:\n" +
+		"  python_executable: \"./venvs/kgl/python.exe\"\n" +
+		"  engine_dir: \"../../engines/kubeguard-lite\"\n" +
+		"  snapshot_dir: \"../../var/q2-scan\"\n"
+	if err := os.WriteFile(configPath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+	if !cfg.Q2.Configured() {
+		t.Fatal("Q2 config should be enabled")
+	}
+	for name, got := range map[string]string{
+		"python":   cfg.Q2.PythonExecutable,
+		"engine":   cfg.Q2.EngineDir,
+		"snapshot": cfg.Q2.SnapshotDir,
+	} {
+		if !filepath.IsAbs(got) {
+			t.Errorf("%s path is not absolute: %q", name, got)
+		}
+	}
+	wantPython := filepath.Clean(filepath.Join(configDir, "venvs", "kgl", "python.exe"))
+	if cfg.Q2.PythonExecutable != wantPython {
+		t.Errorf("python path = %q, want %q", cfg.Q2.PythonExecutable, wantPython)
+	}
+	redacted := cfg.Redacted()
+	if redacted.Q2.PythonExecutable != "<redacted>" || redacted.Q2.EngineDir != "<redacted>" || redacted.Q2.SnapshotDir != "<redacted>" {
+		t.Errorf("Q2 paths were not redacted: %+v", redacted.Q2)
+	}
+}
+
+func TestQ2ConfigMustBeComplete(t *testing.T) {
+	cfg := config.Default()
+	cfg.Q2.EngineDir = "./engines/kubeguard-lite"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("partial Q2 config must be rejected")
+	}
+}
+
 // TestLoadRelativeKubeconfigMissingIsClearAndRedacted 覆盖第 7 项要求：
 // 文件不存在时给出清晰且脱敏的错误。
 func TestLoadRelativeKubeconfigMissingIsClearAndRedacted(t *testing.T) {

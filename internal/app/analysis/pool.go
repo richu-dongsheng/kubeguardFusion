@@ -45,6 +45,8 @@ type Handler func(ctx context.Context, job Job) error
 type Pool struct {
 	handler Handler
 	queue   chan Job
+	ctx     context.Context
+	cancel  context.CancelFunc
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -88,11 +90,14 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 		queueSize = DefaultQueueSize
 	}
 
+	workerCtx, cancel := context.WithCancel(context.Background())
 	pool := &Pool{
 		handler: opts.Handler,
 		queue:   make(chan Job, queueSize),
 		done:    make(chan struct{}),
 		workers: workers,
+		ctx:     workerCtx,
+		cancel:  cancel,
 	}
 
 	pool.wg.Add(workers)
@@ -115,7 +120,7 @@ func (p *Pool) run() {
 			}
 			// handler 内部必须自己处理错误：单次分析失败不能杀死 worker，
 			// 否则后续任务将永远无人处理。
-			_ = p.handler(context.Background(), job)
+			_ = p.handler(p.ctx, job)
 		}
 	}
 }
@@ -161,14 +166,18 @@ func (p *Pool) Workers() int {
 
 // Close 停止接收新任务并等待在执行的 worker 结束。
 //
-// Close 是幂等的：重复调用安全。已经排队的任务会被 worker 继续处理完，
-// 因为它们对应的 AnalysisRun 已经落库，丢弃会让运行永久卡在 RUNNING。
+// Close 是幂等的：重复调用安全。关闭时取消正在运行的分析，使读取器和
+// 子进程及时收尾；尚未取出的 Job 保留在持久化 PENDING 状态，由启动时
+// Reconcile 明确收尾，避免在关闭的服务中伪造执行结果。
 func (p *Pool) Close() {
 	if p == nil {
 		return
 	}
 	p.closeOnce.Do(func() {
 		close(p.done)
+		// Cancel active readers/scanners before waiting. The handler uses a
+		// separate bounded context to persist the terminal Run status.
+		p.cancel()
 		p.wg.Wait()
 	})
 }

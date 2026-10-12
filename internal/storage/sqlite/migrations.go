@@ -278,6 +278,15 @@ var migrations = []migration{
 				ON workload_profiles (workload_key, created_at DESC)`,
 		},
 	},
+	{
+		Version: 4,
+		Name:    "q2_kubeguard_scan_result_once_per_analysis_run",
+		Statements: []string{
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_q2_kubeguard_scan_run
+				ON evidence (analysis_run_id)
+				WHERE source = 'KUBEGUARD' AND evidence_type = 'SCAN_RESULT' AND analysis_run_id IS NOT NULL`,
+		},
+	},
 }
 
 // SchemaVersion is the schema version this build expects after migration.

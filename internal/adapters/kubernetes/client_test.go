@@ -1,9 +1,20 @@
 package kubernetes
 
 import (
+	"context"
+	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/cluster"
+	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // The read-plane contract itself (construction, connectivity, mapping, error
@@ -112,4 +123,43 @@ func TestParseImageRef(t *testing.T) {
 // cannot silently leave the adapter incomplete.
 func TestAdapterFullySatisfiesPort(t *testing.T) {
 	var _ cluster.Reader = (*Reader)(nil)
+}
+
+func TestGetDeploymentUsesReadOnlyGetAndClassifiesErrors(t *testing.T) {
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "payment", UID: "uid-1", Generation: 2, ResourceVersion: "rv-opaque"},
+	}
+	clientset := fake.NewSimpleClientset(deployment)
+	reader, err := NewReaderWithClientset(clientset, "demo", time.Second)
+	if err != nil {
+		t.Fatalf("NewReaderWithClientset() error = %v", err)
+	}
+	got, err := reader.GetDeployment(context.Background(), "payment", "api")
+	if err != nil {
+		t.Fatalf("GetDeployment() error = %v", err)
+	}
+	if got.UID != deployment.UID || got.Generation != deployment.Generation || got.ResourceVersion != deployment.ResourceVersion {
+		t.Fatalf("GetDeployment() lost source identity metadata: %#v", got.ObjectMeta)
+	}
+	actions := clientset.Actions()
+	if len(actions) != 1 || actions[0].GetVerb() != "get" || actions[0].GetResource().Resource != "deployments" {
+		t.Fatalf("unexpected Kubernetes operations: %#v", actions)
+	}
+
+	missingClient := fake.NewSimpleClientset()
+	missingReader, _ := NewReaderWithClientset(missingClient, "demo", time.Second)
+	if _, err := missingReader.GetDeployment(context.Background(), "payment", "missing"); !errors.Is(err, cluster.ErrNotFound) {
+		t.Fatalf("not found error = %v, want cluster.ErrNotFound", err)
+	}
+
+	forbiddenClient := fake.NewSimpleClientset()
+	forbiddenClient.PrependReactor("get", "deployments", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "apps", Resource: "deployments"}, "api", errors.New("sensitive transport detail"))
+	})
+	forbiddenReader, _ := NewReaderWithClientset(forbiddenClient, "demo", time.Second)
+	if _, err := forbiddenReader.GetDeployment(context.Background(), "payment", "api"); !errors.Is(err, cluster.ErrForbidden) {
+		t.Fatalf("forbidden error = %v, want cluster.ErrForbidden", err)
+	} else if strings.Contains(err.Error(), "sensitive transport detail") {
+		t.Fatal("read error leaked underlying Kubernetes error text")
+	}
 }

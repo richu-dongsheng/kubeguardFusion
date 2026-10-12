@@ -7,7 +7,7 @@
 
 ---
 ## 1.Current Milestone: M2 Preventive Security Loop
-Status: IN PROGRESS（TASK-M2-001B 已实现，等待人工审查）
+Status: IN PROGRESS（M2-001B / M2-002 / M2-003A / M2-003B1 / M2-003B2A / TASK-M2-003B2B 已实现；等待人工审查与真实 K3s UI 验收）
 
 Previous Milestone: M1 Platform Skeleton — PASS / FROZEN
 
@@ -32,6 +32,11 @@ Next Milestone: M3 Attack Surface
 | TASK-M1-005 Runtime Health Semantics Final Fix | **PASS** |
 | **M1 Platform Skeleton** | **PASS / FROZEN**（待人工回归确认） |
 | TASK-M2-001B KubeGuard-Lite v0.2.0 Go Adapter | PASS（真实 Python Contract 测试 4/4；Codex 本地验收，待人工审查） |
+| TASK-M2-002 Live Workload Manifest Normalizer | IMPLEMENTED（Normalizer 与真实 KubeGuard-Lite 扫描测试通过，待人工审查） |
+| TASK-M2-003A Live Q2 Scanning Orchestration | IMPLEMENTED（假 Read Plane + 真实 Normalizer/Go Adapter/Python 扫描通过，待人工审查） |
+| TASK-M2-003B1 Q2 Evidence/Finding Mapper and Persistence | IMPLEMENTED（UNKNOWN Severity 整批拒绝；脱敏 Evidence + Findings 单事务写入；真实 Adapter 集成通过，待人工审查） |
+| TASK-M2-003B2A AnalysisRun Worker 与 Q2 Stage 集成 | IMPLEMENTED（现有 Worker 接入 LiveScan/ResultService；原子 Claim、取消收尾、Q2 状态与整体 PARTIAL/FAILED 语义覆盖，待人工审查） |
+| TASK-M2-003B2B Q2 Web Vertical Slice | IMPLEMENTED（复用现有 Profile API 展示已持久化 Q2 Evidence/Finding 与覆盖状态；本地 Go/前端/真实 KGL Contract 检查通过，等待人工真实 K3s UI 验收） |
 
 M1 三级状态（全部达成）：
 
@@ -41,8 +46,8 @@ IMPLEMENTED
   WorkloadContext + canonical image identity parser
   AnalysisBasis + Freshness(BasisChecker/Builder)
   AnalysisService + bounded worker pool + startup reconciliation
-  HTTP API (4 endpoints) + Profile Skeleton
-  Frontend minimal M1 UI（中文界面）
+  HTTP API (4 endpoints) + Profile Skeleton + Q2 Evidence/Finding 只读投影
+  React Workload Profile（中文界面）+ Q2 Deployment Security 卡片
 
 LOCALLY_TESTED
   gofmt -l ./cmd ./internal                     无输出
@@ -123,7 +128,7 @@ GET  /api/v1/workloads/{cluster}/{namespace}/{kind}/{name}/profile
 
 ```text
 Q1 Trivy / Cosign / SBOM / CI evidence
-Q2 KubeGuard-Lite / PSA / Kyverno / 候选补丁
+Q2 PSA / Kyverno / 候选补丁（KubeGuard-Lite LiveScan 已接入现有 AnalysisRun）
 Q3 RBAC / NetworkPolicy / AttackPath / CIS
 Q4 Falco / Tetragon / Hubble / Audit ingestion + Incident Correlator
 Q5 Risk Engine / Amplification / Risk Graph / Decision
@@ -276,33 +281,54 @@ SourceHealth 持久化
 ## 7. Current Task
 
 ```text
-TASK-M2-001B KubeGuard-Lite v0.2.0 Go Adapter —— 实现与最终验收完成，等待人工审查。
+TASK-M2-003B1 Q2 Evidence / Finding 归一化与持久化 —— 实现和验收完成，等待人工审查。
+按 Owner 决策接受合法 UNKNOWN 来源 Severity；任一 UNKNOWN 使整批 canonical Finding 映射失败，返回 UNKNOWN_SEVERITY，保留原 KGL 状态并尽可能持久化带诊断的脱敏 Evidence，不生成 SAFE / LOW。
+实现 LiveScanOutcome → 冻结 Evidence / Finding 映射：校验 AnalysisRun、Workload、UID / Generation / ResourceVersion、KGL 版本、覆盖计数及 Finding 资源身份；保留容器定位和 Evidence 关联。
+Evidence 内容使用白名单 JSON 投影，记录 Basis、scanner/schema 版本、扫描状态、覆盖、Finding、跳过项、诊断和 SHA-256；不序列化原始 Deployment 或 KGL 总评分。
+新增 SQLite Q2 批量事务写入端口，复用 Evidence / Finding 表与插入校验；migration v4 对每个 AnalysisRun 的 KUBEGUARD SCAN_RESULT 增加唯一索引，重复结果受控冲突。
+先写 EvidenceFS，再单事务写 Evidence 元数据与全部 Findings；SQLite 失败时回滚并清理本次独有 artifact。没有 SQLite 元数据的孤立文件不会被 repository 视作 Evidence。
+单元/持久化测试覆盖 COMPLETED 零/多 Finding、PARTIAL 零/有 Finding、FAILED 诊断、UNKNOWN 与混合批次拒绝、身份绑定、容器身份、幂等冲突、SQLite 回滚、EvidenceFS 超限、重启读取及脱敏。
+真实 Go Adapter + Python KubeGuard-Lite 测试实际执行并通过安全 Deployment 和 privileged / hostNetwork Deployment；另有 M2-003A 的真实 PARTIAL、结构化 FAILED 合约扫描测试通过。
+`go test -count=1 ./cmd/... ./internal/...`、`go vet ./...`、`go test -race -count=1 ./internal/q2 ./internal/storage/sqlite ./internal/adapters/kubeguard`、`gofmt -l ./cmd ./internal`、`git diff --check` 均通过。
+兼容说明：KGL 子模块当前 Contract 文档未声明 CRITICAL 计数；按 Owner 已批准的合法 Severity 策略，Go Contract 接受可选 CRITICAL 计数字段并校验一致性；未修改子模块。
+
+TASK-M2-003A Live Q2 Scanning Orchestration —— 实现与真实 Python 子进程集成验收完成，等待人工审查。
 M0/M1 的 PASS / FROZEN 状态保持不变。
-go fmt ./...、go vet ./...、go test -count=1 ./cmd/... ./internal/...、
-go test -race -count=1 ./internal/adapters/kubeguard、git diff --check 均通过。
-真实 Python 子进程 Contract 测试 4/4 通过：COMPLETED/0 Findings、COMPLETED/有 Findings、
-PARTIAL、结构化 FAILED/非零退出码；schema_version=1.0、scanner_version=0.2.0。
+TASK-M2-002 Normalizer 与 M2-001 Go Adapter 的实现和真实 Python 兼容性验收结果保留如上任务记录。
+本轮新增最小只读 Deployment 读取与应用层编排：WorkloadRef → GetDeployment → identity / AnalysisBasis 校验
+→ Manifest Normalizer → 受控临时 YAML → KubeGuard Adapter → 原样保留 KGL COMPLETED / PARTIAL / FAILED。
+真实 Go Adapter + Python 集成测试通过：安全 Deployment 为 COMPLETED / 0 Findings；privileged + hostNetwork Deployment 返回真实 Finding，
+schema_version=1.0、scanner_version=0.2.0；临时快照在成功和超时路径均清理。
+单元测试覆盖读失败分类、UID / generation / resourceVersion 不匹配、PARTIAL、结构化 FAILED 诊断保留、取消/超时、敏感字段剔除及只读操作。
+gofmt（修改文件）、go vet ./...、go test -count=1 ./cmd/... ./internal/...、
+go test -race -count=1 ./internal/q2 ./internal/adapters/kubeguard ./internal/adapters/kubernetes 已通过。
+架构注意：为复用当前 M2-002 的 `*appsv1.Deployment` Normalizer 输入，Kubernetes Reader 增加了不扩展 foundation `cluster.Reader` 的 Q2 专用只读方法；该窄接口传递 client-go Deployment 类型，需人工审查其与 `agent.md` client-go 隔离规则的边界一致性。
+已知 Normalizer 限制仍有效：client-go PodSpec 将 hostNetwork/hostPID/hostIPC 表示为 bool，无法区分 API 对象中的缺失与显式 false；Normalizer 不补写 false。
 ```
+
+TASK-M2-003B2A AnalysisRun Worker 与 Q2 Stage 集成 —— 实现完成，等待人工审查。
+本轮在现有 bounded Worker Pool 的 `Service.execute` 中接入 LiveQ2Scanner 与 Q2ResultProcessor：
+先采集并持久化 AnalysisBasis，再执行只读 Deployment → Normalizer → KubeGuard 扫描，最后以受控顺序写入 Profile 与 AnalysisRun 终态。
+Q2 `COMPLETED` / `PARTIAL` / `FAILED`、UNKNOWN_SEVERITY、读取失败、Basis 不匹配、SQLite/EvidenceFS 失败保持独立诊断；未实现的 Q1/Q3/Q4 继续保持 SKIPPED / NOT_ANALYZED，启用 Q2 的整体 Run 不伪装为 SUCCEEDED。
+AnalysisRun Repository 新增 SQLite compare-and-set `ClaimPending`，重复投递只允许一个 worker 执行；Pool Close 取消活动扫描，使用短超时上下文记录终态。Q2 Python 配置为可选 `q2.python_executable / engine_dir / snapshot_dir`，相对路径按配置文件目录解析，缺省时安全退化为 M1 行为。
+新增 Worker、SQLite claim、配置和 Q2 状态测试；未访问真实 K3s、kubeconfig 或 Kubernetes Write Plane。
+复验补充：首轮真实集成测试因 Windows Python 冷启动时导入依赖超过 5 秒，被 readiness 检查误报为 SKIP；将两个真实集成测试的有界依赖预检放宽至 20 秒后，使用 `var/venvs/kgl/Scripts/python.exe` 实际复跑，KubeGuard Contract（安全、风险、混合 Kind、无效输入）及 LiveScan 安全/风险 Deployment 均 PASS，无 SKIP。全量 `go test -count=1 ./cmd/... ./internal/...` 与 `go vet ./...` 通过；`go test -race -count=1` 对 analysis、q2、sqlite、Kubernetes 和 KubeGuard Adapter 通过；`gofmt -l ./cmd ./internal` 与 `git diff --check` 均 clean。
+
+TASK-M2-003B2B Q2 Web Vertical Slice —— 实现完成，等待人工真实 K3s UI 验收。
+复用现有 Profile API、AnalysisRun Worker、SQLite Evidence/Finding 查询与 React Workload Profile；不增加扫描流程或 HTTP 端点。Profile 投影按 AnalysisRun、Workload UID 与 AnalysisBasis 校验，只返回白名单字段及安全诊断，不返回 EvidenceFS 磁盘引用、原始 Deployment 或进程 stderr。
+Q2 卡片独立展示 Stage 状态、KGL COMPLETED/PARTIAL/FAILED、覆盖和跳过原因、版本、Evidence ID、Finding 定位/建议及 UNKNOWN_SEVERITY；整体 AnalysisRun PARTIAL 不会覆盖 Q2 自身状态，零 Finding 不生成 SAFE/LOW 文案，未接入阶段保持 NOT_ANALYZED。
+本地验证：`gofmt -l ./cmd ./internal` 无输出；`go test -count=1 ./cmd/... ./internal/...`、`go vet ./...`、`go test -v -count=1 ./internal/adapters/kubeguard`、`npm run lint`、`npm exec -- tsc -b`、`npm run build` 与 `git diff --check` 通过。真实 KubeGuard Contract 的安全、风险、混合 Kind、无效输入四项子测试实际执行 PASS；未访问真实 K3s 或 kubeconfig。
+人工验收剩余：在 Windows PowerShell 配置本机 KGL Python/engine/snapshot 路径，启动 Go 与 React，选择真实 Deployment 并确认 Profile 与 SQLite 记录。PARTIAL 可由显式声明 `spec.template.spec.os.name: windows` 的现有 Deployment 触发；若目标集群没有此对象，需由 Project Owner 决定后续测试数据安排。
 
 ---
 
 ## 8. Next Task
 
 ```text
-TASK-M2-002 建议：Live Workload Manifest Normalizer → KubeGuard Adapter 编排。
-  Adapter 已准备好受控 YAML 文件/目录扫描接口；下一步只负责从现有 Workload 模型生成临时、只读候选 YAML 并接入 Q2 分析端口。
-  集成测试优先使用 KUBEGUARD_LITE_PYTHON；未设置时自动发现仓库内 var/venvs/kgl。当前本机真实集成验收已通过。
-
-建议顺序（`06` §1 的 vertical slice 原则，不要"模块学完再集成"）：
-  1. 完成 M2-002 Manifest Normalizer 与 Q2 Analyzer 接口
-     → 产出 Finding + ControlDecision，进入 Scenario A
-  2. Q1 Trivy / Cosign（供应链证据）
-  3. Scenario A 端到端：unsafe candidate → detect → deny/prevent → fix → verify
-
-M2 开始前需要留意的 M1 遗留接口：
-  - Finding / ControlDecision 的 SQLite 表已存在，repository 端口已就绪
-  - Q1-Q5 阶段状态当前恒为 SKIPPED，接入分析器后需要改为真实状态
-  - Profile.StageAnalysis 已具备完整状态词表，可直接承载真实阶段结果
+TASK-M2-003B2B 已完成编码和本地验收，等待 Project Owner 审查及真实 K3s UI E2E。
+Q2 使用现有 `q2.python_executable / engine_dir / snapshot_dir` 配置；Windows 本地 KGL venv 路径由 `configs/local/app.yaml` 提供，相对路径按配置文件目录解析。未配置时保留 M1 的 Q2 NOT_ANALYZED 行为。
+现有 `GET /api/v1/analyses/{id}` 与 Profile 端点共同返回本次 Run 绑定的 Q2 Stage、Evidence/Finding 和覆盖投影；前端不会把历史 Profile 回退显示成本次失败 Run 的结果。
+下一步由 Project Owner 完成本地真实 Deployment 的 Analyze / Profile / SQLite 验收，再确定后续 M2 范围；不从扫描结果推导 RiskDecision，也不改动冻结模型。
 ```
 
 ---

@@ -46,11 +46,12 @@ type ResourceCounts struct {
 
 // FindingCounts contains the scanner's severity counts and total.
 type FindingCounts struct {
-	High    int64 `json:"HIGH"`
-	Medium  int64 `json:"MEDIUM"`
-	Low     int64 `json:"LOW"`
-	Unknown int64 `json:"UNKNOWN"`
-	Total   int64 `json:"total"`
+	Critical int64 `json:"CRITICAL"`
+	High     int64 `json:"HIGH"`
+	Medium   int64 `json:"MEDIUM"`
+	Low      int64 `json:"LOW"`
+	Unknown  int64 `json:"UNKNOWN"`
+	Total    int64 `json:"total"`
 }
 
 // Finding contains only fields present in Contract 1.0. Scanner severity and
@@ -96,7 +97,7 @@ type Diagnostic struct {
 
 var (
 	validSeverities = map[string]struct{}{
-		"HIGH": {}, "MEDIUM": {}, "LOW": {}, "UNKNOWN": {},
+		"CRITICAL": {}, "HIGH": {}, "MEDIUM": {}, "LOW": {}, "UNKNOWN": {},
 	}
 	validSkippedReasons = map[string]struct{}{
 		"UNSUPPORTED_KIND":                {},
@@ -181,13 +182,20 @@ func parseContract(data []byte) (Result, error) {
 	if result.FindingCounts.Low, err = requiredValue[int64](findingCountObject, "LOW"); err != nil {
 		return Result{}, ErrInvalidContract
 	}
+	// CRITICAL is an owner-approved additive severity extension. The pinned
+	// scanner currently omits this counter, which therefore defaults to zero.
+	if _, ok := findingCountObject["CRITICAL"]; ok {
+		if result.FindingCounts.Critical, err = requiredValue[int64](findingCountObject, "CRITICAL"); err != nil {
+			return Result{}, ErrInvalidContract
+		}
+	}
 	if result.FindingCounts.Unknown, err = requiredValue[int64](findingCountObject, "UNKNOWN"); err != nil {
 		return Result{}, ErrInvalidContract
 	}
 	if result.FindingCounts.Total, err = requiredValue[int64](findingCountObject, "total"); err != nil {
 		return Result{}, ErrInvalidContract
 	}
-	if result.FindingCounts.High < 0 || result.FindingCounts.Medium < 0 || result.FindingCounts.Low < 0 ||
+	if result.FindingCounts.Critical < 0 || result.FindingCounts.High < 0 || result.FindingCounts.Medium < 0 || result.FindingCounts.Low < 0 ||
 		result.FindingCounts.Unknown < 0 || result.FindingCounts.Total < 0 {
 		return Result{}, ErrInvalidContract
 	}
@@ -207,11 +215,11 @@ func parseContract(data []byte) (Result, error) {
 	if result.FindingCounts.Total != int64(len(result.Findings)) {
 		return Result{}, ErrInvalidContract
 	}
-	var severityCounts = map[string]int64{"HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
+	var severityCounts = map[string]int64{"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "UNKNOWN": 0}
 	for _, finding := range result.Findings {
 		severityCounts[finding.Severity]++
 	}
-	if severityCounts["HIGH"] != result.FindingCounts.High || severityCounts["MEDIUM"] != result.FindingCounts.Medium ||
+	if severityCounts["CRITICAL"] != result.FindingCounts.Critical || severityCounts["HIGH"] != result.FindingCounts.High || severityCounts["MEDIUM"] != result.FindingCounts.Medium ||
 		severityCounts["LOW"] != result.FindingCounts.Low || severityCounts["UNKNOWN"] != result.FindingCounts.Unknown {
 		return Result{}, ErrInvalidContract
 	}

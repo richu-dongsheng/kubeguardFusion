@@ -1,10 +1,12 @@
 // Package kubernetes implements the platform's Kubernetes read plane with
 // client-go.
 //
-// Boundary rule (TASK-M1-001, 05 §9, §48): this adapter imports client-go, and
-// nothing else in the platform does. It implements
-// internal/foundation/cluster.Reader and returns only platform snapshot types, so
-// no k8s.io/api or *kubernetes.Clientset type crosses the package boundary.
+// Boundary rule (TASK-M1-001, 05 §9, §48): the foundation cluster.Reader stays
+// snapshot-only. Q2 additionally consumes the narrow, read-only GetDeployment
+// capability because its existing M2 Normalizer accepts apps/v1 Deployment.
+// Keep this extension out of the generic foundation interface and do not expose
+// the clientset itself; the client-go type boundary is a deliberate Q2 exception
+// for owner review, not a platform-wide Kubernetes API.
 //
 // M1-001 scope is deliberately read-only:
 //
@@ -20,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -314,6 +317,26 @@ func (r *Reader) ListWorkloads(ctx context.Context, opts cluster.ListOptions) (c
 		out.Items = append(out.Items, r.toWorkloadSnapshot(&list.Items[i]))
 	}
 	return out, nil
+}
+
+// GetDeployment reads one complete Deployment for Q2 manifest normalization.
+// It remains read-only; the clientset write surface is never used here.
+func (r *Reader) GetDeployment(ctx context.Context, namespace, name string) (*appsv1.Deployment, error) {
+	if r == nil || r.clientset == nil {
+		return nil, errors.New("kubernetes: read plane is not initialized")
+	}
+	namespace = strings.TrimSpace(namespace)
+	name = strings.TrimSpace(name)
+	if namespace == "" || name == "" {
+		return nil, errors.New("kubernetes: deployment namespace and name are required")
+	}
+	callCtx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	deployment, err := r.clientset.AppsV1().Deployments(namespace).Get(callCtx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("kubernetes: get deployment: %w", classifyError(err))
+	}
+	return deployment, nil
 }
 
 // ListReplicaSets lists ReplicaSets.

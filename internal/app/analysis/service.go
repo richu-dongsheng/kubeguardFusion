@@ -53,6 +53,13 @@ type Options struct {
 
 	// Profiles 持久化 Profile Skeleton。
 	Profiles ProfileStore
+	// Q2ProfileReader 只读投影已提交的 Q2 Evidence/Finding；nil 时保留 M1 行为。
+	Q2ProfileReader Q2ProfileReader
+
+	// Q2Scanner / Q2Results 将已有 live scan 与结果持久化接入当前 Worker。
+	// 两者同时为空表示保持 M1 的安全退化行为：Q2 明确未分析。
+	Q2Scanner LiveQ2Scanner
+	Q2Results Q2ResultProcessor
 
 	// SourceHealth 提供数据源健康度摘要。
 	SourceHealth *sourcehealth.Registry
@@ -83,9 +90,12 @@ type Service struct {
 	basisBuilder *freshness.Builder
 	basisChecker *freshness.BasisChecker
 
-	runs     RunRepository
-	contexts ContextStore
-	profiles ProfileStore
+	runs            RunRepository
+	contexts        ContextStore
+	profiles        ProfileStore
+	q2ProfileReader Q2ProfileReader
+	q2Scanner       LiveQ2Scanner
+	q2Results       Q2ResultProcessor
 
 	sourceHealth *sourcehealth.Registry
 	ids          IDGenerator
@@ -110,6 +120,8 @@ func NewService(opts Options) (*Service, error) {
 		return nil, errors.New("analysis: run repository is required")
 	case opts.IDs == nil:
 		return nil, errors.New("analysis: id generator is required")
+	case (opts.Q2Scanner == nil) != (opts.Q2Results == nil):
+		return nil, errors.New("analysis: Q2 scanner and result processor must be configured together")
 	}
 
 	clk := opts.Clock
@@ -122,17 +134,20 @@ func NewService(opts Options) (*Service, error) {
 	}
 
 	svc := &Service{
-		discovery:    opts.Discovery,
-		collector:    opts.Collector,
-		basisBuilder: opts.BasisBuilder,
-		basisChecker: opts.BasisChecker,
-		runs:         opts.Runs,
-		contexts:     opts.Contexts,
-		profiles:     opts.Profiles,
-		sourceHealth: opts.SourceHealth,
-		ids:          opts.IDs,
-		clk:          clk,
-		logger:       logger,
+		discovery:       opts.Discovery,
+		collector:       opts.Collector,
+		basisBuilder:    opts.BasisBuilder,
+		basisChecker:    opts.BasisChecker,
+		runs:            opts.Runs,
+		contexts:        opts.Contexts,
+		profiles:        opts.Profiles,
+		q2ProfileReader: opts.Q2ProfileReader,
+		q2Scanner:       opts.Q2Scanner,
+		q2Results:       opts.Q2Results,
+		sourceHealth:    opts.SourceHealth,
+		ids:             opts.IDs,
+		clk:             clk,
+		logger:          logger,
 	}
 
 	pool, err := NewPool(PoolOptions{
@@ -269,7 +284,7 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (CreateResult, 
 		RequestedBy: requestedBy,
 		// M1 阶段没有 Q1-Q5 分析器，阶段状态如实标记为 SKIPPED，
 		// 并由 StageAnalysis 进一步表达 NOT_ANALYZED。
-		StageStatuses: m1StageStatuses(),
+		StageStatuses: initialStageStatuses(s.q2Scanner != nil),
 		OutputRefs:    []domain.ObjectRef{},
 	}
 
@@ -313,6 +328,24 @@ func m1StageStatuses() []domain.StageRunStatus {
 	return out
 }
 
+// initialStageStatuses keeps the existing skipped semantics for stages not
+// wired in this task, while marking Q2 as queued only when both Q2 services are
+// configured.
+func initialStageStatuses(q2Enabled bool) []domain.StageRunStatus {
+	stages := m1StageStatuses()
+	if !q2Enabled {
+		return stages
+	}
+	for i := range stages {
+		if stages[i].Stage == domain.StageQ2 {
+			stages[i].Status = domain.StageStatusPending
+			stages[i].Error = ""
+			break
+		}
+	}
+	return stages
+}
+
 // Get 返回一次分析的当前状态。
 //
 // 只返回 canonical AnalysisRun，调用方从 run.Status 派生展示。
@@ -348,7 +381,7 @@ func (s *Service) Profile(ctx context.Context, ref domain.WorkloadRef) (ProfileS
 	if err != nil {
 		return ProfileSkeleton{}, fmt.Errorf("%w: %s", ErrProfileNotReady, ref.LogicalKey())
 	}
-	return profile, nil
+	return s.attachQ2Profile(ctx, profile)
 }
 
 // ProfileByRun 返回某次分析的 Profile。
@@ -360,6 +393,18 @@ func (s *Service) ProfileByRun(ctx context.Context, analysisRunID string) (Profi
 	if err != nil {
 		return ProfileSkeleton{}, fmt.Errorf("%w: %s", ErrProfileNotReady, analysisRunID)
 	}
+	return s.attachQ2Profile(ctx, profile)
+}
+
+func (s *Service) attachQ2Profile(ctx context.Context, profile ProfileSkeleton) (ProfileSkeleton, error) {
+	if s.q2ProfileReader == nil {
+		return profile, nil
+	}
+	q2Profile, err := s.q2ProfileReader.ReadQ2Profile(ctx, profile)
+	if err != nil {
+		return ProfileSkeleton{}, errors.New("analysis: Q2 Profile data is unavailable")
+	}
+	profile.Q2Scan = q2Profile
 	return profile, nil
 }
 
@@ -387,17 +432,21 @@ func (s *Service) Close() {
 //	→ 采集 WorkloadContext → 构造 AnalysisBasis
 //	→ 构建 Profile Skeleton → basis re-check → 持久化 → 终态
 func (s *Service) execute(ctx context.Context, job Job) error {
-	run, err := s.runs.GetByID(ctx, job.AnalysisRunID)
+	run, claimed, err := s.runs.ClaimPending(ctx, job.AnalysisRunID)
 	if err != nil {
-		s.logger.Warn("analysis run disappeared before execution", "analysis_run_id", job.AnalysisRunID)
+		if current, getErr := s.runs.GetByID(ctx, job.AnalysisRunID); getErr == nil && current.Status == domain.RunStatusPending {
+			s.failRun(ctx, current, errors.New("worker could not safely claim the pending analysis run"))
+		}
+		s.logger.Error("failed to claim analysis run", "analysis_run_id", job.AnalysisRunID, "error_class", "claim_failed")
 		return nil
 	}
-
-	// worker 真正取得任务：PENDING → RUNNING。
-	// 这一步必须落库，否则 UI 无法区分“排队中”和“执行中”。
-	run.Status = domain.RunStatusRunning
-	if err := s.runs.Update(ctx, run); err != nil {
-		s.logger.Error("failed to mark analysis run as RUNNING", "analysis_run_id", run.AnalysisRunID, "error", err)
+	if !claimed {
+		// 重复投递、终态 Run 或重启后已收尾的历史 Run 均不得重新扫描。
+		s.logger.Debug("analysis run was already claimed or completed", "analysis_run_id", job.AnalysisRunID)
+		return nil
+	}
+	if !sameWorkloadIdentity(run.WorkloadRef, job.WorkloadRef) {
+		s.failRun(ctx, run, errors.New("analysis job workload does not match persisted run"))
 		return nil
 	}
 
@@ -413,26 +462,102 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 	}
 
 	run.InputBasis = s.basisBuilder.Build(workloadContext)
-
-	// Basis Re-check：运行结束前重新校验关键版本是否变化（03 §22）。
 	assessment := s.basisChecker.Check(ctx, job.WorkloadRef, run.InputBasis)
+	q2Started := false
+	q2Status := ""
+	var executionErr error
 
-	// 先决定本次运行的终态，再据此构建 Profile，保证 run_status 与运行记录一致。
+	if s.q2Scanner != nil {
+		if assessment.State == domain.FreshnessStale {
+			setRunStage(run, domain.StageQ2, domain.StageStatusStale, assessment.State,
+				"analysis basis changed before Q2 scan")
+			executionErr = errors.New("analysis basis changed before Q2 scan")
+		} else {
+			q2Started = true
+			// Q2ResultWriter 校验数据库中的 AnalysisBasis，因此先持久化本次
+			// RUNNING 快照，再允许扫描结果进入 Evidence/Finding 持久层。
+			if err := s.runs.Update(ctx, run); err != nil {
+				s.failRun(ctx, run, fmt.Errorf("persist analysis basis before Q2: %w", err))
+				return nil
+			}
+			outcome := s.q2Scanner.Scan(ctx, Q2ScanRequest{Ref: job.WorkloadRef, Basis: *run.InputBasis})
+			if outcome.ResultHandle != nil {
+				q2Status = outcome.ScannerStatus
+				persisted, processErr := s.q2Results.Process(ctx, run, outcome)
+				if persisted.MetadataPersisted {
+					if persisted.Evidence.EvidenceID == "" || persisted.ScannerStatus != outcome.ScannerStatus {
+						processErr = errors.Join(processErr, errors.New("Q2 persisted result identity or scanner status is inconsistent"))
+					} else {
+						appendQ2OutputRefs(&run, persisted)
+					}
+				}
+				if processErr != nil {
+					executionErr = processErr
+				} else if !persisted.MetadataPersisted {
+					executionErr = errors.New("Q2 result metadata was not persisted")
+				} else if outcome.ScannerStatus == Q2ScannerStatusFailed {
+					executionErr = errors.New("KubeGuard-Lite returned structured FAILED")
+				} else if (outcome.ScannerStatus == Q2ScannerStatusCompleted) != persisted.CompleteCoverage ||
+					(outcome.ScannerStatus != Q2ScannerStatusCompleted && outcome.ScannerStatus != Q2ScannerStatusPartial) {
+					executionErr = errors.New("Q2 coverage does not match the KubeGuard-Lite status")
+				}
+				if executionErr == nil {
+					setRunStage(run, domain.StageQ2, domain.StageStatusSucceeded, assessment.State, "")
+				}
+			} else {
+				executionErr = liveQ2Failure(outcome)
+			}
+			if executionErr != nil && assessment.State != domain.FreshnessStale {
+				setRunStage(run, domain.StageQ2, domain.StageStatusFailed, assessment.State, safeExecutionFailure(executionErr))
+			}
+		}
+	}
+	if q2Started && executionErr == nil {
+		// 保留初始 Basis 做扫描输入，并在扫描后再次检查当前版本。
+		// 若扫描期间对象变化，持久化结果仍是绑定旧 Basis 的历史证据，
+		// 但本次 Run 必须降级为 PARTIAL，Q2 视图标记 STALE。
+		assessment = s.basisChecker.Check(ctx, job.WorkloadRef, run.InputBasis)
+		if assessment.State == domain.FreshnessStale {
+			setRunStage(run, domain.StageQ2, domain.StageStatusStale, assessment.State,
+				"analysis basis changed during Q2 scan; persisted result is historical")
+		}
+	}
+
+	// Run status 描述整体计划覆盖；只接入 Q2 时保留已分析阶段，但整体
+	// AnalysisRun 必须为 PARTIAL，因为 Q1/Q3/Q4 尚未执行。
 	finalStatus := domain.RunStatusSucceeded
 	if assessment.State == domain.FreshnessStale {
-		// 上下文发生变化时，结果不再完全代表当前状态。
-		// 运行本身成功完成，但必须显式降级为 PARTIAL 并写明原因（03 §22）。
 		finalStatus = domain.RunStatusPartial
+	}
+	if s.q2Scanner != nil {
+		if executionErr != nil {
+			if assessment.State == domain.FreshnessStale {
+				finalStatus = domain.RunStatusPartial
+			} else {
+				finalStatus = domain.RunStatusFailed
+			}
+		} else {
+			finalStatus = domain.RunStatusPartial
+		}
 	}
 
 	completed := s.clk.Now().UTC()
 	run.CompletedAt = &completed
 	run.Status = finalStatus
-	if finalStatus == domain.RunStatusPartial {
+	if executionErr != nil {
+		run.Error = safeExecutionFailure(executionErr)
+	} else if finalStatus == domain.RunStatusPartial && assessment.State == domain.FreshnessStale {
 		run.Error = "context changed during analysis: " + assessment.Detail
+	} else if s.q2Scanner != nil && finalStatus == domain.RunStatusPartial {
+		run.Error = "analysis is partial: stages outside Q2 were not executed"
 	}
 
 	profile := s.buildProfile(run, workloadContext, assessment)
+	if s.q2Scanner != nil {
+		applyQ2ProfileState(&profile, run, q2Status, executionErr)
+	}
+	finalizeCtx, finalizeCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer finalizeCancel()
 
 	if s.contexts != nil {
 		if err := s.contexts.Save(ctx, run.AnalysisRunID, workloadContext); err != nil {
@@ -440,7 +565,7 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 		}
 	}
 	if s.profiles != nil {
-		if err := s.profiles.Save(ctx, run.AnalysisRunID, profile); err != nil {
+		if err := s.profiles.Save(finalizeCtx, run.AnalysisRunID, profile); err != nil {
 			// Profile 保存失败必须让运行失败：否则 GET /analyses/{id} 会显示成功，
 			// 但用户拿不到任何结果。
 			s.failRun(ctx, run, fmt.Errorf("persist profile: %w", err))
@@ -448,8 +573,13 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 		}
 	}
 
-	if err := s.runs.Update(ctx, run); err != nil {
-		s.logger.Error("failed to finalize analysis run", "analysis_run_id", run.AnalysisRunID, "error", err)
+	if err := s.runs.Update(finalizeCtx, run); err != nil {
+		// A transient final metadata failure must not leave the claimed Run in
+		// RUNNING until the next process restart. Record a bounded FAILED fact;
+		// Q2 Evidence/Finding remain historical outputs and are never rescanned.
+		s.logger.Error("failed to finalize analysis run", "analysis_run_id", run.AnalysisRunID,
+			"error_class", "terminal_state_persist_failed")
+		s.failRun(finalizeCtx, run, errors.New("analysis terminal state persistence failed"))
 		return nil
 	}
 
@@ -464,8 +594,114 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 	return nil
 }
 
+func safeExecutionFailure(err error) string {
+	if errors.Is(err, ErrQ2UnknownSeverity) {
+		return "Q2 result mapping failed: UNKNOWN_SEVERITY"
+	}
+	var q2ProcessingErr *Q2ProcessingError
+	if errors.As(err, &q2ProcessingErr) && q2ProcessingErr.Code != "" {
+		return "Q2 result processing failed: " + q2ProcessingErr.Code
+	}
+	return sanitizeFailure(err)
+}
+
+func sameWorkloadIdentity(left, right domain.WorkloadRef) bool {
+	return left.Cluster == right.Cluster && left.Namespace == right.Namespace && left.Kind == right.Kind &&
+		left.Name == right.Name && left.UID == right.UID && left.APIVersion == right.APIVersion
+}
+
+func setRunStage(run domain.AnalysisRun, stage domain.FindingStage, status domain.StageStatus, freshness domain.FreshnessState, safeError string) {
+	for i := range run.StageStatuses {
+		if run.StageStatuses[i].Stage == stage {
+			run.StageStatuses[i].Status = status
+			run.StageStatuses[i].Freshness = freshness
+			run.StageStatuses[i].Error = safeError
+			return
+		}
+	}
+	run.StageStatuses = append(run.StageStatuses, domain.StageRunStatus{
+		Stage: stage, Status: status, Freshness: freshness, Error: safeError,
+	})
+}
+
+func liveQ2Failure(outcome Q2ScanOutcome) error {
+	if outcome.Failure == nil {
+		return errors.New("Q2 live scan returned no result")
+	}
+	return fmt.Errorf("Q2 %s: %s", outcome.Failure.Stage, outcome.Failure.Code)
+}
+
+func appendQ2OutputRefs(run *domain.AnalysisRun, result Q2PersistedResult) {
+	if run == nil {
+		return
+	}
+	add := func(ref domain.ObjectRef) {
+		for _, existing := range run.OutputRefs {
+			if existing.Type == ref.Type && existing.ID == ref.ID {
+				return
+			}
+		}
+		run.OutputRefs = append(run.OutputRefs, ref)
+	}
+	add(domain.ObjectRef{Type: domain.RefTypeEvidence, ID: result.Evidence.EvidenceID})
+	for _, finding := range result.Findings {
+		add(domain.ObjectRef{Type: domain.RefTypeFinding, ID: finding.FindingID})
+	}
+}
+
+func applyQ2ProfileState(profile *ProfileSkeleton, run domain.AnalysisRun, scannerStatus string, executionErr error) {
+	if profile == nil {
+		return
+	}
+	var status domain.StageStatus
+	var note string
+	for _, stage := range run.StageStatuses {
+		if stage.Stage == domain.StageQ2 {
+			status = stage.Status
+			note = stage.Error
+			break
+		}
+	}
+	for i := range profile.StageAnalysis {
+		if profile.StageAnalysis[i].Stage != string(domain.StageQ2) {
+			continue
+		}
+		switch status {
+		case domain.StageStatusSucceeded:
+			profile.StageAnalysis[i].State = StageAnalysisSucceeded
+			if scannerStatus == Q2ScannerStatusPartial {
+				profile.StageAnalysis[i].Note = "KubeGuard-Lite 返回 PARTIAL，已保留已知结果；覆盖范围不完整。"
+			} else {
+				profile.StageAnalysis[i].Note = "KubeGuard-Lite 扫描已完成；本阶段不生成融合风险决策。"
+			}
+		case domain.StageStatusFailed:
+			profile.StageAnalysis[i].State = StageAnalysisFailed
+			if note == "" && executionErr != nil {
+				note = sanitizeFailure(executionErr)
+			}
+			profile.StageAnalysis[i].Note = note
+		case domain.StageStatusStale:
+			profile.StageAnalysis[i].State = StageAnalysisStale
+			if strings.Contains(note, "during Q2 scan") {
+				profile.StageAnalysis[i].Note = "分析基线在 Q2 扫描期间发生变化；证据保留为历史快照，当前结论已标记过期。"
+			} else {
+				profile.StageAnalysis[i].Note = "分析基线在 Q2 扫描前已变化，未使用旧快照扫描。"
+			}
+		case domain.StageStatusPending:
+			profile.StageAnalysis[i].State = StageAnalysisPending
+		case domain.StageStatusRunning:
+			profile.StageAnalysis[i].State = StageAnalysisRunning
+		case domain.StageStatusSkipped:
+			profile.StageAnalysis[i].State = StageAnalysisNotAnalyzed
+			profile.StageAnalysis[i].Note = "KubeGuard-Lite 未配置，Q2 未分析。"
+		}
+		break
+	}
+	profile.NotAnalyzedStages = NotAnalyzedStageList(profile.StageAnalysis)
+}
+
 // failRun 把运行落为 FAILED，并写入非敏感的失败原因。
-func (s *Service) failRun(ctx context.Context, run domain.AnalysisRun, cause error) {
+func (s *Service) failRun(_ context.Context, run domain.AnalysisRun, cause error) {
 	completed := s.clk.Now().UTC()
 	run.Status = domain.RunStatusFailed
 	run.CompletedAt = &completed
@@ -480,8 +716,14 @@ func (s *Service) failRun(ctx context.Context, run domain.AnalysisRun, cause err
 		}
 	}
 
-	if err := s.runs.Update(ctx, run); err != nil {
-		s.logger.Error("failed to record analysis failure", "analysis_run_id", run.AnalysisRunID, "error", err)
+	// Worker cancellation must stop scanners and readers, but must not prevent
+	// the terminal lifecycle fact from being recorded. Use a short bounded
+	// cleanup context for this final metadata write.
+	writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.runs.Update(writeCtx, run); err != nil {
+		s.logger.Error("failed to record analysis failure", "analysis_run_id", run.AnalysisRunID,
+			"error_class", "terminal_state_persist_failed")
 	}
 	s.logger.Warn("analysis run failed",
 		"analysis_run_id", run.AnalysisRunID,

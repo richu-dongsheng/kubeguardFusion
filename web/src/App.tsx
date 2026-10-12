@@ -13,7 +13,7 @@ import { runStatusLabel } from './format'
  * 流程：
  *   查看集群与数据源状态 → 选择 Workload → 点击「分析」
  *   → POST /api/v1/analyses → 轮询 GET /api/v1/analyses/{id}
- *   → 展示 Workload Security Profile 骨架（Q1-Q5 均为「未分析」）
+ *   → 展示本次 Q2 扫描及其 Evidence/Finding 快照
  *
  * 界面语言：中文为主，关键安全术语保留英文 canonical 值。
  */
@@ -84,8 +84,6 @@ function App() {
 
       if (finished.profile) {
         setProfile(finished.profile)
-      } else {
-        await loadProfile(selected)
       }
 
       if (finished.status === 'FAILED') {
@@ -104,7 +102,7 @@ function App() {
       <header className="app-header">
         <h1>KubeGuard Fusion</h1>
         <p className="muted">
-          以工作负载为中心的 Kubernetes 全生命周期安全平台 · M1 平台骨架
+          以工作负载为中心的 Kubernetes 全生命周期安全平台 · Q2 Deployment Security
         </p>
       </header>
 
@@ -135,9 +133,8 @@ function App() {
 
       <footer className="app-footer muted small">
         <p>
-          说明：M1 阶段只展示真实采集到的 Workload 上下文与 Profile 骨架。
-          Q1-Q5 尚未接入分析器，因此所有阶段统一显示「未分析」，
-          统一风险为「未知」——这不代表安全。
+          说明：当前可对所选 Deployment 执行 Q2 安全扫描；扫描 Findings 与 Evidence
+          是分析事实，不等于统一风险决策。Q1、Q3、Q4、Q5 仍未分析；没有风险结论不代表安全。
         </p>
         {run && <p>当前分析状态：{runStatusLabel(run.status)}</p>}
       </footer>

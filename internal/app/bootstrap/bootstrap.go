@@ -24,10 +24,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/kubeguard"
 	k8sadapter "github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/kubernetes"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/config"
@@ -40,6 +42,7 @@ import (
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/workload"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/platform/clock"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/platform/idgen"
+	q2module "github.com/richu-dongsheng/kubeguard-fusion/internal/q2"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage/sqlite"
 )
@@ -556,6 +559,10 @@ func (a *App) initAnalysis(_ context.Context) error {
 
 	a.Contexts = a.SQLite.WorkloadContexts()
 	a.Profiles = a.SQLite.WorkloadProfiles()
+	q2Scanner, q2Results, err := a.initQ2Services()
+	if err != nil {
+		return err
+	}
 
 	service, err := analysis.NewService(analysis.Options{
 		Discovery:    discovery,
@@ -565,6 +572,12 @@ func (a *App) initAnalysis(_ context.Context) error {
 		Runs:         a.Repos.AnalysisRuns,
 		Contexts:     a.Contexts,
 		Profiles:     a.Profiles,
+		Q2ProfileReader: q2ProfileReaderAdapter{
+			evidence: a.Repos.Evidence,
+			findings: a.Repos.Findings,
+		},
+		Q2Scanner:    q2Scanner,
+		Q2Results:    q2Results,
 		SourceHealth: a.SourceHealth,
 		IDs:          a.IDs,
 		Clock:        a.Clock,
@@ -585,6 +598,96 @@ func (a *App) initAnalysis(_ context.Context) error {
 		a.Logger.Warn("reconciled interrupted analysis runs", "count", reconciled)
 	}
 	return nil
+}
+
+// initQ2Services optionally wires the existing KubeGuard adapter and Q2
+// services into the AnalysisRun worker. Missing or unusable scanner setup is
+// represented as a per-run safe failure when Q2 was explicitly configured;
+// it never makes Q2 appear successful or prevents the frozen M1 service from
+// starting.
+func (a *App) initQ2Services() (analysis.LiveQ2Scanner, analysis.Q2ResultProcessor, error) {
+	if !a.Config.Q2.Configured() {
+		return nil, nil, nil
+	}
+
+	mapper, err := q2module.NewResultMapper(a.IDs, a.Clock)
+	if err != nil {
+		return nil, nil, fmt.Errorf("bootstrap: initialize Q2 result mapper: %w", err)
+	}
+	results, err := q2module.NewResultService(mapper, a.Evidence, a.SQLite)
+	if err != nil {
+		return nil, nil, fmt.Errorf("bootstrap: initialize Q2 result service: %w", err)
+	}
+
+	var scanner analysis.LiveQ2Scanner
+	reader, ok := a.Cluster.(q2module.DeploymentReader)
+	if !ok {
+		scanner = unavailableLiveQ2Scanner{stage: q2module.FailureStageRead, code: "DEPLOYMENT_READ_UNAVAILABLE"}
+	} else if err := os.MkdirAll(a.Config.Q2.SnapshotDir, 0o700); err != nil {
+		scanner = unavailableLiveQ2Scanner{stage: q2module.FailureStageSnapshot, code: "SNAPSHOT_ROOT_UNAVAILABLE"}
+	} else if adapter, adapterErr := kubeguard.New(kubeguard.Config{
+		PythonExecutable: a.Config.Q2.PythonExecutable,
+		EngineDir:        a.Config.Q2.EngineDir,
+		AllowedRoot:      a.Config.Q2.SnapshotDir,
+	}); adapterErr != nil {
+		scanner = unavailableLiveQ2Scanner{stage: q2module.FailureStageScanner, code: "SCANNER_UNAVAILABLE"}
+	} else if live, liveErr := q2module.NewLiveScanService(reader, q2module.NewManifestNormalizer(), adapter, a.Config.Q2.SnapshotDir); liveErr != nil {
+		scanner = unavailableLiveQ2Scanner{stage: q2module.FailureStageSnapshot, code: "SNAPSHOT_ROOT_UNAVAILABLE"}
+	} else {
+		scanner = liveQ2ScannerAdapter{service: live}
+	}
+	return scanner, q2ResultProcessorAdapter{service: results}, nil
+}
+
+type unavailableLiveQ2Scanner struct {
+	stage q2module.ScanFailureStage
+	code  string
+}
+
+func (s unavailableLiveQ2Scanner) Scan(context.Context, analysis.Q2ScanRequest) analysis.Q2ScanOutcome {
+	return analysis.Q2ScanOutcome{Failure: &analysis.Q2ScanFailure{Stage: string(s.stage), Code: s.code}}
+}
+
+type liveQ2ScannerAdapter struct {
+	service *q2module.LiveScanService
+}
+
+func (a liveQ2ScannerAdapter) Scan(ctx context.Context, request analysis.Q2ScanRequest) analysis.Q2ScanOutcome {
+	outcome := a.service.Scan(ctx, q2module.LiveScanRequest{Ref: request.Ref, Basis: request.Basis})
+	adapted := analysis.Q2ScanOutcome{}
+	if outcome.Result != nil {
+		adapted.ScannerStatus = string(outcome.Result.Status)
+		adapted.ResultHandle = outcome
+	}
+	if outcome.Failure != nil {
+		adapted.Failure = &analysis.Q2ScanFailure{Stage: string(outcome.Failure.Stage), Code: outcome.Failure.Code}
+	}
+	return adapted
+}
+
+type q2ResultProcessorAdapter struct {
+	service *q2module.ResultService
+}
+
+func (a q2ResultProcessorAdapter) Process(ctx context.Context, run domain.AnalysisRun, outcome analysis.Q2ScanOutcome) (analysis.Q2PersistedResult, error) {
+	adapted, ok := outcome.ResultHandle.(q2module.LiveScanOutcome)
+	if !ok {
+		return analysis.Q2PersistedResult{}, analysis.NewQ2ProcessingError("INVALID_SCANNER_RESULT_HANDLE", nil)
+	}
+	persisted, err := a.service.Process(ctx, run, adapted)
+	if errors.Is(err, q2module.ErrUnknownSeverity) {
+		err = analysis.NewQ2ProcessingError("UNKNOWN_SEVERITY", err)
+	} else {
+		var persistenceErr *q2module.ResultPersistenceError
+		if errors.As(err, &persistenceErr) {
+			err = analysis.NewQ2ProcessingError(persistenceErr.Code, err)
+		}
+	}
+	return analysis.Q2PersistedResult{
+		Evidence: persisted.Evidence, Findings: persisted.Findings,
+		ScannerStatus: string(persisted.ScannerStatus), CompleteCoverage: persisted.CompleteCoverage,
+		MetadataPersisted: persisted.MetadataPersisted,
+	}, err
 }
 
 // initPersistence opens SQLite and applies migrations.

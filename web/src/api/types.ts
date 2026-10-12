@@ -142,6 +142,68 @@ export interface StageAnalysis {
   note?: string;
 }
 
+export type KubeGuardStatus = 'COMPLETED' | 'PARTIAL' | 'FAILED';
+
+export interface Q2ContainerLocation {
+  type?: string;
+  name?: string;
+  index?: number;
+}
+
+export interface Q2FindingProfile {
+  finding_id: string;
+  evidence_id: string;
+  rule_id: string;
+  severity: RiskLevel;
+  message: string;
+  reason?: string;
+  suggestion?: string;
+  resource_kind: string;
+  namespace: string;
+  resource_name: string;
+  path?: string;
+  container?: Q2ContainerLocation;
+}
+
+export interface Q2SkippedResource {
+  kind?: string;
+  namespace?: string;
+  name?: string;
+  reason: string;
+}
+
+export interface Q2ProfileDiagnostic {
+  source: 'KUBEGUARD' | 'MAPPER';
+  code: string;
+  count?: number;
+  message: string;
+}
+
+/**
+ * 已提交的 Q2 Evidence/Finding 只读投影。scanner_status 与 AnalysisRun
+ * run_status 是两种独立状态；该对象不代表 RiskDecision。
+ */
+export interface Q2ScanProfile {
+  analysis_run_id: string;
+  workload_uid: string;
+  workload_generation: number;
+  workload_resource_version: string;
+  scanner_status: KubeGuardStatus;
+  scanner_version: string;
+  schema_version: string;
+  complete_coverage: boolean;
+  total_resources: number;
+  scanned_resources: number;
+  skipped_resource_count: number;
+  finding_count: number;
+  unknown_severity_count: number;
+  evidence_id: string;
+  evidence_summary: string;
+  findings: Q2FindingProfile[];
+  skipped_resources: Q2SkippedResource[];
+  diagnostics: Q2ProfileDiagnostic[];
+}
+
 /**
  * 冻结的 WorkloadSecurityProfile 读模型。
  *
@@ -175,6 +237,7 @@ export interface ProfileSkeleton {
   stage_analysis: StageAnalysis[];
   source_health?: Record<string, SourceHealthState>;
   not_analyzed_stages: string[];
+  q2_scan?: Q2ScanProfile;
   last_updated_at: string;
 }
 

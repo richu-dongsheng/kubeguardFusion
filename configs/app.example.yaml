@@ -29,3 +29,10 @@ evidence_store:
   # 单个原始证据文件的大小上限（字节），默认 67108864 = 64 MiB。
   # 这是防御性上限：原始 Trivy/KubeGuard/Falco 输出不应无界写入磁盘。
   max_bytes: 67108864
+
+# Q2 remains disabled unless all three fields are set. Paths are relative to
+# this config file. The scanner is invoked through the fixed Go Adapter API.
+# q2:
+#   python_executable: "python"
+#   engine_dir: "../engines/kubeguard-lite"
+#   snapshot_dir: "../var/q2-scan"

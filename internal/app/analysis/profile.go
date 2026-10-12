@@ -124,6 +124,10 @@ type ProfileSkeleton struct {
 	// NotAnalyzedStages 明确列出尚未分析的阶段，供 UI 与报告直接引用。
 	NotAnalyzedStages []string `json:"not_analyzed_stages"`
 
+	// Q2Scan 是 Q2 Evidence/Finding 的只读展示投影。nil 表示本次运行没有
+	// 持久化 KubeGuard 扫描证据；它不代表扫描通过或没有风险。
+	Q2Scan *Q2ScanProfile `json:"q2_scan,omitempty"`
+
 	// LastUpdatedAt 是这份 Profile 的生成时间。
 	LastUpdatedAt time.Time `json:"last_updated_at"`
 }

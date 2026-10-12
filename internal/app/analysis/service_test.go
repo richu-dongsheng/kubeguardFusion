@@ -50,6 +50,23 @@ func (m *memoryRuns) Save(_ context.Context, run domain.AnalysisRun) error {
 	return nil
 }
 
+func (m *memoryRuns) ClaimPending(_ context.Context, id string) (domain.AnalysisRun, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	run, ok := m.byID[id]
+	if !ok || run.Status != domain.RunStatusPending {
+		return domain.AnalysisRun{}, false, nil
+	}
+	run.Status = domain.RunStatusRunning
+	for i := range run.StageStatuses {
+		if run.StageStatuses[i].Status == domain.StageStatusPending {
+			run.StageStatuses[i].Status = domain.StageStatusRunning
+		}
+	}
+	m.byID[id] = run
+	return run, true, nil
+}
+
 func (m *memoryRuns) Update(_ context.Context, run domain.AnalysisRun) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -327,6 +344,22 @@ type harness struct {
 
 // newHarness 构造被测的 AnalysisService。
 func newHarness(t *testing.T, workers, queueSize int) *harness {
+	return newHarnessWithQ2(t, workers, queueSize, nil, nil)
+}
+
+func newHarnessWithQ2(t *testing.T, workers, queueSize int, scanner analysis.LiveQ2Scanner, results analysis.Q2ResultProcessor) *harness {
+	runs := newMemoryRuns()
+	return newHarnessWithQ2AndRunRepository(t, workers, queueSize, scanner, results, runs, runs)
+}
+
+func newHarnessWithQ2AndRunRepository(
+	t *testing.T,
+	workers, queueSize int,
+	scanner analysis.LiveQ2Scanner,
+	results analysis.Q2ResultProcessor,
+	memory *memoryRuns,
+	repository analysis.RunRepository,
+) *harness {
 	t.Helper()
 
 	reader := &fakeReader{generation: 3, resVersion: "918273", pods: []cluster.PodSnapshot{paymentPod()}}
@@ -350,7 +383,12 @@ func newHarness(t *testing.T, workers, queueSize int) *harness {
 		t.Fatalf("NewBasisChecker: %v", err)
 	}
 
-	runs := newMemoryRuns()
+	if memory == nil {
+		memory = newMemoryRuns()
+	}
+	if repository == nil {
+		repository = memory
+	}
 	contexts := newMemoryContexts()
 	profiles := newMemoryProfiles()
 
@@ -359,9 +397,11 @@ func newHarness(t *testing.T, workers, queueSize int) *harness {
 		Collector:    collector,
 		BasisBuilder: freshness.NewBuilder(clock.System{}),
 		BasisChecker: checker,
-		Runs:         runs,
+		Runs:         repository,
 		Contexts:     contexts,
 		Profiles:     profiles,
+		Q2Scanner:    scanner,
+		Q2Results:    results,
 		SourceHealth: sourcehealth.NewRegistry(clock.System{}),
 		IDs:          idgen.New(clock.System{}),
 		Clock:        clock.System{},
@@ -374,7 +414,7 @@ func newHarness(t *testing.T, workers, queueSize int) *harness {
 	}
 	t.Cleanup(service.Close)
 
-	return &harness{service: service, runs: runs, contexts: contexts, profiles: profiles, reader: reader}
+	return &harness{service: service, runs: memory, contexts: contexts, profiles: profiles, reader: reader}
 }
 
 // waitForStatus 轮询等待运行到达指定的 canonical 状态。

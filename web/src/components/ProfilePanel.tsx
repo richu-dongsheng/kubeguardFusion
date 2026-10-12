@@ -13,6 +13,7 @@ import {
   stripRuntimeScheme,
   formatTime,
 } from '../format'
+import { Q2SecurityPanel } from './Q2SecurityPanel'
 
 interface Props {
   workload: WorkloadSummary
@@ -49,6 +50,8 @@ export function ProfilePanel({
 }: Props) {
   const context = profile?.context
   const basis = profile?.analysis_basis ?? run?.analysis_basis
+  const q2IsStale = profile?.stage_analysis.some((stage) => stage.stage === 'Q2' && stage.state === 'STALE') ||
+    run?.stage_statuses.some((stage) => stage.stage === 'Q2' && stage.freshness === 'STALE')
 
   return (
     <section className="panel">
@@ -95,13 +98,19 @@ export function ProfilePanel({
         </div>
       )}
 
-      {run?.failure_reason && <p className="error-text">失败原因：{run.failure_reason}</p>}
+      {run?.failure_reason && run.status === 'FAILED' && (
+        <p className="error-text">失败原因：{run.failure_reason}</p>
+      )}
 
       {run?.status === 'PARTIAL' && (
         <p className="warn-text">
-          上下文在分析期间发生变化，本次结果不再完全代表当前状态。请重新分析。
+          {q2IsStale
+            ? '分析依据在运行期间发生变化；已保存结果仅代表历史快照，请重新分析。'
+            : '本次 AnalysisRun 只执行了 Q2；其他未接入阶段保持未分析。因此整体状态为 PARTIAL，需查看下方 Q2 独立扫描状态。'}
         </p>
       )}
+
+      <Q2SecurityPanel workload={workload} run={run} profile={profile} analyzing={analyzing} />
 
       <h3>工作负载标识 Workload Identity</h3>
       <dl className="kv">

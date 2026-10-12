@@ -100,6 +100,76 @@ func (r *AnalysisRunRepo) Save(ctx context.Context, run domain.AnalysisRun) erro
 	return nil
 }
 
+// ClaimPending atomically marks a queued run as RUNNING. Only the worker that
+// changes the persisted PENDING row can execute it; duplicate deliveries are
+// acknowledged without rescanning or rewriting Q2 evidence.
+func (r *AnalysisRunRepo) ClaimPending(ctx context.Context, analysisRunID string) (domain.AnalysisRun, bool, error) {
+	if err := requireContext(ctx); err != nil {
+		return domain.AnalysisRun{}, false, err
+	}
+	if r == nil || r.db == nil {
+		return domain.AnalysisRun{}, false, errors.New("sqlite: analysis run repository is not open")
+	}
+	if err := requireNonEmpty("analysis_run_id", analysisRunID); err != nil {
+		return domain.AnalysisRun{}, false, err
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.AnalysisRun{}, false, fmt.Errorf("sqlite: begin analysis run claim: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Acquire the SQLite write reservation with a compare-and-set before reading
+	// the JSON document. Competing claims then observe zero affected rows instead
+	// of both reading a stale PENDING snapshot.
+	res, err := tx.ExecContext(ctx, `
+		UPDATE analysis_runs SET status = ?
+		WHERE analysis_run_id = ? AND status = ?`,
+		string(domain.RunStatusRunning), analysisRunID, string(domain.RunStatusPending))
+	if err != nil {
+		return domain.AnalysisRun{}, false, fmt.Errorf("sqlite: claim analysis run: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return domain.AnalysisRun{}, false, fmt.Errorf("sqlite: inspect analysis run claim: %w", err)
+	}
+	if affected != 1 {
+		return domain.AnalysisRun{}, false, nil
+	}
+
+	var doc string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT doc FROM analysis_runs WHERE analysis_run_id = ?`, analysisRunID).Scan(&doc); err != nil {
+		return domain.AnalysisRun{}, false, fmt.Errorf("sqlite: read claimed analysis run: %w", err)
+	}
+
+	var run domain.AnalysisRun
+	if err := json.Unmarshal([]byte(doc), &run); err != nil {
+		return domain.AnalysisRun{}, false, fmt.Errorf("sqlite: decode pending analysis run: %w", err)
+	}
+	run.Status = domain.RunStatusRunning
+	for i := range run.StageStatuses {
+		if run.StageStatuses[i].Status == domain.StageStatusPending {
+			run.StageStatuses[i].Status = domain.StageStatusRunning
+		}
+	}
+	docBytes, err := json.Marshal(run)
+	if err != nil {
+		return domain.AnalysisRun{}, false, fmt.Errorf("sqlite: encode claimed analysis run: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE analysis_runs SET doc = ?
+		WHERE analysis_run_id = ? AND status = ?`,
+		string(docBytes), analysisRunID, string(domain.RunStatusRunning)); err != nil {
+		return domain.AnalysisRun{}, false, fmt.Errorf("sqlite: update claimed analysis run document: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return domain.AnalysisRun{}, false, fmt.Errorf("sqlite: commit analysis run claim: %w", err)
+	}
+	return run, true, nil
+}
+
 // Update replaces an existing AnalysisRun and its basis.
 //
 // It is used for status transitions. A run that has already reached a terminal

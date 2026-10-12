@@ -45,3 +45,10 @@ type ProfileStore interface {
 	GetByAnalysisRun(ctx context.Context, analysisRunID string) (ProfileSkeleton, error)
 	GetLatestByWorkload(ctx context.Context, ref domain.WorkloadRef) (ProfileSkeleton, error)
 }
+
+// Q2ProfileReader projects already-persisted Evidence/Finding rows for a
+// single AnalysisRun. It never starts a scan and must bind records to the
+// Profile's WorkloadRef and AnalysisBasis before returning them.
+type Q2ProfileReader interface {
+	ReadQ2Profile(ctx context.Context, profile ProfileSkeleton) (*Q2ScanProfile, error)
+}
