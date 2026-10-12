@@ -177,6 +177,51 @@ body {
   white-space: nowrap;
 }
 
+/* Pod 表格在窄屏内滚动；镜像身份可完整换行，不撑宽整个页面。 */
+.pod-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.pod-table {
+  min-width: 720px;
+  table-layout: fixed;
+}
+
+.pod-table .pod-column {
+  width: 15%;
+}
+
+.pod-table .phase-column {
+  width: 8%;
+}
+
+.pod-table .node-column {
+  width: 13%;
+}
+
+.pod-table .container-column {
+  width: 16%;
+}
+
+.pod-table .image-column,
+.pod-table .identity-column {
+  width: 24%;
+}
+
+.pod-table .pod-image-cell {
+  overflow-wrap: anywhere;
+}
+
+.pod-table .pod-image-value {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.pod-table .pod-image-id {
+  display: block;
+}
+
 .row-selected {
   background: var(--row-selected-bg);
 }

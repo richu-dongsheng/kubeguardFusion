@@ -10,7 +10,6 @@ import {
   shortDigest,
   stageStateClass,
   stageStateLabel,
-  stripRuntimeScheme,
   formatTime,
 } from '../format'
 import { Q2SecurityPanel } from './Q2SecurityPanel'
@@ -50,6 +49,11 @@ export function ProfilePanel({
 }: Props) {
   const context = profile?.context
   const basis = profile?.analysis_basis ?? run?.analysis_basis
+  const q5StageState = profile?.stage_analysis.find((stage) => stage.stage === 'Q5')?.state
+  const q5RunStatus = run?.stage_statuses.find((stage) => stage.stage === 'Q5')?.status
+  const q5HasNotRun = q5StageState !== undefined
+    ? q5StageState === 'NOT_ANALYZED' || q5StageState === 'SKIPPED'
+    : q5RunStatus === 'NOT_ANALYZED' || q5RunStatus === 'SKIPPED'
   const q2IsStale = profile?.stage_analysis.some((stage) => stage.stage === 'Q2' && stage.state === 'STALE') ||
     run?.stage_statuses.some((stage) => stage.stage === 'Q2' && stage.freshness === 'STALE')
 
@@ -134,67 +138,96 @@ export function ProfilePanel({
 
       <h3>Pod 与容器 Pods</h3>
       {context && context.pods.length > 0 ? (
-        <table className="table">
-          <thead>
-            <tr>
-              <th>Pod</th>
-              <th>阶段</th>
-              <th>节点</th>
-              <th>容器</th>
-              <th>声明镜像</th>
-              <th>运行身份</th>
-            </tr>
-          </thead>
-          <tbody>
-            {context.pods.map((pod) => (
-              <tr key={pod.uid || pod.name}>
-                <td className="mono small">{pod.name}</td>
-                <td>{pod.phase || '—'}</td>
-                <td>{pod.node_name || '—'}</td>
-                <td>
-                  {pod.containers.map((container) => (
-                    <div key={container.name}>
-                      {container.name}
-                      {container.ready ? '' : '（未就绪）'}
-                    </div>
-                  ))}
-                </td>
-                <td className="small">
-                  {pod.containers.map((container) => (
-                    <div key={`${container.name}-req`} className="mono">
-                      {imageLabel(container.requested_image_ref)}
-                    </div>
-                  ))}
-                </td>
-                <td className="small">
-                  {pod.containers.map((container) => (
-                    <div key={`${container.name}-res`} className="mono">
-                      {container.image_identity_resolved ? (
-                        <>
-                          {imageLabel(container.resolved_image_ref)}
-                          {container.resolved_image_ref.digest && (
-                            <span className="muted">
-                              {' '}
-                              ({shortDigest(container.resolved_image_ref.digest)})
+        <div className="pod-table-scroll">
+          <table className="table pod-table">
+            <colgroup>
+              <col className="pod-column" />
+              <col className="phase-column" />
+              <col className="node-column" />
+              <col className="container-column" />
+              <col className="image-column" />
+              <col className="identity-column" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th>Pod</th>
+                <th>阶段</th>
+                <th>节点</th>
+                <th>容器</th>
+                <th>声明镜像</th>
+                <th>运行身份</th>
+              </tr>
+            </thead>
+            <tbody>
+              {context.pods.map((pod) => (
+                <tr key={pod.uid || pod.name}>
+                  <td className="mono small">{pod.name}</td>
+                  <td>{pod.phase || '—'}</td>
+                  <td>{pod.node_name || '—'}</td>
+                  <td>
+                    {pod.containers.map((container) => (
+                      <div key={container.name}>
+                        {container.name}
+                        {container.ready ? '' : '（未就绪）'}
+                      </div>
+                    ))}
+                  </td>
+                  <td className="small pod-image-cell">
+                    {pod.containers.map((container) => {
+                      const requestedImage = imageLabel(container.requested_image_ref)
+                      return (
+                        <div key={`${container.name}-req`} className="mono pod-image-value" title={requestedImage}>
+                          {requestedImage}
+                        </div>
+                      )
+                    })}
+                  </td>
+                  <td className="small pod-image-cell">
+                    {pod.containers.map((container) => {
+                      const resolvedImage = imageLabel(container.resolved_image_ref)
+                      const fullIdentity = [
+                        resolvedImage,
+                        container.resolved_image_id && `Image ID: ${container.resolved_image_id}`,
+                      ].filter(Boolean).join('\n')
+                      return (
+                        <div
+                          key={`${container.name}-res`}
+                          className="mono pod-image-value"
+                          title={fullIdentity}
+                        >
+                          {container.image_identity_resolved ? (
+                            <>
+                              {resolvedImage}
+                              {container.resolved_image_ref.digest && (
+                                <span className="muted">
+                                  {' '}
+                                  ({shortDigest(container.resolved_image_ref.digest)})
+                                </span>
+                              )}
+                              {container.resolved_image_id && (
+                                <span className="muted pod-image-id">
+                                  Image ID: {container.resolved_image_id}
+                                </span>
+                              )}
+                            </>
+                          ) : (
+                            <span className="warn-text">
+                              未能解析 digest（身份未知
+                              {container.resolved_image_id
+                                ? `：${container.resolved_image_id}`
+                                : ''}
+                              ）
                             </span>
                           )}
-                        </>
-                      ) : (
-                        <span className="warn-text">
-                          未能解析 digest（身份未知
-                          {container.resolved_image_id
-                            ? `：${stripRuntimeScheme(container.resolved_image_id)}`
-                            : ''}
-                          ）
-                        </span>
-                      )}
-                    </div>
-                  ))}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+                        </div>
+                      )
+                    })}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       ) : (
         <p className="muted">未发现属于该 Workload 的 Pod。</p>
       )}
@@ -262,7 +295,11 @@ export function ProfilePanel({
             </div>
             <div className="stage-state">{stageStateLabel(stage.state)}</div>
             {hasRiskConclusion(stage.risk_level) ? (
-              <div className="stage-risk">{riskLevelLabel(stage.risk_level)}</div>
+              <div className="stage-risk">阶段风险结论：{riskLevelLabel(stage.risk_level)}</div>
+            ) : stage.stage === 'Q2' ? (
+              <div className="muted small">
+                融合风险决策：未生成{q5HasNotRun ? '（Q5 尚未执行）' : ''}
+              </div>
             ) : (
               <div className="muted small">{NO_RISK_CONCLUSION}</div>
             )}
