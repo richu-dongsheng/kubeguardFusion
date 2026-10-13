@@ -29,8 +29,10 @@ import (
 	"sync"
 	"time"
 
+	cosignadapter "github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/cosign"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/kubeguard"
 	k8sadapter "github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/kubernetes"
+	trivyadapter "github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/trivy"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/config"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
@@ -42,7 +44,9 @@ import (
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/workload"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/platform/clock"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/platform/idgen"
+	q1module "github.com/richu-dongsheng/kubeguard-fusion/internal/q1"
 	q2module "github.com/richu-dongsheng/kubeguard-fusion/internal/q2"
+	q3module "github.com/richu-dongsheng/kubeguard-fusion/internal/q3"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage/sqlite"
 )
@@ -563,6 +567,14 @@ func (a *App) initAnalysis(_ context.Context) error {
 	if err != nil {
 		return err
 	}
+	q1Scanner, q1Results, err := a.initQ1Services()
+	if err != nil {
+		return err
+	}
+	q3Scanner, q3Results, err := a.initQ3Services()
+	if err != nil {
+		return err
+	}
 
 	service, err := analysis.NewService(analysis.Options{
 		Discovery:    discovery,
@@ -576,12 +588,18 @@ func (a *App) initAnalysis(_ context.Context) error {
 			evidence: a.Repos.Evidence,
 			findings: a.Repos.Findings,
 		},
-		Q2Scanner:    q2Scanner,
-		Q2Results:    q2Results,
-		SourceHealth: a.SourceHealth,
-		IDs:          a.IDs,
-		Clock:        a.Clock,
-		Logger:       a.Logger,
+		Q1ProfileReader: q1ProfileReaderAdapter{evidence: a.Repos.Evidence, findings: a.Repos.Findings},
+		Q3ProfileReader: q3ProfileReaderAdapter{evidence: a.Repos.Evidence, findings: a.Repos.Findings, raw: a.Evidence},
+		Q2Scanner:       q2Scanner,
+		Q2Results:       q2Results,
+		Q1Scanner:       q1Scanner,
+		Q1Results:       q1Results,
+		Q3Scanner:       q3Scanner,
+		Q3Results:       q3Results,
+		SourceHealth:    a.SourceHealth,
+		IDs:             a.IDs,
+		Clock:           a.Clock,
+		Logger:          a.Logger,
 	})
 	if err != nil {
 		return fmt.Errorf("bootstrap: init analysis service: %w", err)
@@ -598,6 +616,169 @@ func (a *App) initAnalysis(_ context.Context) error {
 		a.Logger.Warn("reconciled interrupted analysis runs", "count", reconciled)
 	}
 	return nil
+}
+
+func (a *App) initQ3Services() (analysis.LiveQ3Scanner, analysis.Q3ResultProcessor, error) {
+	mapper := q3module.ResultMapper{IDs: a.IDs, Clock: a.Clock}
+	results := q3module.ResultService{Mapper: mapper, Raw: a.Evidence, Writer: a.SQLite}
+	networkResults := q3module.NetworkResultService{Mapper: q3module.NetworkResultMapper{IDs: a.IDs, Clock: a.Clock}, Raw: a.Evidence, Writer: a.SQLite}
+	reader, ok := a.Cluster.(cluster.RBACReader)
+	if !ok {
+		return unavailableLiveQ3Scanner{code: "RBAC_READ_UNAVAILABLE"}, q3ResultProcessorAdapter{service: results}, nil
+	}
+	networkReader, _ := a.Cluster.(cluster.NetworkReader)
+	return q3ScannerAdapter{analyzer: q3module.Analyzer{Reader: reader}, networkAnalyzer: q3module.NetworkAnalyzer{Reader: networkReader}, clock: a.Clock}, q3ResultProcessorAdapter{service: results, networkService: networkResults}, nil
+}
+
+type unavailableLiveQ3Scanner struct{ code string }
+
+func (s unavailableLiveQ3Scanner) ScanQ3(context.Context, analysis.Q3ScanRequest) analysis.Q3ScanOutcome {
+	return analysis.Q3ScanOutcome{Failure: &analysis.Q3ScanFailure{Code: s.code}}
+}
+
+type q3ScannerAdapter struct {
+	analyzer        q3module.Analyzer
+	networkAnalyzer q3module.NetworkAnalyzer
+	clock           clock.Clock
+}
+
+type q3ScanHandle struct {
+	RBAC               q3module.Outcome
+	Network            *q3module.NetworkOutcome
+	NetworkFailureCode string
+}
+
+func (a q3ScannerAdapter) ScanQ3(ctx context.Context, request analysis.Q3ScanRequest) analysis.Q3ScanOutcome {
+	if request.Basis.WorkloadUID == "" || request.Basis.WorkloadUID != request.Ref.UID || request.Basis.WorkloadGeneration == 0 || request.Basis.WorkloadResourceVersion == "" {
+		return analysis.Q3ScanOutcome{Failure: &analysis.Q3ScanFailure{Code: "WORKLOAD_BASIS_MISMATCH"}}
+	}
+	outcome, err := a.analyzer.Analyze(ctx, request.Ref, request.ServiceAccountName)
+	if err != nil {
+		code := "RBAC_ANALYSIS_FAILED"
+		if errors.Is(err, q3module.ErrReadFailed) {
+			code = "RBAC_READ_FAILED"
+		}
+		if ctx != nil && ctx.Err() != nil {
+			code = "CONTEXT_CANCELLED"
+		}
+		return analysis.Q3ScanOutcome{Failure: &analysis.Q3ScanFailure{Code: code}}
+	}
+	if ctx == nil || ctx.Err() != nil {
+		code := "CONTEXT_CANCELLED"
+		return analysis.Q3ScanOutcome{Failure: &analysis.Q3ScanFailure{Code: code}}
+	}
+	network, networkErr := a.networkAnalyzer.Analyze(ctx, q3module.NetworkRequest{Ref: request.Ref, Basis: request.Basis, RBAC: &outcome})
+	if networkErr != nil {
+		code := "NETWORK_ANALYSIS_FAILED"
+		if errors.Is(networkErr, q3module.ErrNetworkBasisMismatch) {
+			code = "NETWORK_BASIS_MISMATCH"
+		}
+		if ctx != nil && ctx.Err() != nil {
+			code = "CONTEXT_CANCELLED"
+		}
+		sa := outcome.ServiceAccountVersion
+		return analysis.Q3ScanOutcome{ResultHandle: q3ScanHandle{RBAC: outcome, NetworkFailureCode: code}, ServiceAccountBasis: &sa, RBACBasis: append([]domain.ResourceVersion(nil), outcome.RBACVersions...), Failure: &analysis.Q3ScanFailure{Code: code}}
+	}
+	sa := outcome.ServiceAccountVersion
+	return analysis.Q3ScanOutcome{ResultHandle: q3ScanHandle{RBAC: outcome, Network: &network}, ServiceAccountBasis: &sa,
+		RBACBasis:          append([]domain.ResourceVersion(nil), outcome.RBACVersions...),
+		NetworkPolicyBasis: append([]domain.ResourceVersion(nil), network.NetworkPolicies...), ServiceBasis: append([]domain.ResourceVersion(nil), network.Services...),
+		EndpointSliceBasis: append([]domain.ResourceVersion(nil), network.EndpointSlices...), NamespaceBasis: append([]domain.ResourceVersion(nil), network.Namespaces...),
+	}
+}
+
+// CheckQ3Freshness repeats the read-only identity calculation after persistence
+// and compares the observed UID/resourceVersion set. A changed dependency makes
+// the stored result historical; a failed re-read stays UNKNOWN.
+func (a q3ScannerAdapter) CheckQ3Freshness(ctx context.Context, request analysis.Q3ScanRequest, previous analysis.Q3ScanOutcome) domain.FreshnessAssessment {
+	now := time.Now().UTC()
+	if a.clock != nil {
+		now = a.clock.Now().UTC()
+	}
+	unknown := domain.FreshnessAssessment{State: domain.FreshnessUnknown, Detail: "current Q3 RBAC/network state is unavailable", EvaluatedAt: now}
+	prior, ok := previous.ResultHandle.(q3ScanHandle)
+	if !ok || prior.Network == nil || ctx == nil || ctx.Err() != nil {
+		return unknown
+	}
+	current, err := a.analyzer.Analyze(ctx, request.Ref, request.ServiceAccountName)
+	if errors.Is(err, q3module.ErrServiceAccountNotFound) {
+		return domain.FreshnessAssessment{State: domain.FreshnessStale, Reasons: []domain.FreshnessReason{domain.FreshnessReasonResourceChanged}, Detail: "Q3 ServiceAccount was removed during analysis", EvaluatedAt: now}
+	}
+	if err != nil {
+		return unknown
+	}
+	if !q3module.SameReadBasis(prior.RBAC, current) {
+		return domain.FreshnessAssessment{State: domain.FreshnessStale, Reasons: []domain.FreshnessReason{domain.FreshnessReasonResourceChanged}, Detail: "Q3 ServiceAccount or RBAC resources changed during analysis", EvaluatedAt: now}
+	}
+	currentNetwork, networkErr := a.networkAnalyzer.Analyze(ctx, q3module.NetworkRequest{Ref: request.Ref, Basis: request.Basis, RBAC: &current})
+	if networkErr != nil {
+		return unknown
+	}
+	if !q3module.SameNetworkReadCoverage(*prior.Network, currentNetwork) {
+		return unknown
+	}
+	if !q3module.SameNetworkReadBasis(*prior.Network, currentNetwork) {
+		return domain.FreshnessAssessment{State: domain.FreshnessStale, Reasons: []domain.FreshnessReason{domain.FreshnessReasonResourceChanged}, Detail: "Q3 network resource versions changed during analysis", EvaluatedAt: now}
+	}
+	return domain.FreshnessAssessment{State: domain.FreshnessFresh, EvaluatedAt: now}
+}
+
+type q3ResultProcessorAdapter struct {
+	service        q3module.ResultService
+	networkService q3module.NetworkResultService
+}
+
+func (a q3ResultProcessorAdapter) ProcessQ3(ctx context.Context, run domain.AnalysisRun, outcome analysis.Q3ScanOutcome) (analysis.Q3PersistedResult, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return analysis.Q3PersistedResult{}, analysis.NewQ3ProcessingError("CONTEXT_CANCELLED", nil)
+	}
+	result, ok := outcome.ResultHandle.(q3ScanHandle)
+	if !ok {
+		return analysis.Q3PersistedResult{}, analysis.NewQ3ProcessingError("INVALID_RESULT_HANDLE", nil)
+	}
+	persisted, err := a.service.Process(ctx, run, result.RBAC)
+	if err != nil {
+		code := "RESULT_PROCESSING_FAILED"
+		if errors.Is(err, q3module.ErrDuplicateResult) {
+			code = "ANALYSIS_RUN_RESULT_CONFLICT"
+		}
+		if errors.Is(err, q3module.ErrPersistence) {
+			code = "PERSISTENCE_FAILED"
+		}
+		if errors.Is(err, q3module.ErrInvalidResult) {
+			code = "INVALID_RESULT"
+		}
+		return analysis.Q3PersistedResult{Evidence: persisted.Evidence, Findings: persisted.Findings, MetadataPersisted: persisted.MetadataPersisted, CompleteCoverage: false}, analysis.NewQ3ProcessingError(code, err)
+	}
+	combined := analysis.Q3PersistedResult{Evidence: persisted.Evidence, Findings: append([]domain.Finding(nil), persisted.Findings...), MetadataPersisted: persisted.MetadataPersisted, CompleteCoverage: false}
+	if result.NetworkFailureCode != "" || result.Network == nil {
+		code := result.NetworkFailureCode
+		if code == "" {
+			code = "NETWORK_RESULT_UNAVAILABLE"
+		}
+		return combined, analysis.NewQ3ProcessingError(code, nil)
+	}
+	result.Network.RBACEvidenceID = persisted.Evidence.EvidenceID
+	networkPersisted, networkErr := a.networkService.Process(ctx, run, *result.Network)
+	combined.CompleteCoverage = persisted.CompleteCoverage && networkPersisted.CompleteCoverage
+	if networkPersisted.MetadataPersisted {
+		combined.AdditionalEvidence = []domain.Evidence{networkPersisted.Evidence}
+		combined.Findings = append(combined.Findings, networkPersisted.Findings...)
+	}
+	if networkErr != nil {
+		code := "NETWORK_RESULT_PROCESSING_FAILED"
+		if errors.Is(networkErr, q3module.ErrNetworkDuplicateResult) {
+			code = "ANALYSIS_RUN_NETWORK_RESULT_CONFLICT"
+		}
+		if errors.Is(networkErr, q3module.ErrPersistence) {
+			code = "PERSISTENCE_FAILED"
+		}
+		if errors.Is(networkErr, q3module.ErrInvalidNetworkResult) {
+			code = "INVALID_NETWORK_RESULT"
+		}
+		return combined, analysis.NewQ3ProcessingError(code, networkErr)
+	}
+	return combined, nil
 }
 
 // initQ2Services optionally wires the existing KubeGuard adapter and Q2
@@ -637,6 +818,43 @@ func (a *App) initQ2Services() (analysis.LiveQ2Scanner, analysis.Q2ResultProcess
 		scanner = liveQ2ScannerAdapter{service: live}
 	}
 	return scanner, q2ResultProcessorAdapter{service: results}, nil
+}
+
+func (a *App) initQ1Services() (analysis.LiveQ1Scanner, analysis.Q1ResultProcessor, error) {
+	if !a.Config.Q1.Configured() {
+		return nil, nil, nil
+	}
+	mapper, err := q1module.NewResultMapper(a.IDs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("bootstrap: initialize Q1 result mapper: %w", err)
+	}
+	results, err := q1module.NewResultService(mapper, a.Evidence, a.SQLite)
+	if err != nil {
+		return nil, nil, fmt.Errorf("bootstrap: initialize Q1 result service: %w", err)
+	}
+	scanner, err := trivyadapter.New(trivyadapter.Config{Executable: a.Config.Q1.TrivyExecutable, CacheDir: a.Config.Q1.TrivyCacheDir})
+	if err != nil {
+		return nil, nil, fmt.Errorf("bootstrap: initialize Trivy adapter: %w", err)
+	}
+	policy := q1module.TrustPolicy{PublicKeyPath: a.Config.Q1.CosignPublicKeyPath, CertificateIdentity: a.Config.Q1.CertificateIdentity, OIDCIssuer: a.Config.Q1.OIDCIssuer}
+	var verifier q1module.SignatureVerifier
+	if policy.Configured() && strings.TrimSpace(a.Config.Q1.CosignExecutable) != "" {
+		verifier, _ = cosignadapter.New(cosignadapter.Config{Executable: a.Config.Q1.CosignExecutable, Policy: policy})
+	}
+	return q1ScannerAdapter{analyzer: q1module.NewAnalyzer(scanner, verifier, policy)}, q1ResultProcessorAdapter{service: results}, nil
+}
+
+type q1ScannerAdapter struct{ analyzer *q1module.Analyzer }
+
+func (a q1ScannerAdapter) Scan(ctx context.Context, request analysis.Q1ScanRequest) q1module.Outcome {
+	return a.analyzer.Analyze(ctx, q1module.Request{Run: request.Run, Context: request.Context})
+}
+
+type q1ResultProcessorAdapter struct{ service *q1module.ResultService }
+
+func (a q1ResultProcessorAdapter) Process(ctx context.Context, run domain.AnalysisRun, outcome q1module.Outcome) (analysis.Q1PersistedResult, error) {
+	persisted, err := a.service.Process(ctx, run, outcome)
+	return analysis.Q1PersistedResult{Evidence: persisted.Evidence, Findings: persisted.Findings, Outcome: persisted.Outcome, MetadataPersisted: persisted.MetadataPersisted, CompleteCoverage: persisted.CompleteCoverage}, err
 }
 
 type unavailableLiveQ2Scanner struct {

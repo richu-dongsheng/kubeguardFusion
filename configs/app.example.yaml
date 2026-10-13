@@ -30,9 +30,20 @@ evidence_store:
   # 这是防御性上限：原始 Trivy/KubeGuard/Falco 输出不应无界写入磁盘。
   max_bytes: 67108864
 
+# Q1 is enabled when trivy_executable is non-empty. Trivy scans only immutable
+# runtime digest references and reuses the local vulnerability database.
+# Without a Cosign trust policy the UI reports NOT_CONFIGURED and incomplete coverage.
+q1:
+  trivy_executable: "trivy"
+  trivy_cache_dir: "../var/trivy-cache" # optional; defaults to Trivy's platform cache
+  cosign_executable: "cosign"
+  cosign_public_key_path: ""
+  certificate_identity: ""
+  oidc_issuer: ""
+
 # Q2 remains disabled unless all three fields are set. Paths are relative to
 # this config file. The scanner is invoked through the fixed Go Adapter API.
-# q2:
-#   python_executable: "python"
-#   engine_dir: "../engines/kubeguard-lite"
-#   snapshot_dir: "../var/q2-scan"
+q2:
+  python_executable: "python"
+  engine_dir: "../engines/kubeguard-lite"
+  snapshot_dir: "../var/q2-scan"

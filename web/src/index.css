@@ -401,6 +401,38 @@ button.secondary[aria-pressed='true'] {
   border-top: 1px solid var(--border);
 }
 
+.q1-panel,
+.q1-image {
+  min-width: 0;
+}
+
+.q1-images {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.q1-image {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.q1-reference,
+.q1-image .mono,
+.q1-findings .mono {
+  overflow-wrap: anywhere;
+}
+
+.q1-findings {
+  margin-top: 14px;
+}
+
+.q1-findings ul {
+  padding-left: 20px;
+}
+
 .q2-kv {
   margin: 14px 0;
 }

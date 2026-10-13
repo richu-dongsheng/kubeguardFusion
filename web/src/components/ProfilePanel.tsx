@@ -13,6 +13,7 @@ import {
   formatTime,
 } from '../format'
 import { Q2SecurityPanel } from './Q2SecurityPanel'
+import { Q1SecurityPanel } from './Q1SecurityPanel'
 
 interface Props {
   workload: WorkloadSummary
@@ -54,6 +55,9 @@ export function ProfilePanel({
   const q5HasNotRun = q5StageState !== undefined
     ? q5StageState === 'NOT_ANALYZED' || q5StageState === 'SKIPPED'
     : q5RunStatus === 'NOT_ANALYZED' || q5RunStatus === 'SKIPPED'
+  const executedStages = (run?.stage_statuses ?? [])
+    .filter((stage) => ['Q1', 'Q2'].includes(stage.stage) && ['RUNNING', 'SUCCEEDED', 'FAILED', 'STALE'].includes(stage.status))
+    .map((stage) => stage.stage)
   const q2IsStale = profile?.stage_analysis.some((stage) => stage.stage === 'Q2' && stage.state === 'STALE') ||
     run?.stage_statuses.some((stage) => stage.stage === 'Q2' && stage.freshness === 'STALE')
 
@@ -110,11 +114,12 @@ export function ProfilePanel({
         <p className="warn-text">
           {q2IsStale
             ? '分析依据在运行期间发生变化；已保存结果仅代表历史快照，请重新分析。'
-            : '本次 AnalysisRun 只执行了 Q2；其他未接入阶段保持未分析。因此整体状态为 PARTIAL，需查看下方 Q2 独立扫描状态。'}
+            : `本次已执行阶段：${executedStages.join('、') || '无'}；其他未接入阶段保持未分析。整体 PARTIAL 不代表已执行阶段失败。`}
         </p>
       )}
 
       <Q2SecurityPanel workload={workload} run={run} profile={profile} analyzing={analyzing} />
+      <Q1SecurityPanel workload={workload} run={run} profile={profile} analyzing={analyzing} />
 
       <h3>工作负载标识 Workload Identity</h3>
       <dl className="kv">

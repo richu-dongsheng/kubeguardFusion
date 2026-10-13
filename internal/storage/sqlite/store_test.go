@@ -80,9 +80,9 @@ func TestMigrationsAreIdempotent(t *testing.T) {
 	}
 }
 
-// TestMigrationUpgradeFromV3PreservesExistingData exercises the migration-v4
-// path against a populated, temporary database that represents a prior schema
-// version. It never opens or mutates a project-owner database.
+// TestMigrationUpgradeFromV3PreservesExistingData exercises every migration
+// after v3 against populated, temporary data. It never opens or mutates a
+// project-owner database.
 func TestMigrationUpgradeFromV3PreservesExistingData(t *testing.T) {
 	store := newStore(t)
 	ctx := context.Background()
@@ -105,13 +105,21 @@ func TestMigrationUpgradeFromV3PreservesExistingData(t *testing.T) {
 		t.Fatalf("save pre-upgrade evidence: %v", err)
 	}
 
-	// Recreate the exact upgrade boundary: version 1-3 objects and data remain,
-	// while the v4-only index and migration marker are absent.
+	// Recreate the v6 upgrade boundary while preserving existing evidence data.
 	if _, err := store.DB().ExecContext(ctx, `DROP INDEX IF EXISTS idx_q2_kubeguard_scan_run`); err != nil {
 		t.Fatalf("remove v4 index from test database: %v", err)
 	}
-	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 4`); err != nil {
-		t.Fatalf("remove v4 marker from test database: %v", err)
+	if _, err := store.DB().ExecContext(ctx, `DROP INDEX IF EXISTS idx_q1_trivy_scan_run`); err != nil {
+		t.Fatalf("remove v5 index from test database: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DROP INDEX IF EXISTS idx_q3_rbac_analysis_run`); err != nil {
+		t.Fatalf("remove v6 index from test database: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DROP INDEX IF EXISTS idx_q3_network_analysis_run`); err != nil {
+		t.Fatalf("remove v7 index from test database: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version IN (4, 5, 6, 7)`); err != nil {
+		t.Fatalf("remove v4-v7 markers from test database: %v", err)
 	}
 	if err := store.Migrate(ctx); err != nil {
 		t.Fatalf("upgrade populated v3 test database: %v", err)
@@ -127,8 +135,8 @@ func TestMigrationUpgradeFromV3PreservesExistingData(t *testing.T) {
 	if err := store.DB().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("read migration version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("schema migration version = %d, want 4", version)
+	if version != 7 {
+		t.Fatalf("schema migration version = %d, want 7", version)
 	}
 	var unique int
 	if err := store.DB().QueryRowContext(ctx, `
@@ -137,6 +145,59 @@ func TestMigrationUpgradeFromV3PreservesExistingData(t *testing.T) {
 	}
 	if unique != 1 {
 		t.Fatalf("Q2 migration index unique = %d, want 1", unique)
+	}
+	if err := store.DB().QueryRowContext(ctx, `
+		SELECT "unique" FROM pragma_index_list('evidence') WHERE name = 'idx_q1_trivy_scan_run'`).Scan(&unique); err != nil {
+		t.Fatalf("read Q1 uniqueness index: %v", err)
+	}
+	if unique != 1 {
+		t.Fatalf("Q1 migration index unique = %d, want 1", unique)
+	}
+	if err := store.DB().QueryRowContext(ctx, `SELECT "unique" FROM pragma_index_list('evidence') WHERE name = 'idx_q3_network_analysis_run'`).Scan(&unique); err != nil {
+		t.Fatalf("read Q3 network uniqueness index: %v", err)
+	}
+	if unique != 1 {
+		t.Fatalf("Q3 network index unique = %d, want 1", unique)
+	}
+}
+
+func TestMigrationV7PreservesRBACEvidenceAndAllowsNetworkEvidenceOnSameRun(t *testing.T) {
+	store := newStore(t)
+	ctx := context.Background()
+	runID := "run_01J8ZN00000000000000000095"
+	saveRunFor(t, store, runID)
+	ref := paymentWorkload()
+	rbac := domain.Evidence{SchemaVersion: domain.SchemaVersion, EvidenceID: "evd_01J8ZN00000000000000000095", Source: "RBAC_ANALYZER", EvidenceType: "CONFIG_FRAGMENT", SubjectRef: domain.Subject{Kind: domain.SubjectKindWorkload, Workload: &ref}, AssertionLevel: domain.AssertionDerived, Summary: "existing Q3 RBAC evidence", Redacted: true, CollectedAt: testTime, Producer: "KUBEGUARD_FUSION_Q3", ProducerVersion: "1", AnalysisRunID: runID}
+	if err := store.Repositories().Evidence.Save(ctx, rbac); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DROP INDEX IF EXISTS idx_q3_network_analysis_run`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=7`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("upgrade from v6: %v", err)
+	}
+	if _, err := store.Repositories().Evidence.GetByID(ctx, rbac.EvidenceID); err != nil {
+		t.Fatalf("v6 RBAC evidence lost: %v", err)
+	}
+	network := domain.Evidence{SchemaVersion: domain.SchemaVersion, EvidenceID: "evd_01J8ZN00000000000000000096", Source: "NETWORK_ANALYZER", EvidenceType: "CONFIG_FRAGMENT", SubjectRef: domain.Subject{Kind: domain.SubjectKindWorkload, Workload: &ref}, AssertionLevel: domain.AssertionDerived, Summary: "network evidence", Redacted: true, CollectedAt: testTime, Producer: "KUBEGUARD_FUSION_Q3", ProducerVersion: "1", AnalysisRunID: runID}
+	if err := store.Repositories().Evidence.Save(ctx, network); err != nil {
+		t.Fatalf("Q3 network evidence could not coexist with RBAC evidence: %v", err)
+	}
+	duplicate := network
+	duplicate.EvidenceID = "evd_01J8ZN00000000000000000097"
+	if err := store.Repositories().Evidence.Save(ctx, duplicate); !errors.Is(err, storage.ErrAlreadyExists) {
+		t.Fatalf("second network result error=%v, want controlled conflict", err)
+	}
+	rows, err := store.Repositories().Evidence.ListByAnalysisRun(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("same AnalysisRun retained %d Evidence rows, want RBAC + Network", len(rows))
 	}
 }
 

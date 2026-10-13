@@ -1,0 +1,136 @@
+package q1
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+)
+
+type testIDs struct{ next int }
+
+func (g *testIDs) NewID(prefix string) (string, error) {
+	g.next++
+	return prefix + "_test_" + string(rune('0'+g.next)), nil
+}
+
+const mapperDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+func mapperInputs(vulnerabilities ...Vulnerability) (domain.AnalysisRun, Outcome) {
+	ref := domain.WorkloadRef{Cluster: "demo", Namespace: "payments", Kind: "Deployment", Name: "api", UID: "uid-1", APIVersion: "apps/v1"}
+	basis := domain.AnalysisBasis{WorkloadUID: "uid-1", WorkloadGeneration: 2, WorkloadResourceVersion: "17", ImageDigests: []string{mapperDigest}}
+	image := domain.ImageRef{Registry: "ghcr.io", Repository: "example/api", Digest: mapperDigest}
+	report := &ImageScanReport{SchemaVersion: 2, ArtifactName: "ghcr.io/example/api@" + mapperDigest,
+		RepoDigests: []string{"ghcr.io/example/api@" + mapperDigest}, Vulnerabilities: vulnerabilities}
+	unknown := 0
+	for _, vulnerability := range vulnerabilities {
+		if !knownSeverity(vulnerability.Severity) {
+			unknown++
+		}
+	}
+	status := ScanStatusCompleted
+	complete := true
+	if unknown > 0 {
+		status = ScanStatusPartial
+		complete = false
+	}
+	run := domain.AnalysisRun{AnalysisRunID: "run-test-1", WorkloadRef: ref, InputBasis: &basis}
+	outcome := Outcome{
+		AnalysisRunID: run.AnalysisRunID, WorkloadRef: ref, Basis: basis, Status: status,
+		CompleteCoverage: complete, Scanner: ScannerMetadata{Version: "0.75.0", DatabaseVersion: "2"},
+		Images: []ImageAssessment{{Image: image, RuntimeConfirmed: true, ScanStatus: ImageScanCompleted,
+			Signature: SignatureResult{Status: SignatureVerified, PolicyType: "PUBLIC_KEY"}, Report: report,
+			Occurrences: []ImageOccurrence{{PodName: "api-0", ContainerName: "api", IdentitySource: "RUNTIME_IMAGE_ID"}}}},
+		VulnerabilityCount: len(vulnerabilities), UnknownSeverityCount: unknown,
+		Diagnostics: []Diagnostic{}, CompletedAt: time.Date(2026, 10, 12, 10, 0, 0, 0, time.UTC),
+	}
+	if unknown > 0 {
+		outcome.Diagnostics = append(outcome.Diagnostics, Diagnostic{Code: DiagnosticUnknownSeverity, Count: unknown})
+	}
+	return run, outcome
+}
+
+func TestResultMapperCompletedZeroAndMultipleFindings(t *testing.T) {
+	mapper, err := NewResultMapper(&testIDs{})
+	if err != nil {
+		t.Fatalf("NewResultMapper(): %v", err)
+	}
+	t.Run("completed with zero vulnerabilities retains evidence", func(t *testing.T) {
+		run, outcome := mapperInputs()
+		mapped, err := mapper.Map(run, outcome)
+		if err != nil {
+			t.Fatalf("Map(): %v", err)
+		}
+		if mapped.Evidence.EvidenceID == "" || mapped.Evidence.AnalysisRunID != run.AnalysisRunID || len(mapped.Findings) != 0 || !outcome.CompleteCoverage {
+			t.Fatalf("unexpected zero-finding result: evidence=%+v findings=%d", mapped.Evidence, len(mapped.Findings))
+		}
+		if mapped.Evidence.Source != "TRIVY" || mapped.Evidence.Attributes["scanner_version"] != "0.75.0" || mapped.Evidence.Attributes["database_version"] != "2" {
+			t.Fatalf("Evidence omitted scanner provenance: %+v", mapped.Evidence.Attributes)
+		}
+	})
+	t.Run("known vulnerabilities become linked Findings", func(t *testing.T) {
+		run, outcome := mapperInputs(
+			Vulnerability{ID: "CVE-2026-1234", Severity: "HIGH", Package: "liba", InstalledVersion: "1.0", FixedVersion: "1.1"},
+			Vulnerability{ID: "CVE-2026-2345", Severity: "CRITICAL", Package: "libb", InstalledVersion: "2.0"},
+		)
+		mapped, err := mapper.Map(run, outcome)
+		if err != nil {
+			t.Fatalf("Map(): %v", err)
+		}
+		if len(mapped.Findings) != 2 {
+			t.Fatalf("Finding count = %d, want 2", len(mapped.Findings))
+		}
+		for _, finding := range mapped.Findings {
+			if finding.Stage != domain.StageQ1 || finding.SubjectRef.Image == nil || finding.SubjectRef.Image.Digest != mapperDigest ||
+				finding.AnalysisRunID != run.AnalysisRunID || len(finding.EvidenceRefs) != 1 || finding.EvidenceRefs[0].EvidenceID != mapped.Evidence.EvidenceID {
+				t.Fatalf("Finding lost its image/AnalysisRun/Evidence binding: %+v", finding)
+			}
+		}
+		if mapped.Findings[0].Severity == "" || mapped.Findings[0].EffectState != domain.RiskEffectActive {
+			t.Fatalf("Finding has invalid severity/effect: %+v", mapped.Findings[0])
+		}
+	})
+}
+
+func TestResultMapperRejectsWorkloadAndBasisMismatch(t *testing.T) {
+	mapper, _ := NewResultMapper(&testIDs{})
+	run, outcome := mapperInputs(Vulnerability{ID: "CVE-2026-1234", Severity: "HIGH", Package: "liba"})
+	wrong := outcome
+	wrong.WorkloadRef.UID = "recreated-uid"
+	if _, err := mapper.Map(run, wrong); !errors.Is(err, ErrInvalidOutcome) {
+		t.Fatalf("Map() workload mismatch error = %v", err)
+	}
+	wrong = outcome
+	wrong.Basis.WorkloadResourceVersion = "18"
+	if _, err := mapper.Map(run, wrong); !errors.Is(err, ErrInvalidOutcome) {
+		t.Fatalf("Map() basis mismatch error = %v", err)
+	}
+}
+
+func TestUnknownSeverityRemainsDiagnosticAndIsNeverMappedToRiskLevel(t *testing.T) {
+	mapper, _ := NewResultMapper(&testIDs{})
+	run, outcome := mapperInputs(
+		Vulnerability{ID: "CVE-2026-1234", Severity: "HIGH", Package: "known"},
+		Vulnerability{ID: "CVE-2026-2345", Severity: "UNRECOGNIZED", Package: "unknown"},
+	)
+	mapped, err := mapper.Map(run, outcome)
+	if !errors.Is(err, ErrUnknownSeverity) {
+		t.Fatalf("Map() error = %v, want ErrUnknownSeverity", err)
+	}
+	if len(mapped.Findings) != 1 || mapped.Findings[0].Severity != domain.RiskLevelHigh || outcome.CompleteCoverage {
+		t.Fatalf("unknown severity became a RiskLevel or coverage stayed complete: findings=%+v", mapped.Findings)
+	}
+	data := mapped.Artifact
+	for _, expected := range []string{"UNRECOGNIZED", "UNKNOWN_SEVERITY", "uid-1", "0.75.0"} {
+		if !strings.Contains(string(data), expected) {
+			t.Errorf("sanitized Evidence omitted %q", expected)
+		}
+	}
+	for _, forbidden := range []string{"Bearer secret", "kubeconfig", "/Users/"} {
+		if strings.Contains(string(data), forbidden) {
+			t.Errorf("sanitized Evidence contains %q", forbidden)
+		}
+	}
+}

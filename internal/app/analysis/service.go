@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	q1module "github.com/richu-dongsheng/kubeguard-fusion/internal/q1"
 	// 别名避免与标准库 context 冲突：本包同时需要 context.Context 与 WorkloadContext。
 	workloadcontext "github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/context"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/freshness"
@@ -55,11 +56,17 @@ type Options struct {
 	Profiles ProfileStore
 	// Q2ProfileReader 只读投影已提交的 Q2 Evidence/Finding；nil 时保留 M1 行为。
 	Q2ProfileReader Q2ProfileReader
+	Q1ProfileReader Q1ProfileReader
+	Q3ProfileReader Q3ProfileReader
 
 	// Q2Scanner / Q2Results 将已有 live scan 与结果持久化接入当前 Worker。
 	// 两者同时为空表示保持 M1 的安全退化行为：Q2 明确未分析。
 	Q2Scanner LiveQ2Scanner
 	Q2Results Q2ResultProcessor
+	Q1Scanner LiveQ1Scanner
+	Q1Results Q1ResultProcessor
+	Q3Scanner LiveQ3Scanner
+	Q3Results Q3ResultProcessor
 
 	// SourceHealth 提供数据源健康度摘要。
 	SourceHealth *sourcehealth.Registry
@@ -94,8 +101,14 @@ type Service struct {
 	contexts        ContextStore
 	profiles        ProfileStore
 	q2ProfileReader Q2ProfileReader
+	q1ProfileReader Q1ProfileReader
+	q3ProfileReader Q3ProfileReader
 	q2Scanner       LiveQ2Scanner
 	q2Results       Q2ResultProcessor
+	q1Scanner       LiveQ1Scanner
+	q1Results       Q1ResultProcessor
+	q3Scanner       LiveQ3Scanner
+	q3Results       Q3ResultProcessor
 
 	sourceHealth *sourcehealth.Registry
 	ids          IDGenerator
@@ -122,6 +135,10 @@ func NewService(opts Options) (*Service, error) {
 		return nil, errors.New("analysis: id generator is required")
 	case (opts.Q2Scanner == nil) != (opts.Q2Results == nil):
 		return nil, errors.New("analysis: Q2 scanner and result processor must be configured together")
+	case (opts.Q1Scanner == nil) != (opts.Q1Results == nil):
+		return nil, errors.New("analysis: Q1 scanner and result processor must be configured together")
+	case (opts.Q3Scanner == nil) != (opts.Q3Results == nil):
+		return nil, errors.New("analysis: Q3 scanner and result processor must be configured together")
 	}
 
 	clk := opts.Clock
@@ -142,8 +159,14 @@ func NewService(opts Options) (*Service, error) {
 		contexts:        opts.Contexts,
 		profiles:        opts.Profiles,
 		q2ProfileReader: opts.Q2ProfileReader,
+		q1ProfileReader: opts.Q1ProfileReader,
+		q3ProfileReader: opts.Q3ProfileReader,
 		q2Scanner:       opts.Q2Scanner,
 		q2Results:       opts.Q2Results,
+		q1Scanner:       opts.Q1Scanner,
+		q1Results:       opts.Q1Results,
+		q3Scanner:       opts.Q3Scanner,
+		q3Results:       opts.Q3Results,
 		sourceHealth:    opts.SourceHealth,
 		ids:             opts.IDs,
 		clk:             clk,
@@ -284,7 +307,7 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (CreateResult, 
 		RequestedBy: requestedBy,
 		// M1 阶段没有 Q1-Q5 分析器，阶段状态如实标记为 SKIPPED，
 		// 并由 StageAnalysis 进一步表达 NOT_ANALYZED。
-		StageStatuses: initialStageStatuses(s.q2Scanner != nil),
+		StageStatuses: initialStageStatuses(s.q1Scanner != nil, s.q2Scanner != nil, s.q3Scanner != nil),
 		OutputRefs:    []domain.ObjectRef{},
 	}
 
@@ -331,16 +354,12 @@ func m1StageStatuses() []domain.StageRunStatus {
 // initialStageStatuses keeps the existing skipped semantics for stages not
 // wired in this task, while marking Q2 as queued only when both Q2 services are
 // configured.
-func initialStageStatuses(q2Enabled bool) []domain.StageRunStatus {
+func initialStageStatuses(q1Enabled, q2Enabled, q3Enabled bool) []domain.StageRunStatus {
 	stages := m1StageStatuses()
-	if !q2Enabled {
-		return stages
-	}
 	for i := range stages {
-		if stages[i].Stage == domain.StageQ2 {
+		if (stages[i].Stage == domain.StageQ1 && q1Enabled) || (stages[i].Stage == domain.StageQ2 && q2Enabled) || (stages[i].Stage == domain.StageQ3 && q3Enabled) {
 			stages[i].Status = domain.StageStatusPending
 			stages[i].Error = ""
-			break
 		}
 	}
 	return stages
@@ -397,14 +416,27 @@ func (s *Service) ProfileByRun(ctx context.Context, analysisRunID string) (Profi
 }
 
 func (s *Service) attachQ2Profile(ctx context.Context, profile ProfileSkeleton) (ProfileSkeleton, error) {
-	if s.q2ProfileReader == nil {
-		return profile, nil
+	if s.q2ProfileReader != nil {
+		q2Profile, err := s.q2ProfileReader.ReadQ2Profile(ctx, profile)
+		if err != nil {
+			return ProfileSkeleton{}, errors.New("analysis: Q2 Profile data is unavailable")
+		}
+		profile.Q2Scan = q2Profile
 	}
-	q2Profile, err := s.q2ProfileReader.ReadQ2Profile(ctx, profile)
-	if err != nil {
-		return ProfileSkeleton{}, errors.New("analysis: Q2 Profile data is unavailable")
+	if s.q1ProfileReader != nil {
+		q1Profile, err := s.q1ProfileReader.ReadQ1Profile(ctx, profile)
+		if err != nil {
+			return ProfileSkeleton{}, errors.New("analysis: Q1 Profile data is unavailable")
+		}
+		profile.Q1Scan = q1Profile
 	}
-	profile.Q2Scan = q2Profile
+	if s.q3ProfileReader != nil {
+		q3Profile, err := s.q3ProfileReader.ReadQ3Profile(ctx, profile)
+		if err != nil {
+			return ProfileSkeleton{}, errors.New("analysis: Q3 Profile data is unavailable")
+		}
+		profile.Q3Scan = q3Profile
+	}
 	return profile, nil
 }
 
@@ -463,9 +495,54 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 
 	run.InputBasis = s.basisBuilder.Build(workloadContext)
 	assessment := s.basisChecker.Check(ctx, job.WorkloadRef, run.InputBasis)
+	q1Started := false
+	q1Status := ""
+	var q1ExecutionErr error
+	if s.q1Scanner != nil {
+		if assessment.State == domain.FreshnessStale {
+			q1ExecutionErr = errors.New("analysis basis changed before Q1 scan")
+			setRunStage(run, domain.StageQ1, domain.StageStatusStale, assessment.State, safeExecutionFailure(q1ExecutionErr))
+		} else {
+			q1Started = true
+			setRunStage(run, domain.StageQ1, domain.StageStatusRunning, assessment.State, "")
+			if err := s.runs.Update(ctx, run); err != nil {
+				s.failRun(ctx, run, errors.New("persist analysis basis before Q1 scan failed"))
+				return nil
+			}
+			outcome := s.q1Scanner.Scan(ctx, Q1ScanRequest{Run: run, Context: workloadContext})
+			q1Status = outcome.Status
+			persisted, processErr := s.q1Results.Process(ctx, run, outcome)
+			if persisted.MetadataPersisted {
+				if persisted.Evidence.EvidenceID == "" || persisted.Outcome.AnalysisRunID != run.AnalysisRunID {
+					processErr = errors.Join(processErr, errors.New("Q1 persisted result identity is inconsistent"))
+				} else {
+					appendQ1OutputRefs(&run, persisted)
+				}
+			}
+			if processErr != nil {
+				q1ExecutionErr = processErr
+			} else if !persisted.MetadataPersisted {
+				q1ExecutionErr = errors.New("Q1 result metadata was not persisted")
+			} else if outcome.Status == q1module.ScanStatusFailed {
+				q1ExecutionErr = errors.New("Trivy scan returned FAILED")
+			} else if outcome.Status != q1module.ScanStatusCompleted && outcome.Status != q1module.ScanStatusPartial {
+				q1ExecutionErr = errors.New("Q1 scan status is invalid")
+			} else if persisted.CompleteCoverage != outcome.CompleteCoverage {
+				q1ExecutionErr = errors.New("Q1 coverage does not match persisted result")
+			}
+			if q1ExecutionErr != nil {
+				setRunStage(run, domain.StageQ1, domain.StageStatusFailed, assessment.State, safeExecutionFailure(q1ExecutionErr))
+			} else {
+				setRunStage(run, domain.StageQ1, domain.StageStatusSucceeded, assessment.State, "")
+			}
+		}
+	}
 	q2Started := false
 	q2Status := ""
 	var executionErr error
+	q3Started := false
+	var q3ExecutionErr error
+	q3CoverageIncomplete := false
 
 	if s.q2Scanner != nil {
 		if assessment.State == domain.FreshnessStale {
@@ -512,14 +589,72 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 			}
 		}
 	}
-	if q2Started && executionErr == nil {
+	if s.q3Scanner != nil {
+		if assessment.State == domain.FreshnessStale {
+			q3ExecutionErr = errors.New("analysis basis changed before Q3 analysis")
+			setRunStage(run, domain.StageQ3, domain.StageStatusStale, assessment.State, safeExecutionFailure(q3ExecutionErr))
+		} else {
+			q3Started = true
+			setRunStage(run, domain.StageQ3, domain.StageStatusRunning, assessment.State, "")
+			if err := s.runs.Update(ctx, run); err != nil {
+				s.failRun(ctx, run, errors.New("persist analysis basis before Q3 analysis failed"))
+				return nil
+			}
+			q3Request := Q3ScanRequest{Ref: job.WorkloadRef, Basis: *run.InputBasis, ServiceAccountName: workloadContext.ServiceAccountName}
+			outcome := s.q3Scanner.ScanQ3(ctx, q3Request)
+			q3Freshness := domain.FreshnessAssessment{State: assessment.State, EvaluatedAt: s.clk.Now().UTC()}
+			if outcome.ResultHandle == nil {
+				q3ExecutionErr = liveQ3Failure(outcome)
+			} else if err := mergeQ3Basis(run.InputBasis, outcome, job.WorkloadRef, workloadContext.ServiceAccountName); err != nil {
+				q3ExecutionErr = err
+			} else if err := s.runs.Update(ctx, run); err != nil {
+				q3ExecutionErr = errors.New("persist Q3 AnalysisBasis failed")
+			} else {
+				persisted, processErr := s.q3Results.ProcessQ3(ctx, run, outcome)
+				if persisted.MetadataPersisted {
+					processErr = errors.Join(processErr, appendPersistedQ3Outputs(&run, run.AnalysisRunID, persisted))
+				}
+				if processErr != nil {
+					q3ExecutionErr = processErr
+				} else if !persisted.MetadataPersisted {
+					q3ExecutionErr = errors.New("Q3 result metadata was not persisted")
+				} else {
+					q3CoverageIncomplete = !persisted.CompleteCoverage
+					if checker, ok := s.q3Scanner.(Q3FreshnessChecker); ok {
+						q3Freshness = checker.CheckQ3Freshness(ctx, q3Request, outcome)
+						if !q3Freshness.State.IsValid() {
+							q3Freshness.State = domain.FreshnessUnknown
+							q3Freshness.Detail = "current Q3 RBAC state could not be verified"
+						}
+					}
+				}
+			}
+			if q3ExecutionErr != nil {
+				setRunStage(run, domain.StageQ3, domain.StageStatusFailed, assessment.State, safeExecutionFailure(q3ExecutionErr))
+			} else if q3Freshness.State == domain.FreshnessStale {
+				setRunStage(run, domain.StageQ3, domain.StageStatusStale, q3Freshness.State, q3Freshness.Detail)
+			} else {
+				// SUCCEEDED records that deterministic Q3 analysis completed.
+				// Coverage gaps remain explicit in its Evidence and keep the Run PARTIAL.
+				setRunStage(run, domain.StageQ3, domain.StageStatusSucceeded, q3Freshness.State, q3Freshness.Detail)
+			}
+		}
+	}
+	if (q1Started || q2Started || q3Started) && executionErr == nil && q1ExecutionErr == nil && q3ExecutionErr == nil {
 		// 保留初始 Basis 做扫描输入，并在扫描后再次检查当前版本。
 		// 若扫描期间对象变化，持久化结果仍是绑定旧 Basis 的历史证据，
 		// 但本次 Run 必须降级为 PARTIAL，Q2 视图标记 STALE。
 		assessment = s.basisChecker.Check(ctx, job.WorkloadRef, run.InputBasis)
 		if assessment.State == domain.FreshnessStale {
-			setRunStage(run, domain.StageQ2, domain.StageStatusStale, assessment.State,
-				"analysis basis changed during Q2 scan; persisted result is historical")
+			if q1Started {
+				setRunStage(run, domain.StageQ1, domain.StageStatusStale, assessment.State, "analysis basis changed during Q1 scan; persisted result is historical")
+			}
+			if q2Started {
+				setRunStage(run, domain.StageQ2, domain.StageStatusStale, assessment.State, "analysis basis changed during Q2 scan; persisted result is historical")
+			}
+			if q3Started {
+				setRunStage(run, domain.StageQ3, domain.StageStatusStale, assessment.State, "analysis basis changed during Q3 analysis; persisted result is historical")
+			}
 		}
 	}
 
@@ -529,8 +664,9 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 	if assessment.State == domain.FreshnessStale {
 		finalStatus = domain.RunStatusPartial
 	}
-	if s.q2Scanner != nil {
-		if executionErr != nil {
+	if s.q2Scanner != nil || s.q1Scanner != nil || s.q3Scanner != nil {
+		combinedErr := errors.Join(q1ExecutionErr, executionErr, q3ExecutionErr)
+		if combinedErr != nil {
 			if assessment.State == domain.FreshnessStale {
 				finalStatus = domain.RunStatusPartial
 			} else {
@@ -544,17 +680,24 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 	completed := s.clk.Now().UTC()
 	run.CompletedAt = &completed
 	run.Status = finalStatus
-	if executionErr != nil {
-		run.Error = safeExecutionFailure(executionErr)
+	combinedExecutionErr := errors.Join(q1ExecutionErr, executionErr, q3ExecutionErr)
+	if combinedExecutionErr != nil {
+		run.Error = safeExecutionFailure(combinedExecutionErr)
 	} else if finalStatus == domain.RunStatusPartial && assessment.State == domain.FreshnessStale {
 		run.Error = "context changed during analysis: " + assessment.Detail
-	} else if s.q2Scanner != nil && finalStatus == domain.RunStatusPartial {
-		run.Error = "analysis is partial: stages outside Q2 were not executed"
+	} else if (s.q2Scanner != nil || s.q1Scanner != nil || s.q3Scanner != nil) && finalStatus == domain.RunStatusPartial {
+		run.Error = "analysis is partial: stages outside Q1/Q2/Q3 were not executed"
 	}
 
 	profile := s.buildProfile(run, workloadContext, assessment)
 	if s.q2Scanner != nil {
 		applyQ2ProfileState(&profile, run, q2Status, executionErr)
+	}
+	if s.q1Scanner != nil {
+		applyQ1ProfileState(&profile, run, q1Status, q1ExecutionErr)
+	}
+	if s.q3Scanner != nil {
+		applyQ3ProfileState(&profile, run, q3CoverageIncomplete, q3ExecutionErr)
 	}
 	finalizeCtx, finalizeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer finalizeCancel()
@@ -594,7 +737,54 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 	return nil
 }
 
+func appendPersistedQ3Outputs(run *domain.AnalysisRun, analysisRunID string, result Q3PersistedResult) error {
+	if run == nil || analysisRunID == "" || result.Evidence.EvidenceID == "" || result.Evidence.Source != "RBAC_ANALYZER" || result.Evidence.AnalysisRunID != analysisRunID {
+		return errors.New("Q3 persisted result identity is inconsistent")
+	}
+	evidenceByID := map[string]domain.Evidence{result.Evidence.EvidenceID: result.Evidence}
+	var outputErr error
+	for _, evidence := range result.AdditionalEvidence {
+		if evidence.EvidenceID == "" || evidence.Source != "NETWORK_ANALYZER" || evidence.AnalysisRunID != analysisRunID {
+			outputErr = errors.Join(outputErr, errors.New("Q3 additional Evidence identity is inconsistent"))
+			continue
+		}
+		if _, duplicate := evidenceByID[evidence.EvidenceID]; duplicate {
+			outputErr = errors.Join(outputErr, errors.New("Q3 persisted result repeats an Evidence ID"))
+			continue
+		}
+		evidenceByID[evidence.EvidenceID] = evidence
+	}
+	findingsByEvidence := map[string][]domain.Finding{}
+	seenFindings := map[string]bool{}
+	for _, finding := range result.Findings {
+		if finding.FindingID == "" || finding.AnalysisRunID != analysisRunID || len(finding.EvidenceRefs) != 1 {
+			outputErr = errors.Join(outputErr, errors.New("Q3 persisted Finding identity is inconsistent"))
+			continue
+		}
+		evidenceID := finding.EvidenceRefs[0].EvidenceID
+		if _, ok := evidenceByID[evidenceID]; !ok || seenFindings[finding.FindingID] {
+			outputErr = errors.Join(outputErr, errors.New("Q3 persisted Finding has no unique supporting Evidence"))
+			continue
+		}
+		seenFindings[finding.FindingID] = true
+		findingsByEvidence[evidenceID] = append(findingsByEvidence[evidenceID], finding)
+	}
+	appendQ3OutputRefs(run, Q3PersistedResult{Evidence: result.Evidence, Findings: findingsByEvidence[result.Evidence.EvidenceID]})
+	for _, evidence := range result.AdditionalEvidence {
+		if stored, ok := evidenceByID[evidence.EvidenceID]; ok {
+			appendQ3OutputRefs(run, Q3PersistedResult{Evidence: stored, Findings: findingsByEvidence[stored.EvidenceID]})
+		}
+	}
+	return outputErr
+}
+
 func safeExecutionFailure(err error) string {
+	if errors.Is(err, q1module.ErrUnknownSeverity) {
+		return "Q1 result mapping failed: UNKNOWN_SEVERITY"
+	}
+	if code := q1module.ResultErrorCode(err); code == "UNKNOWN_SEVERITY" {
+		return "Q1 result mapping failed: UNKNOWN_SEVERITY"
+	}
 	if errors.Is(err, ErrQ2UnknownSeverity) {
 		return "Q2 result mapping failed: UNKNOWN_SEVERITY"
 	}
@@ -602,7 +792,97 @@ func safeExecutionFailure(err error) string {
 	if errors.As(err, &q2ProcessingErr) && q2ProcessingErr.Code != "" {
 		return "Q2 result processing failed: " + q2ProcessingErr.Code
 	}
+	var q3ProcessingErr *Q3ProcessingError
+	if errors.As(err, &q3ProcessingErr) && q3ProcessingErr.Code != "" {
+		return "Q3 result processing failed: " + q3ProcessingErr.Code
+	}
 	return sanitizeFailure(err)
+}
+
+func appendQ1OutputRefs(run *domain.AnalysisRun, result Q1PersistedResult) {
+	if run == nil {
+		return
+	}
+	add := func(ref domain.ObjectRef) {
+		for _, existing := range run.OutputRefs {
+			if existing.Type == ref.Type && existing.ID == ref.ID {
+				return
+			}
+		}
+		run.OutputRefs = append(run.OutputRefs, ref)
+	}
+	add(domain.ObjectRef{Type: domain.RefTypeEvidence, ID: result.Evidence.EvidenceID})
+	for _, finding := range result.Findings {
+		add(domain.ObjectRef{Type: domain.RefTypeFinding, ID: finding.FindingID})
+	}
+}
+
+func applyQ1ProfileState(profile *ProfileSkeleton, run domain.AnalysisRun, scanStatus string, executionErr error) {
+	if profile == nil {
+		return
+	}
+	for i := range profile.StageAnalysis {
+		if profile.StageAnalysis[i].Stage != string(domain.StageQ1) {
+			continue
+		}
+		for _, stage := range run.StageStatuses {
+			if stage.Stage == domain.StageQ1 {
+				switch stage.Status {
+				case domain.StageStatusSucceeded:
+					profile.StageAnalysis[i].State = StageAnalysisSucceeded
+				case domain.StageStatusFailed, domain.StageStatusStale:
+					profile.StageAnalysis[i].State = StageAnalysisFailed
+				default:
+					profile.StageAnalysis[i].State = StageAnalysisNotAnalyzed
+				}
+				if scanStatus == "PARTIAL" {
+					profile.StageAnalysis[i].Note = "Trivy/Cosign 扫描覆盖不足；已知结果保留，未覆盖镜像不代表安全。"
+				}
+				if executionErr != nil {
+					profile.StageAnalysis[i].Note = safeExecutionFailure(executionErr)
+				}
+				break
+			}
+		}
+	}
+}
+
+func applyQ3ProfileState(profile *ProfileSkeleton, run domain.AnalysisRun, coverageIncomplete bool, executionErr error) {
+	if profile == nil {
+		return
+	}
+	for i := range profile.StageAnalysis {
+		if profile.StageAnalysis[i].Stage != string(domain.StageQ3) {
+			continue
+		}
+		for _, stage := range run.StageStatuses {
+			if stage.Stage != domain.StageQ3 {
+				continue
+			}
+			switch stage.Status {
+			case domain.StageStatusSucceeded:
+				profile.StageAnalysis[i].State = StageAnalysisSucceeded
+			case domain.StageStatusFailed:
+				profile.StageAnalysis[i].State = StageAnalysisFailed
+			case domain.StageStatusStale:
+				profile.StageAnalysis[i].State = StageAnalysisStale
+			case domain.StageStatusRunning:
+				profile.StageAnalysis[i].State = StageAnalysisRunning
+			}
+			if stage.Error != "" {
+				profile.StageAnalysis[i].Note = stage.Error
+			}
+			break
+		}
+		if coverageIncomplete {
+			profile.StageAnalysis[i].Note = "Q3 RBAC 或网络分析存在覆盖不足；请查看各类 Evidence 诊断，未覆盖部分不能解释为无风险。"
+		}
+		if executionErr != nil {
+			profile.StageAnalysis[i].Note = safeExecutionFailure(executionErr)
+		}
+		break
+	}
+	profile.NotAnalyzedStages = NotAnalyzedStageList(profile.StageAnalysis)
 }
 
 func sameWorkloadIdentity(left, right domain.WorkloadRef) bool {
@@ -647,6 +927,133 @@ func appendQ2OutputRefs(run *domain.AnalysisRun, result Q2PersistedResult) {
 	for _, finding := range result.Findings {
 		add(domain.ObjectRef{Type: domain.RefTypeFinding, ID: finding.FindingID})
 	}
+}
+
+func appendQ3OutputRefs(run *domain.AnalysisRun, result Q3PersistedResult) {
+	if run == nil {
+		return
+	}
+	add := func(ref domain.ObjectRef) {
+		for _, old := range run.OutputRefs {
+			if old.Type == ref.Type && old.ID == ref.ID {
+				return
+			}
+		}
+		run.OutputRefs = append(run.OutputRefs, ref)
+	}
+	add(domain.ObjectRef{Type: domain.RefTypeEvidence, ID: result.Evidence.EvidenceID})
+	for _, evidence := range result.AdditionalEvidence {
+		if evidence.EvidenceID != "" {
+			add(domain.ObjectRef{Type: domain.RefTypeEvidence, ID: evidence.EvidenceID})
+		}
+	}
+	for _, finding := range result.Findings {
+		add(domain.ObjectRef{Type: domain.RefTypeFinding, ID: finding.FindingID})
+	}
+}
+
+func liveQ3Failure(outcome Q3ScanOutcome) error {
+	if outcome.Failure == nil || outcome.Failure.Code == "" {
+		return errors.New("Q3 analyzer returned no usable result")
+	}
+	return fmt.Errorf("Q3 analysis failed: %s", outcome.Failure.Code)
+}
+
+func mergeQ3Basis(basis *domain.AnalysisBasis, outcome Q3ScanOutcome, ref domain.WorkloadRef, serviceAccount string) error {
+	if basis == nil || outcome.ServiceAccountBasis == nil || ref.Kind != "Deployment" || basis.WorkloadUID == "" || basis.WorkloadUID != ref.UID || basis.WorkloadGeneration == 0 || basis.WorkloadResourceVersion == "" {
+		return errors.New("Q3 AnalysisBasis does not match Workload identity")
+	}
+	name := serviceAccount
+	if name == "" {
+		name = "default"
+	}
+	sa := *outcome.ServiceAccountBasis
+	if sa.Ref == nil || sa.Ref.Cluster != ref.Cluster || sa.Ref.Namespace != ref.Namespace || sa.Ref.Kind != "ServiceAccount" || sa.Ref.APIVersion != "v1" || sa.Ref.Name != name || sa.UID == "" || sa.ResourceVersion == "" || sa.UID != sa.Ref.UID {
+		return errors.New("Q3 ServiceAccount basis is invalid")
+	}
+	if basis.ServiceAccount != nil && (basis.ServiceAccount.UID != sa.UID || basis.ServiceAccount.ResourceVersion != sa.ResourceVersion) {
+		return errors.New("Q3 ServiceAccount basis changed during AnalysisRun")
+	}
+	seen := map[string]bool{}
+	resources := make([]domain.ResourceVersion, 0, len(outcome.RBACBasis))
+	for _, v := range outcome.RBACBasis {
+		if v.Ref == nil || v.Ref.Cluster != ref.Cluster || v.UID == "" || v.Ref.UID != v.UID || v.ResourceVersion == "" {
+			return errors.New("Q3 RBAC resource basis is invalid")
+		}
+		switch v.Ref.Kind {
+		case "Role", "RoleBinding":
+			if v.Ref.Namespace != ref.Namespace || v.Ref.APIVersion != "rbac.authorization.k8s.io/v1" {
+				return errors.New("Q3 namespaced RBAC basis is invalid")
+			}
+		case "ClusterRole", "ClusterRoleBinding":
+			if v.Ref.Namespace != "" || v.Ref.APIVersion != "rbac.authorization.k8s.io/v1" {
+				return errors.New("Q3 cluster RBAC basis is invalid")
+			}
+		default:
+			return errors.New("Q3 RBAC basis contains unsupported resource")
+		}
+		key := v.Ref.LogicalKey()
+		if seen[key] {
+			return errors.New("Q3 RBAC basis contains duplicate resource")
+		}
+		seen[key] = true
+		resources = append(resources, v)
+	}
+	basis.ServiceAccount = &sa
+	basis.RBACResources = resources
+	basis.NetworkPolicies = append([]domain.ResourceVersion(nil), outcome.NetworkPolicyBasis...)
+	basis.Services = append([]domain.ResourceVersion(nil), outcome.ServiceBasis...)
+	basis.EndpointSlices = append([]domain.ResourceVersion(nil), outcome.EndpointSliceBasis...)
+	basis.Namespaces = append([]domain.ResourceVersion(nil), outcome.NamespaceBasis...)
+	if err := validateQ3NetworkBasis(ref, basis.NetworkPolicies, basis.Services, basis.EndpointSlices, basis.Namespaces); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateQ3NetworkBasis(ref domain.WorkloadRef, policies, services, endpointSlices, namespaces []domain.ResourceVersion) error {
+	seen := map[string]bool{}
+	sets := []struct {
+		values []domain.ResourceVersion
+		kind   string
+		api    string
+	}{
+		{policies, "NetworkPolicy", "networking.k8s.io/v1"},
+		{services, "Service", "v1"},
+		{endpointSlices, "EndpointSlice", "discovery.k8s.io/v1"},
+		{namespaces, "Namespace", "v1"},
+	}
+	for _, set := range sets {
+		for _, version := range set.values {
+			if version.Ref == nil || version.Ref.Cluster != ref.Cluster || version.UID == "" || version.Ref.UID != version.UID || version.ResourceVersion == "" || seen[version.Ref.LogicalKey()] {
+				return errors.New("Q3 network resource basis is invalid")
+			}
+			seen[version.Ref.LogicalKey()] = true
+			if version.Ref.Kind == "CiliumNetworkPolicy" {
+				if version.Ref.APIVersion != "cilium.io/v2" || version.Ref.Namespace == "" {
+					return errors.New("Q3 namespaced Cilium basis is invalid")
+				}
+				continue
+			}
+			if version.Ref.Kind == "CiliumClusterwideNetworkPolicy" {
+				if version.Ref.APIVersion != "cilium.io/v2" || version.Ref.Namespace != "" {
+					return errors.New("Q3 clusterwide Cilium basis is invalid")
+				}
+				continue
+			}
+			if version.Ref.Kind != set.kind || version.Ref.APIVersion != set.api {
+				return errors.New("Q3 network resource basis type is invalid")
+			}
+			if set.kind == "Namespace" {
+				if version.Ref.Namespace != "" {
+					return errors.New("Q3 Namespace basis is invalid")
+				}
+			} else if version.Ref.Namespace != ref.Namespace {
+				return errors.New("Q3 namespaced network basis is invalid")
+			}
+		}
+	}
+	return nil
 }
 
 func applyQ2ProfileState(profile *ProfileSkeleton, run domain.AnalysisRun, scannerStatus string, executionErr error) {

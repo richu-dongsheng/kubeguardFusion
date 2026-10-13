@@ -265,3 +265,58 @@ type Reader interface {
 	// ListPods lists pods, optionally scoped and label-filtered.
 	ListPods(ctx context.Context, opts ListOptions) (ListResult[PodSnapshot], error)
 }
+
+// RBACReader is the optional read-only RBAC capability used by Q3. It is
+// intentionally separate from Reader so existing read-plane implementations
+// and tests remain compatible while Q3 can fail closed when unavailable.
+type RBACReader interface {
+	ListServiceAccounts(ctx context.Context, namespace string) ([]ServiceAccountSnapshot, error)
+	ListRoles(ctx context.Context, namespace string) ([]RoleSnapshot, error)
+	ListClusterRoles(ctx context.Context) ([]RoleSnapshot, error)
+	ListRoleBindings(ctx context.Context, namespace string) ([]RoleBindingSnapshot, error)
+	ListClusterRoleBindings(ctx context.Context) ([]RoleBindingSnapshot, error)
+}
+
+// NetworkReader is an optional read-only capability used by the Q3 network
+// analyzer. Its snapshot reports completeness per API resource so forbidden or
+// truncated lists can never be interpreted as an empty policy/service set.
+type NetworkReader interface {
+	GetNetworkSnapshot(ctx context.Context, ref domain.WorkloadRef) (NetworkSnapshot, error)
+}
+
+type ServiceAccountSnapshot struct {
+	Name            string `json:"name"`
+	Namespace       string `json:"namespace"`
+	UID             string `json:"uid,omitempty"`
+	ResourceVersion string `json:"resource_version,omitempty"`
+}
+type RBACRuleSnapshot struct {
+	APIGroups       []string `json:"api_groups,omitempty"`
+	Resources       []string `json:"resources,omitempty"`
+	Verbs           []string `json:"verbs,omitempty"`
+	ResourceNames   []string `json:"resource_names,omitempty"`
+	NonResourceURLs []string `json:"non_resource_urls,omitempty"`
+}
+type RoleSnapshot struct {
+	Name            string             `json:"name"`
+	Namespace       string             `json:"namespace,omitempty"`
+	UID             string             `json:"uid,omitempty"`
+	ResourceVersion string             `json:"resource_version,omitempty"`
+	Cluster         bool               `json:"cluster_scoped"`
+	Aggregated      bool               `json:"aggregated,omitempty"`
+	Rules           []RBACRuleSnapshot `json:"rules"`
+}
+type RBACSubjectSnapshot struct {
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+	Namespace string `json:"namespace,omitempty"`
+}
+type RoleBindingSnapshot struct {
+	Name            string                `json:"name"`
+	Namespace       string                `json:"namespace,omitempty"`
+	UID             string                `json:"uid,omitempty"`
+	ResourceVersion string                `json:"resource_version,omitempty"`
+	RoleRefKind     string                `json:"role_ref_kind"`
+	RoleRefName     string                `json:"role_ref_name"`
+	Subjects        []RBACSubjectSnapshot `json:"subjects"`
+}

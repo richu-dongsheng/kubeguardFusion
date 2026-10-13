@@ -6,6 +6,7 @@ import (
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
 	// 别名避免与标准库 context 冲突。
 	workloadcontext "github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/context"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/q1"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage"
 )
 
@@ -51,4 +52,33 @@ type ProfileStore interface {
 // Profile's WorkloadRef and AnalysisBasis before returning them.
 type Q2ProfileReader interface {
 	ReadQ2Profile(ctx context.Context, profile ProfileSkeleton) (*Q2ScanProfile, error)
+}
+
+type Q1ProfileReader interface {
+	ReadQ1Profile(ctx context.Context, profile ProfileSkeleton) (*Q1ScanProfile, error)
+}
+
+type Q3ProfileReader interface {
+	ReadQ3Profile(ctx context.Context, profile ProfileSkeleton) (*Q3ScanProfile, error)
+}
+
+type LiveQ1Scanner interface {
+	Scan(ctx context.Context, request Q1ScanRequest) q1.Outcome
+}
+
+type Q1ScanRequest struct {
+	Run     domain.AnalysisRun
+	Context workloadcontext.WorkloadContext
+}
+
+type Q1ResultProcessor interface {
+	Process(ctx context.Context, run domain.AnalysisRun, outcome q1.Outcome) (Q1PersistedResult, error)
+}
+
+type Q1PersistedResult struct {
+	Evidence          domain.Evidence
+	Findings          []domain.Finding
+	Outcome           q1.Outcome
+	MetadataPersisted bool
+	CompleteCoverage  bool
 }

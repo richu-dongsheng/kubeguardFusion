@@ -6,8 +6,8 @@
 > 若与 architecture docs 冲突，以 architecture docs 为准。
 
 ---
-## 1.Current Milestone: M2 Preventive Security Loop
-Status: IN PROGRESS（M2-001B / M2-002 / M2-003A / M2-003B1 / M2-003B2A / TASK-M2-003B2B 已实现；等待人工审查与真实 K3s UI 验收）
+## 1.Current Milestone: M3 Attack Surface
+Status: IN PROGRESS（Q3-001 RBAC 与 Q3-002 Network/Exposure/Potential Path 后端已实现并通过本地质量门；等待真实 K3s 网络资源只读验收。Q1 真实 CLI/K3s 联合验收仍待 Owner。）
 
 Previous Milestone: M1 Platform Skeleton — PASS / FROZEN
 
@@ -16,7 +16,7 @@ Real K3s Gate: PASS
 Frontend Gate: PASS
 Runtime Health Positive/Negative Tests: PASS
 
-Next Milestone: M3 Attack Surface
+Next Milestone: M4 Runtime Incident
 
 ---
 
@@ -37,6 +37,9 @@ Next Milestone: M3 Attack Surface
 | TASK-M2-003B1 Q2 Evidence/Finding Mapper and Persistence | IMPLEMENTED（UNKNOWN Severity 整批拒绝；脱敏 Evidence + Findings 单事务写入；真实 Adapter 集成通过，待人工审查） |
 | TASK-M2-003B2A AnalysisRun Worker 与 Q2 Stage 集成 | IMPLEMENTED（现有 Worker 接入 LiveScan/ResultService；原子 Claim、取消收尾、Q2 状态与整体 PARTIAL/FAILED 语义覆盖，待人工审查） |
 | TASK-M2-003B2B Q2 Web Vertical Slice | IMPLEMENTED（复用现有 Profile API 展示已持久化 Q2 Evidence/Finding 与覆盖状态；本地 Go/前端/真实 KGL Contract 检查通过，等待人工真实 K3s UI 验收） |
+| TASK-M2-Q1-001 镜像供应链安全 Vertical Slice | IMPLEMENTED（Trivy/Cosign Adapter、Q1 Evidence/Finding、AnalysisRun Worker、Profile API/UI 与自动化测试通过；真实 digest 扫描留给 Project Owner 隔离验收） |
+| TASK-M3-Q3-001 Workload Identity & RBAC Risk Analyzer | IMPLEMENTED（只读 RBAC 分析、Evidence/Finding、Worker 与 Profile DTO 已接入；等待 Project Owner 真实 K3s 只读验收） |
+| TASK-M3-Q3-002 Network Exposure / NetworkPolicy / Potential Attack Path | IMPLEMENTED（确定性后端分析、独立 Network Evidence/Finding、同 Run RBAC 共存；等待 Project Owner 真实网络资源只读验收） |
 
 M1 三级状态（全部达成）：
 
@@ -70,6 +73,14 @@ REAL_K3S_GATE_PASS
   该 Gate 结论在修正后仍成立（修正只影响健康上报，不改变 Read Plane 能力本身）。
 ```
 
+## TASK-M3-Q3-001 进度
+
+Q3 P0 后端链路已接入现有 AnalysisRun Worker：从 Deployment WorkloadContext 的 ServiceAccount（缺省 default）出发，使用只读 RBACReader 关联 RoleBinding / ClusterRoleBinding 与 Role / ClusterRole。权限逐条保留 API Group、Resource、Verb、resourceNames、Binding 来源及 namespace/cluster 范围；RoleBinding 引用 ClusterRole 仍按其 namespace 限定。ServiceAccount subject、标准 ServiceAccount groups 与等价 User principal 均参与计算。
+
+新增确定性高风险规则（Secret 读取、工作负载变更、RBAC 管理、Token 创建、身份模拟及 wildcard），并校验 API Group 与 `resourceNames` 对 create 的限制。Finding 使用冻结 Domain，AssertionLevel 为 POTENTIAL；不创建 RiskDecision。脱敏 Q3 Evidence 记录完整/不完整覆盖、版本化权限矩阵、来源 AnalysisBasis 与诊断；EvidenceFS 先写，SQLite 单事务保存 Evidence/Finding，migration v6 限制每个 AnalysisRun 一份 Q3 Evidence，并在事务失败时清理本次新文件。
+
+Worker 已记录 SA/RBAC UID 与 resourceVersion，并在持久化后重新只读核验相关依赖：变化时 Q3 Stage 标为 STALE，读取失败时 Freshness 为 UNKNOWN；结果保留为绑定原 Basis 的历史 Evidence。现有 Profile 查询新增只读 Q3 DTO，校验 Evidence 摘要、artifact 完整性、Workload UID/Basis 与 Finding-Evidence 关系；未开发 Q3 React 页面。Aggregated ClusterRole 明确标记覆盖不足。Fake Reader、临时 SQLite/EvidenceFS 单测已覆盖命名空间/集群绑定、Group/User subject、跨 namespace 拒绝、resourceNames、wildcard、读失败、Basis 变化、Evidence/Finding 持久化、事务回滚、零 Finding Evidence 与 Profile 投影。未访问真实 K3s/kubeconfig；人工只读验收待 Project Owner 执行。
+
 ---
 
 ## 3. Current Infrastructure (M0 Spike 结果)
@@ -99,7 +110,7 @@ REAL_K3S_GATE_PASS
 internal/domain/                      Canonical Domain Model（冻结字段与枚举）
 internal/platform/{clock,idgen}       Clock + 集中式 ULID 前缀 ID
 internal/config/                      应用配置加载与校验（含 Redacted 日志视图）
-internal/storage/                     repository 端口 + SQLite 实现 + 迁移 v1/v2
+internal/storage/                     repository 端口 + SQLite 实现 + 迁移 v1-v7
 internal/foundation/cluster/          Kubernetes Read Plane 端口（client-go 隔离在 adapter）
 internal/foundation/evidence/         文件系统 Raw Evidence Store
 internal/foundation/sourcehealth/     SourceHealth（HEALTHY/DEGRADED/UNAVAILABLE/UNKNOWN）
@@ -127,9 +138,9 @@ GET  /api/v1/workloads/{cluster}/{namespace}/{kind}/{name}/profile
 ### 尚未实现（后续 Milestone）
 
 ```text
-Q1 Trivy / Cosign / SBOM / CI evidence
+Q1 Trivy/Cosign 镜像扫描与 Profile 展示已实现；SBOM / CI evidence 未实现
 Q2 PSA / Kyverno / 候选补丁（KubeGuard-Lite LiveScan 已接入现有 AnalysisRun）
-Q3 RBAC / NetworkPolicy / AttackPath / CIS
+Q3 RBAC 与 Network Exposure / NetworkPolicy / Potential Attack Path 后端已接入现有 AnalysisRun；真实 K3s 网络资源验收待 Owner。React、CIS 与 Hubble Flow 接入仍未实现
 Q4 Falco / Tetragon / Hubble / Audit ingestion + Incident Correlator
 Q5 Risk Engine / Amplification / Risk Graph / Decision
 Response Workflow / Security Agent / LLM Provider
@@ -320,15 +331,31 @@ Q2 卡片独立展示 Stage 状态、KGL COMPLETED/PARTIAL/FAILED、覆盖和跳
 本地验证：`gofmt -l ./cmd ./internal` 无输出；`go test -count=1 ./cmd/... ./internal/...`、`go vet ./...`、`go test -v -count=1 ./internal/adapters/kubeguard`、`npm run lint`、`npm exec -- tsc -b`、`npm run build` 与 `git diff --check` 通过。真实 KubeGuard Contract 的安全、风险、混合 Kind、无效输入四项子测试实际执行 PASS；未访问真实 K3s 或 kubeconfig。
 人工验收剩余：在 Windows PowerShell 配置本机 KGL Python/engine/snapshot 路径，启动 Go 与 React，选择真实 Deployment 并确认 Profile 与 SQLite 记录。PARTIAL 可由显式声明 `spec.template.spec.os.name: windows` 的现有 Deployment 触发；若目标集群没有此对象，需由 Project Owner 决定后续测试数据安排。
 
+TASK-M2-Q1-001 镜像供应链安全 Vertical Slice —— 代码与自动化验证完成，等待 Project Owner 手动 Trivy 与真实 K3s UI 验收。
+Q1 复用既有 AnalysisRun Worker、AnalysisBasis、EvidenceFS/SQLite 与 Profile API；只扫描运行时 ImageID 确认的不可变 digest，声明 digest 会显式标记为未确认，只有可变 Tag 则记录覆盖不足。
+新增受限 Trivy 0.75 Adapter（固定 JSON/vulnerability-only/skip-db-update 参数、digest 绑定、超时、stdout/stderr 限额、并发限额和诊断脱敏）及只读 Cosign verify Adapter；Cosign 只接受显式公钥或精确证书身份 + issuer，未配置策略显示 NOT_CONFIGURED。
+Q1 结果以脱敏白名单 Evidence 文件和 SHA-256 完整性摘要保存，Evidence 元数据及全部 Finding 由单个 SQLite 事务提交，并按每个 AnalysisRun 的唯一 Trivy SCAN_RESULT 索引拒绝重复写入；Profile 查询校验 AnalysisRun、Workload UID/Basis 与 Finding-Evidence 关联，只输出安全字段。
+AnalysisRun 同时执行已配置的 Q1/Q2；Stage 状态、Trivy 扫描状态、Cosign 结论、Finding Severity 与 RiskDecision 分开显示。未执行阶段保持未分析，漏洞 Findings 不生成 RiskDecision。
+自动化验证：`go test -count=1 ./cmd/... ./internal/...`、`go vet ./...`、相关 `go test -race`、`web` ESLint、`tsc -b`、Vite production build 与 `git diff --check` 通过。Trivy/Cosign Adapter、Mapper、SQLite 重复写入/回滚/重启关系、Worker 与 Profile 查询有本地假 CLI/Fixture 覆盖。
+真实 CLI 限制：Trivy 真实版本与漏洞库元数据曾经由 Adapter 读取通过；本轮未运行公共 Registry digest 扫描，沙箱对用户 Trivy 缓存/凭据配置访问受限。真实 digest 测试保留为 opt-in，需 Project Owner 在临时 USERPROFILE/无 Docker 凭据配置的 PowerShell 会话中执行。真实 Cosign 信任策略验签与真实 K3s/UI 验收尚未由本轮执行。
+
+TASK-M3-Q3-002 Network Exposure / NetworkPolicy / Potential Attack Path —— P0 后端实现与自动化测试完成，等待 Project Owner 在真实 K3s 执行网络资源只读验收。
+复用现有 Kubernetes Read Plane、AnalysisRun、AnalysisBasis、Q3-001 Effective Permissions、EvidenceFS、SQLite 与 Profile DTO；新增可选 NetworkReader，分别记录 Deployment、Namespace、Pod、ReplicaSet、Service、EndpointSlice、NetworkPolicy 与 Cilium 策略资源读取完整度。读取拒绝、分页上限、对象身份变化和不支持策略语义均保留为覆盖诊断，不能解释成零暴露或零策略。
+分析 Service 类型、selector / EndpointSlice Pod 身份、端口与 NetworkPolicy ingress/egress；脱敏 Evidence 保留策略 selector、peer、端口、IPBlock、策略类型及来源 UID/resourceVersion，规则按允许并集计算，Pod-to-Pod 结果同时要求源 Egress 与目标 Ingress。潜在路径只在 Kubernetes 配置和 Q3-001 Secret-read / ServiceAccount-token 能力足够时生成，保持 POTENTIAL / UNKNOWN，不证明外部路由、真实流量、失陷或 Secret 已读取。Cilium 策略存在时不把标准 NetworkPolicy 结果冒充最终数据面结论；Hubble 未接入。
+新增 SQLite migration v7 `NETWORK_ANALYZER` 来源级 AnalysisRun 唯一约束，与 v6 RBAC Evidence 并存；网络 Evidence/Finding 独立事务写入，失败清理本次新 artifact，不损坏 RBAC 事实。Profile Reader 校验两类 Evidence、Finding 和 AnalysisBasis 关联。
+测试：Fake client-go Reader 覆盖资源读取与权限诊断；q3 分析覆盖 Service/EndpointSlice、NodePort/LoadBalancer 分类、Default Deny、规则并集、双向策略、selector AND、IPBlock/except、未读权限与 Cilium 覆盖；临时 SQLite/EvidenceFS 覆盖同 Run RBAC + Network 共存、重复写入冲突、事务回滚、迁移升级、Evidence 关联与脱敏。完整 Go 测试、go vet 与 Q3 相关 race 测试通过。真实 K3s、kubeconfig 和 Hubble 均未由本轮访问。
+
 ---
 
 ## 8. Next Task
 
 ```text
-TASK-M2-003B2B 已完成编码和本地验收，等待 Project Owner 审查及真实 K3s UI E2E。
-Q2 使用现有 `q2.python_executable / engine_dir / snapshot_dir` 配置；Windows 本地 KGL venv 路径由 `configs/local/app.yaml` 提供，相对路径按配置文件目录解析。未配置时保留 M1 的 Q2 NOT_ANALYZED 行为。
-现有 `GET /api/v1/analyses/{id}` 与 Profile 端点共同返回本次 Run 绑定的 Q2 Stage、Evidence/Finding 和覆盖投影；前端不会把历史 Profile 回退显示成本次失败 Run 的结果。
-下一步由 Project Owner 完成本地真实 Deployment 的 Analyze / Profile / SQLite 验收，再确定后续 M2 范围；不从扫描结果推导 RiskDecision，也不改动冻结模型。
+TASK-M2-Q1-001 代码与自动化测试完成，等待 Project Owner 手动运行隔离 Trivy digest 集成测试，并执行真实 K3s → Go → SQLite → React UI 验收。
+隔离 Trivy 测试变量为 `KUBEGUARD_Q1_REAL_SCAN=1`、`KUBEGUARD_TRIVY_EXECUTABLE`、`KUBEGUARD_TRIVY_CACHE_DIR`；运行方式见最终交付报告。Cosign 只有在本地配置明确的可信公钥或精确证书身份/issuer 后才会验签；未配置时如实显示 NOT_CONFIGURED。
+完成真实验收后由 Project Owner 审查 Q1/Q2 结果与数据关系，再确定后续 M2 范围；不从扫描结果推导 RiskDecision，不改动冻结模型。
+
+Q1 的隔离 Trivy digest、Cosign 信任策略和真实 K3s/UI 联合验收，以及 Q3-001/Q3-002 的真实 K3s 只读验收仍待 Project Owner 执行。Q3 网络只读实验还需分别验证 services、endpointslices、networkpolicies、pods、namespaces 及 Cilium CRD 的权限；RBAC 读取授权不代表这些资源已授权。
+进入 Q4 前可复用 Q3 的版本化资源快照、AnalysisRun/Evidence 关联与安全诊断；Q4 应另行定义具备时间范围和来源身份的结构化 Hubble/Falco/Tetragon Flow 接口。当前没有运行时 Flow 接入，未观察到流量不得解释为不存在路径。
 ```
 
 ---
@@ -351,7 +378,8 @@ Q2 使用现有 `q2.python_executable / engine_dir / snapshot_dir` 配置；Wind
 - 新增依赖必须经项目负责人批准；当前直接依赖：
   gopkg.in/yaml.v3, k8s.io/api, k8s.io/apimachinery, k8s.io/client-go（均 v0.35.9）, modernc.org/sqlite
 - 数据库迁移版本：v1（canonical metadata）→ v2（workload_contexts / workload_profiles）
-  → v3（删除 analysis_state 列、风险列改为 nullable）。
+  → v3（删除 analysis_state 列、风险列改为 nullable）→ v4（Q2 run uniqueness）
+  → v5（Q1 Trivy run uniqueness）→ v6（Q3 RBAC Evidence run uniqueness）。
   迁移必须能在既有库上增量执行，不要要求重建数据库。
 - AnalysisRunStatus 的终态判定统一使用 domain.AnalysisRunStatus.IsTerminal()，
   前端对应 isTerminalRunStatus()；不要在别处硬编码终态列表。

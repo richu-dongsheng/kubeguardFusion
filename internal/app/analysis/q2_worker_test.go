@@ -11,6 +11,7 @@ import (
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/kubeguard"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	q1module "github.com/richu-dongsheng/kubeguard-fusion/internal/q1"
 )
 
 type controlledLiveQ2 struct {
@@ -92,6 +93,49 @@ func (s *controlledLiveQ2) callCount() int {
 	return s.calls
 }
 
+type controlledQ1Scanner struct {
+	mu     sync.Mutex
+	calls  int
+	status string
+}
+
+func (s *controlledQ1Scanner) Scan(_ context.Context, request analysis.Q1ScanRequest) q1module.Outcome {
+	s.mu.Lock()
+	s.calls++
+	status := s.status
+	s.mu.Unlock()
+	complete := status == q1module.ScanStatusCompleted
+	return q1module.Outcome{AnalysisRunID: request.Run.AnalysisRunID, WorkloadRef: request.Run.WorkloadRef,
+		Basis: *request.Run.InputBasis, Status: status, CompleteCoverage: complete,
+		Scanner: q1module.ScannerMetadata{Version: "0.75.0", DatabaseVersion: "2"}, Images: []q1module.ImageAssessment{},
+		Diagnostics: []q1module.Diagnostic{}}
+}
+
+type controlledQ1Results struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (r *controlledQ1Results) Process(_ context.Context, _ domain.AnalysisRun, outcome q1module.Outcome) (analysis.Q1PersistedResult, error) {
+	r.mu.Lock()
+	r.calls++
+	r.mu.Unlock()
+	return analysis.Q1PersistedResult{Evidence: domain.Evidence{EvidenceID: "evi_q1_test"}, Outcome: outcome,
+		MetadataPersisted: true, CompleteCoverage: outcome.CompleteCoverage}, nil
+}
+
+func (s *controlledQ1Scanner) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+func (r *controlledQ1Results) callCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
 func newControlledQ2(status kubeguard.Status, findingIDs ...string) (*controlledLiveQ2, *controlledQ2Results) {
 	found := make([]domain.Finding, 0, len(findingIDs))
 	for _, id := range findingIDs {
@@ -162,6 +206,64 @@ func TestAnalysisRunWorkerPersistsQ2OutcomeAndKeepsRunPartial(t *testing.T) {
 			}
 			if !basisSeen {
 				t.Error("ResultService was called without the collected AnalysisBasis")
+			}
+		})
+	}
+}
+
+func TestAnalysisRunWorkerExecutesQ1AndQ2TogetherWithoutMarkingOtherStagesSuccessful(t *testing.T) {
+	for _, both := range []bool{false, true} {
+		name := "Q1 only"
+		if both {
+			name = "Q1 and Q2"
+		}
+		t.Run(name, func(t *testing.T) {
+			q1Scanner := &controlledQ1Scanner{status: q1module.ScanStatusCompleted}
+			q1Results := &controlledQ1Results{}
+			var h *harness
+			if both {
+				q2Scanner, q2Results := newControlledQ2(kubeguard.StatusCompleted)
+				h = newHarnessWithQ1AndQ2(t, 1, 8, q1Scanner, q1Results, q2Scanner, q2Results)
+			} else {
+				h = newHarnessWithQ1(t, 1, 8, q1Scanner, q1Results)
+			}
+			created, err := h.service.Create(context.Background(), analysis.CreateRequest{Ref: testRef()})
+			if err != nil {
+				t.Fatalf("Create(): %v", err)
+			}
+			run, _ := h.waitForStatus(t, created.AnalysisRunID, domain.RunStatusPartial)
+			if got := stageStatus(run, domain.StageQ1); got != domain.StageStatusSucceeded {
+				t.Errorf("Q1 stage status = %s, want SUCCEEDED", got)
+			}
+			wantQ2 := domain.StageStatusSkipped
+			wantRefs := 1
+			if both {
+				wantQ2 = domain.StageStatusSucceeded
+				wantRefs = 2
+			}
+			if got := stageStatus(run, domain.StageQ2); got != wantQ2 {
+				t.Errorf("Q2 stage status = %s, want %s", got, wantQ2)
+			}
+			for _, stage := range []domain.FindingStage{domain.StageQ3, domain.StageQ4} {
+				if got := stageStatus(run, stage); got != domain.StageStatusSkipped {
+					t.Errorf("unimplemented stage %s status = %s, want SKIPPED", stage, got)
+				}
+			}
+			if len(run.OutputRefs) != wantRefs {
+				t.Errorf("OutputRefs = %d, want %d", len(run.OutputRefs), wantRefs)
+			}
+			if q1Scanner.callCount() != 1 || q1Results.callCount() != 1 {
+				t.Errorf("Q1 scanner/result calls = %d/%d, want 1/1", q1Scanner.callCount(), q1Results.callCount())
+			}
+			profile, err := h.service.ProfileByRun(context.Background(), created.AnalysisRunID)
+			if err != nil {
+				t.Fatalf("ProfileByRun(): %v", err)
+			}
+			if profile.Profile.UnifiedRiskLevel != nil || profile.HasRiskConclusion() || profile.RunStatus != domain.RunStatusPartial {
+				t.Errorf("Q1 completion must not create a RiskDecision or complete the whole run: %+v", profile.Profile)
+			}
+			if got := profileStage(profile, "Q1").State; got != analysis.StageAnalysisSucceeded {
+				t.Errorf("Q1 Profile state = %s, want SUCCEEDED", got)
 			}
 		})
 	}

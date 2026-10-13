@@ -1,0 +1,211 @@
+package trivy
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/q1"
+)
+
+var helperExecutable string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "fusion-trivy-helper-")
+	if err != nil {
+		panic(err)
+	}
+	name := "fake-trivy"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	helperExecutable = filepath.Join(dir, name)
+	build := exec.Command("go", "build", "-o", helperExecutable, filepath.Join("testdata", "fake_trivy", "main.go"))
+	if output, err := build.CombinedOutput(); err != nil {
+		_ = os.Remove(helperExecutable)
+		_ = os.Remove(dir)
+		panic("build fake Trivy helper: " + strings.TrimSpace(string(output)))
+	}
+	code := m.Run()
+	_ = os.Remove(helperExecutable)
+	_ = os.Remove(dir)
+	os.Exit(code)
+}
+
+const testDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+func testImage(repository string) domain.ImageRef {
+	return domain.ImageRef{Registry: "registry.example", Repository: repository, Tag: "mutable-tag", Digest: testDigest}
+}
+
+func newTestAdapter(t *testing.T, timeout time.Duration) *Adapter {
+	t.Helper()
+	adapter, err := New(Config{Executable: helperExecutable, Timeout: timeout, MaxStdout: 1024, MaxStderr: 1024, MaxConcurrency: 1})
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	return adapter
+}
+
+func TestDigestTargetDiscardsTagAndRejectsMutableIdentity(t *testing.T) {
+	target, ok := digestTarget(testImage("safe"))
+	if !ok || target != "registry.example/safe@"+testDigest {
+		t.Fatalf("digestTarget() = %q, %v", target, ok)
+	}
+	image := testImage("safe")
+	image.Digest = ""
+	if _, ok := digestTarget(image); ok {
+		t.Fatal("digestTarget accepted a mutable Tag without a digest")
+	}
+}
+
+func TestDigestTargetRejectsCLIOptionAndWhitespaceInjection(t *testing.T) {
+	image := testImage("safe")
+	image.Registry = "--cache-dir"
+	if _, ok := digestTarget(image); ok {
+		t.Fatal("digestTarget accepted an image reference that begins with a CLI option")
+	}
+	image = testImage("unsafe repository")
+	if _, ok := digestTarget(image); ok {
+		t.Fatal("digestTarget accepted whitespace in an image argument")
+	}
+}
+
+func TestReportIdentityRequiresDigestBoundary(t *testing.T) {
+	target, _ := digestTarget(testImage("api"))
+	if !reportMatchesTarget(q1.ImageScanReport{ArtifactName: target}, target, testDigest) {
+		t.Fatal("exact report target was rejected")
+	}
+	if reportMatchesTarget(q1.ImageScanReport{ArtifactName: "prefix-" + testDigest}, target, testDigest) {
+		t.Fatal("report with an embedded but unbound digest was accepted")
+	}
+	if reportMatchesTarget(q1.ImageScanReport{RepoDigests: []string{"registry.example/api@sha256:1111" + strings.Repeat("1", 59)}}, target, testDigest) {
+		t.Fatal("report with a non-exact digest was accepted")
+	}
+}
+
+func TestCommandArgsPassCachePathAsOneArgumentBeforeFixedCommand(t *testing.T) {
+	adapter := &Adapter{cfg: Config{CacheDir: filepath.Join(t.TempDir(), "cache with spaces")}}
+	args := adapter.commandArgs("image", "--skip-db-update")
+	if len(args) != 4 || args[0] != "--cache-dir" || args[1] != adapter.cfg.CacheDir || args[2] != "image" || args[3] != "--skip-db-update" {
+		t.Fatalf("commandArgs() = %#v", args)
+	}
+}
+
+func TestDecodeReportProjectsTrivyFieldsAndRejectsInvalidJSON(t *testing.T) {
+	data := []byte(`{"SchemaVersion":2,"ArtifactName":"registry.example/vuln@` + testDigest + `","ArtifactType":"container_image","Metadata":{"RepoDigests":["registry.example/vuln@` + testDigest + `"]},"Results":[{"Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1234","PkgName":"demo","InstalledVersion":"1.0","FixedVersion":"1.1","Severity":"HIGH"}]}]}`)
+	report, err := decodeReport(data)
+	if err != nil {
+		t.Fatalf("decodeReport(): %v", err)
+	}
+	if report.SchemaVersion != 2 || len(report.Vulnerabilities) != 1 || report.Vulnerabilities[0].ID != "CVE-2026-1234" ||
+		report.Vulnerabilities[0].Package != "demo" || report.Vulnerabilities[0].FixedVersion != "1.1" {
+		t.Fatalf("unexpected report projection: %+v", report)
+	}
+	if _, err := decodeReport([]byte(`{"SchemaVersion":2} {}`)); err == nil {
+		t.Fatal("decodeReport accepted trailing JSON")
+	}
+	if _, err := decodeReport([]byte(`{`)); err == nil {
+		t.Fatal("decodeReport accepted invalid JSON")
+	}
+}
+
+func TestAdapterScansThroughBoundedSubprocess(t *testing.T) {
+	adapter := newTestAdapter(t, 3*time.Second)
+	metadata, err := adapter.Metadata(context.Background())
+	if err != nil || metadata.Version != "0.75.0" || metadata.DatabaseVersion != "2" {
+		t.Fatalf("Metadata() = %+v, %v", metadata, err)
+	}
+	safe, err := adapter.ScanImage(context.Background(), testImage("safe"))
+	if err != nil || len(safe.Vulnerabilities) != 0 {
+		t.Fatalf("safe ScanImage() = %+v, %v", safe, err)
+	}
+	vuln, err := adapter.ScanImage(context.Background(), testImage("vuln"))
+	if err != nil || len(vuln.Vulnerabilities) != 1 || vuln.Vulnerabilities[0].Severity != "HIGH" {
+		t.Fatalf("vulnerable ScanImage() = %+v, %v", vuln, err)
+	}
+}
+
+func TestAdapterClassifiesFailuresWithoutLeakingProcessOutput(t *testing.T) {
+	adapter := newTestAdapter(t, 3*time.Second)
+	for _, test := range []struct {
+		repository string
+		want       string
+	}{
+		{repository: "invalid", want: q1.DiagnosticScanFailed},
+		{repository: "exit", want: q1.DiagnosticRegistryUnavailable},
+		{repository: "stdoutlarge", want: q1.DiagnosticScanOutputTooLarge},
+		{repository: "stderrlarge", want: q1.DiagnosticScanOutputTooLarge},
+	} {
+		t.Run(test.repository, func(t *testing.T) {
+			_, err := adapter.ScanImage(context.Background(), testImage(test.repository))
+			if got := q1.FailureCode(err); got != test.want {
+				t.Fatalf("FailureCode() = %q, want %q (err=%v)", got, test.want, err)
+			}
+			if strings.Contains(err.Error(), "registry denied") || strings.Contains(err.Error(), testDigest) {
+				t.Fatalf("error leaked subprocess output or image identity: %v", err)
+			}
+		})
+	}
+	missing, err := New(Config{Executable: filepath.Join(t.TempDir(), "missing-trivy.exe")})
+	if err != nil {
+		t.Fatalf("New(missing executable) should defer availability to execution: %v", err)
+	}
+	_, err = missing.ScanImage(context.Background(), testImage("safe"))
+	if got := q1.FailureCode(err); got != q1.DiagnosticScannerUnavailable {
+		t.Fatalf("missing scanner FailureCode() = %q", got)
+	}
+}
+
+func TestAdapterTimeoutCancellationAndSemaphoreWaitAreBounded(t *testing.T) {
+	adapter := newTestAdapter(t, time.Second)
+	_, err := adapter.ScanImage(context.Background(), testImage("sleep"))
+	if got := q1.FailureCode(err); got != q1.DiagnosticScanTimeout {
+		t.Fatalf("timeout FailureCode() = %q, err=%v", got, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = adapter.ScanImage(ctx, testImage("safe"))
+	if got := q1.FailureCode(err); got != "TRIVY_CANCELLED" {
+		t.Fatalf("cancel FailureCode() = %q, err=%v", got, err)
+	}
+
+	adapter = newTestAdapter(t, time.Second)
+	if err := adapter.acquire(context.Background()); err != nil {
+		t.Fatalf("occupy semaphore: %v", err)
+	}
+	started := time.Now()
+	_, err = adapter.ScanImage(context.Background(), testImage("safe"))
+	if got := q1.FailureCode(err); got != q1.DiagnosticScanTimeout {
+		t.Fatalf("semaphore wait FailureCode() = %q, err=%v", got, err)
+	}
+	if time.Since(started) > 2*time.Second {
+		t.Fatalf("semaphore wait exceeded operation timeout: %v", time.Since(started))
+	}
+	adapter.release()
+}
+
+func TestLimitedBufferRetainsOnlyConfiguredBytes(t *testing.T) {
+	buffer := &limitedBuffer{limit: 5}
+	if _, err := buffer.Write([]byte("0123456789")); err != nil {
+		t.Fatalf("Write(): %v", err)
+	}
+	if got := string(buffer.Bytes()); got != "01234" || !buffer.exceeded {
+		t.Fatalf("limited buffer = %q, exceeded=%v", got, buffer.exceeded)
+	}
+}
+
+func TestFailureCodeForCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if !errors.Is(ctx.Err(), context.Canceled) || contextFailureCode(ctx) != "TRIVY_CANCELLED" {
+		t.Fatalf("unexpected canceled context classification: %v / %s", ctx.Err(), contextFailureCode(ctx))
+	}
+}

@@ -23,8 +23,10 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -66,13 +68,16 @@ const (
 //
 // It exposes no client-go type: the underlying clientset is unexported.
 type Reader struct {
-	clientset kubernetes.Interface
-	cluster   string
-	timeout   time.Duration
+	clientset     kubernetes.Interface
+	dynamicClient dynamic.Interface
+	cluster       string
+	timeout       time.Duration
 }
 
 // Compile-time proof that the adapter satisfies the foundation port.
 var _ cluster.Reader = (*Reader)(nil)
+var _ cluster.RBACReader = (*Reader)(nil)
+var _ cluster.NetworkReader = (*Reader)(nil)
 
 // Open builds a read-plane reader.
 //
@@ -89,6 +94,7 @@ func Open(opts Options) (*Reader, error) {
 	if err != nil {
 		return nil, fmt.Errorf("kubernetes: build clientset: %w", err)
 	}
+	dynamicClient, _ := dynamic.NewForConfig(cfg)
 
 	name := strings.TrimSpace(opts.Cluster)
 	if name == "" {
@@ -99,9 +105,10 @@ func Open(opts Options) (*Reader, error) {
 	}
 
 	return &Reader{
-		clientset: clientset,
-		cluster:   name,
-		timeout:   resolveTimeout(opts.Timeout),
+		clientset:     clientset,
+		dynamicClient: dynamicClient,
+		cluster:       name,
+		timeout:       resolveTimeout(opts.Timeout),
 	}, nil
 }
 
@@ -337,6 +344,108 @@ func (r *Reader) GetDeployment(ctx context.Context, namespace, name string) (*ap
 		return nil, fmt.Errorf("kubernetes: get deployment: %w", classifyError(err))
 	}
 	return deployment, nil
+}
+
+func (r *Reader) rbacContext(ctx context.Context) (context.Context, context.CancelFunc, error) {
+	if r == nil || r.clientset == nil {
+		return nil, nil, errors.New("kubernetes: read plane is not initialized")
+	}
+	c, cancel := context.WithTimeout(ctx, r.timeout)
+	return c, cancel, nil
+}
+func (r *Reader) ListServiceAccounts(ctx context.Context, namespace string) ([]cluster.ServiceAccountSnapshot, error) {
+	c, cancel, err := r.rbacContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	list, err := r.clientset.CoreV1().ServiceAccounts(namespace).List(c, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("kubernetes: list service accounts: %w", classifyError(err))
+	}
+	out := make([]cluster.ServiceAccountSnapshot, 0, len(list.Items))
+	for _, x := range list.Items {
+		out = append(out, cluster.ServiceAccountSnapshot{Name: x.Name, Namespace: x.Namespace, UID: string(x.UID), ResourceVersion: x.ResourceVersion})
+	}
+	return out, nil
+}
+func (r *Reader) ListRoles(ctx context.Context, namespace string) ([]cluster.RoleSnapshot, error) {
+	c, cancel, err := r.rbacContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	list, err := r.clientset.RbacV1().Roles(namespace).List(c, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("kubernetes: list roles: %w", classifyError(err))
+	}
+	out := make([]cluster.RoleSnapshot, 0, len(list.Items))
+	for _, x := range list.Items {
+		out = append(out, roleSnapshot(x.Name, x.Namespace, string(x.UID), x.ResourceVersion, false, false, x.Rules))
+	}
+	return out, nil
+}
+func (r *Reader) ListClusterRoles(ctx context.Context) ([]cluster.RoleSnapshot, error) {
+	c, cancel, err := r.rbacContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	list, err := r.clientset.RbacV1().ClusterRoles().List(c, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("kubernetes: list cluster roles: %w", classifyError(err))
+	}
+	out := make([]cluster.RoleSnapshot, 0, len(list.Items))
+	for _, x := range list.Items {
+		out = append(out, roleSnapshot(x.Name, "", string(x.UID), x.ResourceVersion, true, x.AggregationRule != nil, x.Rules))
+	}
+	return out, nil
+}
+func (r *Reader) ListRoleBindings(ctx context.Context, namespace string) ([]cluster.RoleBindingSnapshot, error) {
+	c, cancel, err := r.rbacContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	list, err := r.clientset.RbacV1().RoleBindings(namespace).List(c, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("kubernetes: list role bindings: %w", classifyError(err))
+	}
+	out := make([]cluster.RoleBindingSnapshot, 0, len(list.Items))
+	for _, x := range list.Items {
+		out = append(out, bindingSnapshot(x.Name, x.Namespace, string(x.UID), x.ResourceVersion, x.RoleRef.Kind, x.RoleRef.Name, x.Subjects))
+	}
+	return out, nil
+}
+func (r *Reader) ListClusterRoleBindings(ctx context.Context) ([]cluster.RoleBindingSnapshot, error) {
+	c, cancel, err := r.rbacContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cancel()
+	list, err := r.clientset.RbacV1().ClusterRoleBindings().List(c, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("kubernetes: list cluster role bindings: %w", classifyError(err))
+	}
+	out := make([]cluster.RoleBindingSnapshot, 0, len(list.Items))
+	for _, x := range list.Items {
+		out = append(out, bindingSnapshot(x.Name, "", string(x.UID), x.ResourceVersion, x.RoleRef.Kind, x.RoleRef.Name, x.Subjects))
+	}
+	return out, nil
+}
+func roleSnapshot(name, ns, uid, rv string, clusterScoped, aggregated bool, rules []rbacv1.PolicyRule) cluster.RoleSnapshot {
+	out := cluster.RoleSnapshot{Name: name, Namespace: ns, UID: uid, ResourceVersion: rv, Cluster: clusterScoped, Aggregated: aggregated}
+	for _, x := range rules {
+		out.Rules = append(out.Rules, cluster.RBACRuleSnapshot{APIGroups: append([]string(nil), x.APIGroups...), Resources: append([]string(nil), x.Resources...), Verbs: append([]string(nil), x.Verbs...), ResourceNames: append([]string(nil), x.ResourceNames...), NonResourceURLs: append([]string(nil), x.NonResourceURLs...)})
+	}
+	return out
+}
+func bindingSnapshot(name, ns, uid, rv, kind, role string, subjects []rbacv1.Subject) cluster.RoleBindingSnapshot {
+	out := cluster.RoleBindingSnapshot{Name: name, Namespace: ns, UID: uid, ResourceVersion: rv, RoleRefKind: kind, RoleRefName: role}
+	for _, x := range subjects {
+		out.Subjects = append(out.Subjects, cluster.RBACSubjectSnapshot{Kind: x.Kind, Name: x.Name, Namespace: x.Namespace})
+	}
+	return out
 }
 
 // ListReplicaSets lists ReplicaSets.

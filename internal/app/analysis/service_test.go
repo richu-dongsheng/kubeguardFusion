@@ -360,6 +360,37 @@ func newHarnessWithQ2AndRunRepository(
 	memory *memoryRuns,
 	repository analysis.RunRepository,
 ) *harness {
+	return newHarnessWithScannersAndRunRepository(t, workers, queueSize, nil, nil, scanner, results, nil, nil, memory, repository)
+}
+
+func newHarnessWithQ1(t *testing.T, workers, queueSize int, scanner analysis.LiveQ1Scanner, results analysis.Q1ResultProcessor) *harness {
+	runs := newMemoryRuns()
+	return newHarnessWithScannersAndRunRepository(t, workers, queueSize, scanner, results, nil, nil, nil, nil, runs, runs)
+}
+
+func newHarnessWithQ1AndQ2(t *testing.T, workers, queueSize int, q1Scanner analysis.LiveQ1Scanner, q1Results analysis.Q1ResultProcessor,
+	q2Scanner analysis.LiveQ2Scanner, q2Results analysis.Q2ResultProcessor) *harness {
+	runs := newMemoryRuns()
+	return newHarnessWithScannersAndRunRepository(t, workers, queueSize, q1Scanner, q1Results, q2Scanner, q2Results, nil, nil, runs, runs)
+}
+
+func newHarnessWithQ3(t *testing.T, workers, queueSize int, scanner analysis.LiveQ3Scanner, results analysis.Q3ResultProcessor) *harness {
+	runs := newMemoryRuns()
+	return newHarnessWithScannersAndRunRepository(t, workers, queueSize, nil, nil, nil, nil, scanner, results, runs, runs)
+}
+
+func newHarnessWithScannersAndRunRepository(
+	t *testing.T,
+	workers, queueSize int,
+	q1Scanner analysis.LiveQ1Scanner,
+	q1Results analysis.Q1ResultProcessor,
+	q2Scanner analysis.LiveQ2Scanner,
+	q2Results analysis.Q2ResultProcessor,
+	q3Scanner analysis.LiveQ3Scanner,
+	q3Results analysis.Q3ResultProcessor,
+	memory *memoryRuns,
+	repository analysis.RunRepository,
+) *harness {
 	t.Helper()
 
 	reader := &fakeReader{generation: 3, resVersion: "918273", pods: []cluster.PodSnapshot{paymentPod()}}
@@ -400,8 +431,12 @@ func newHarnessWithQ2AndRunRepository(
 		Runs:         repository,
 		Contexts:     contexts,
 		Profiles:     profiles,
-		Q2Scanner:    scanner,
-		Q2Results:    results,
+		Q1Scanner:    q1Scanner,
+		Q1Results:    q1Results,
+		Q2Scanner:    q2Scanner,
+		Q2Results:    q2Results,
+		Q3Scanner:    q3Scanner,
+		Q3Results:    q3Results,
 		SourceHealth: sourcehealth.NewRegistry(clock.System{}),
 		IDs:          idgen.New(clock.System{}),
 		Clock:        clock.System{},

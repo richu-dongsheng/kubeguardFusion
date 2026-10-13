@@ -282,6 +282,38 @@ func TestQ2ConfigMustBeComplete(t *testing.T) {
 	}
 }
 
+func TestQ1PathsResolveFromConfigDirectoryAndExactIdentityIsRequired(t *testing.T) {
+	path := writeConfig(t, "server:\n  host: 127.0.0.1\n  port: 8080\nq1:\n  trivy_executable: ./tools/trivy.exe\n  cosign_executable: ./tools/cosign.exe\n  cosign_public_key_path: ./keys/release.pub\n")
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load Q1 config: %v", err)
+	}
+	base := filepath.Dir(path)
+	for got, want := range map[string]string{
+		cfg.Q1.TrivyExecutable:     filepath.Join(base, "tools", "trivy.exe"),
+		cfg.Q1.CosignExecutable:    filepath.Join(base, "tools", "cosign.exe"),
+		cfg.Q1.CosignPublicKeyPath: filepath.Join(base, "keys", "release.pub"),
+	} {
+		if filepath.Clean(got) != filepath.Clean(want) {
+			t.Errorf("resolved path = %q, want %q", got, want)
+		}
+	}
+	if cfg.Q1.TrivyExecutable == "./tools/trivy.exe" || cfg.Q1.CosignPublicKeyPath == "./keys/release.pub" {
+		t.Fatal("Q1 executable or trust-key path was not resolved")
+	}
+	if strings.Contains(cfg.Redacted().Q1.CosignPublicKeyPath, "release.pub") {
+		t.Fatal("redacted config exposed the Cosign public-key path")
+	}
+
+	invalid := config.Default()
+	invalid.Q1.TrivyExecutable = "trivy"
+	invalid.Q1.CertificateIdentity = "release@.*"
+	invalid.Q1.OIDCIssuer = "https://issuer.example.invalid"
+	if err := invalid.Validate(); err == nil {
+		t.Fatal("Validate() accepted a wildcard certificate identity")
+	}
+}
+
 // TestLoadRelativeKubeconfigMissingIsClearAndRedacted 覆盖第 7 项要求：
 // 文件不存在时给出清晰且脱敏的错误。
 func TestLoadRelativeKubeconfigMissingIsClearAndRedacted(t *testing.T) {

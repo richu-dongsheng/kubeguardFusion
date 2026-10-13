@@ -48,6 +48,7 @@ type Config struct {
 	Cluster       ClusterConfig       `yaml:"cluster"`
 	EvidenceStore EvidenceStoreConfig `yaml:"evidence_store"`
 	Q2            Q2Config            `yaml:"q2"`
+	Q1            Q1Config            `yaml:"q1"`
 
 	// sourcePath is the file this configuration was loaded from, if any. It is
 	// unexported so it is never serialized back out.
@@ -116,6 +117,18 @@ type Q2Config struct {
 	EngineDir        string `yaml:"engine_dir"`
 	SnapshotDir      string `yaml:"snapshot_dir"`
 }
+
+// Q1Config optionally enables the digest-pinned Trivy/Cosign scan path.
+type Q1Config struct {
+	TrivyExecutable     string `yaml:"trivy_executable"`
+	TrivyCacheDir       string `yaml:"trivy_cache_dir"`
+	CosignExecutable    string `yaml:"cosign_executable"`
+	CosignPublicKeyPath string `yaml:"cosign_public_key_path"`
+	CertificateIdentity string `yaml:"certificate_identity"`
+	OIDCIssuer          string `yaml:"oidc_issuer"`
+}
+
+func (c Q1Config) Configured() bool { return strings.TrimSpace(c.TrivyExecutable) != "" }
 
 // Configured reports whether the complete Q2 scanner boundary is configured.
 func (c Q2Config) Configured() bool { return strings.TrimSpace(c.PythonExecutable) != "" }
@@ -272,6 +285,17 @@ func (c Config) Validate() error {
 		strings.ContainsRune(c.Q2.SnapshotDir, '\x00') {
 		return errors.New("config: q2 paths contain an invalid character")
 	}
+	if strings.ContainsRune(c.Q1.TrivyExecutable, '\x00') || strings.ContainsRune(c.Q1.TrivyCacheDir, '\x00') || strings.ContainsRune(c.Q1.CosignExecutable, '\x00') ||
+		strings.ContainsRune(c.Q1.CosignPublicKeyPath, '\x00') || strings.ContainsRune(c.Q1.CertificateIdentity, '\x00') || strings.ContainsRune(c.Q1.OIDCIssuer, '\x00') {
+		return errors.New("config: q1 settings contain an invalid character")
+	}
+	if (strings.TrimSpace(c.Q1.CertificateIdentity) == "") != (strings.TrimSpace(c.Q1.OIDCIssuer) == "") ||
+		(strings.TrimSpace(c.Q1.CosignPublicKeyPath) != "" && strings.TrimSpace(c.Q1.CertificateIdentity) != "") {
+		return errors.New("config: q1 requires exactly one complete Cosign trust policy")
+	}
+	if strings.ContainsAny(c.Q1.CertificateIdentity, "*?[]") {
+		return errors.New("config: q1 certificate identity must be exact")
+	}
 	if err := c.Cluster.validate(); err != nil {
 		return err
 	}
@@ -367,6 +391,18 @@ func (c *Config) resolvePaths() error {
 		(filepath.IsAbs(c.Q2.PythonExecutable) || strings.ContainsAny(c.Q2.PythonExecutable, `/\\`) || filepath.VolumeName(c.Q2.PythonExecutable) != "") {
 		c.Q2.PythonExecutable = resolvePath(baseDir, c.Q2.PythonExecutable)
 	}
+	if strings.TrimSpace(c.Q1.TrivyExecutable) != "" &&
+		(filepath.IsAbs(c.Q1.TrivyExecutable) || strings.ContainsAny(c.Q1.TrivyExecutable, `/\\`) || filepath.VolumeName(c.Q1.TrivyExecutable) != "") {
+		c.Q1.TrivyExecutable = resolvePath(baseDir, c.Q1.TrivyExecutable)
+	}
+	if strings.TrimSpace(c.Q1.TrivyCacheDir) != "" {
+		c.Q1.TrivyCacheDir = resolvePath(baseDir, c.Q1.TrivyCacheDir)
+	}
+	if strings.TrimSpace(c.Q1.CosignExecutable) != "" &&
+		(filepath.IsAbs(c.Q1.CosignExecutable) || strings.ContainsAny(c.Q1.CosignExecutable, `/\\`) || filepath.VolumeName(c.Q1.CosignExecutable) != "") {
+		c.Q1.CosignExecutable = resolvePath(baseDir, c.Q1.CosignExecutable)
+	}
+	c.Q1.CosignPublicKeyPath = resolveOptionalPath(baseDir, c.Q1.CosignPublicKeyPath)
 
 	if c.EvidenceStore.MaxBytes == 0 {
 		c.EvidenceStore.MaxBytes = DefaultEvidenceMaxBytes
@@ -409,6 +445,12 @@ func (c Config) Redacted() Config {
 	out.Q2.PythonExecutable = redactIfSet(c.Q2.PythonExecutable)
 	out.Q2.EngineDir = redactIfSet(c.Q2.EngineDir)
 	out.Q2.SnapshotDir = redactIfSet(c.Q2.SnapshotDir)
+	out.Q1.TrivyExecutable = redactIfSet(c.Q1.TrivyExecutable)
+	out.Q1.TrivyCacheDir = redactIfSet(c.Q1.TrivyCacheDir)
+	out.Q1.CosignExecutable = redactIfSet(c.Q1.CosignExecutable)
+	out.Q1.CosignPublicKeyPath = redactIfSet(c.Q1.CosignPublicKeyPath)
+	out.Q1.CertificateIdentity = redactIfSet(c.Q1.CertificateIdentity)
+	out.Q1.OIDCIssuer = redactIfSet(c.Q1.OIDCIssuer)
 	out.sourcePath = redactIfSet(c.sourcePath)
 	return out
 }

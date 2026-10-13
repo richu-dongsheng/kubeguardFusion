@@ -204,6 +204,52 @@ export interface Q2ScanProfile {
   diagnostics: Q2ProfileDiagnostic[];
 }
 
+export interface Q1ScanProfile {
+  analysis_run_id: string;
+  workload_uid: string;
+  workload_generation: number;
+  workload_resource_version: string;
+  scan_status: 'COMPLETED' | 'PARTIAL' | 'FAILED';
+  scanner_version: string;
+  database_version?: string;
+  database_updated_at?: string;
+  complete_coverage: boolean;
+  image_count: number;
+  vulnerability_count: number;
+  unknown_severity_count: number;
+  evidence_id: string;
+  evidence_summary: string;
+  diagnostics: Q1Diagnostic[];
+  images: Q1ImageProfile[];
+  findings: Q1FindingProfile[];
+}
+
+export interface Q1ImageProfile {
+  reference: string;
+  digest: string;
+  identity_source: string;
+  runtime_confirmed: boolean;
+  scan_status: 'COMPLETED' | 'FAILED' | 'SKIPPED';
+  signature_status: 'VERIFIED' | 'VERIFY_FAILED' | 'NOT_CONFIGURED' | 'TOOL_ERROR';
+  signature_reason?: string;
+  signature_identity?: string;
+  signature_issuer?: string;
+}
+
+export interface Q1FindingProfile {
+  finding_id: string;
+  evidence_id: string;
+  cve: string;
+  severity: RiskLevel;
+  package: string;
+  installed_version: string;
+  fixed_version?: string;
+  image_digest: string;
+  title: string;
+}
+
+export interface Q1Diagnostic { code: string; count?: number; message: string }
+
 /**
  * 冻结的 WorkloadSecurityProfile 读模型。
  *
@@ -238,6 +284,7 @@ export interface ProfileSkeleton {
   source_health?: Record<string, SourceHealthState>;
   not_analyzed_stages: string[];
   q2_scan?: Q2ScanProfile;
+  q1_scan?: Q1ScanProfile;
   last_updated_at: string;
 }
 

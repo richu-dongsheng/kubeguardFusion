@@ -100,6 +100,23 @@ type Q2ResultWriter interface {
 	SaveQ2Result(ctx context.Context, evidence domain.Evidence, findings []domain.Finding) error
 }
 
+// Q1ResultWriter atomically stores one Trivy scan Evidence and its artifact
+// Findings for an AnalysisRun. A run may have at most one Q1 scan Evidence.
+type Q1ResultWriter interface {
+	SaveQ1Result(ctx context.Context, evidence domain.Evidence, findings []domain.Finding) error
+}
+
+// Q3ResultWriter atomically stores RBAC analysis Evidence and Findings.
+type Q3ResultWriter interface {
+	SaveQ3Result(ctx context.Context, evidence domain.Evidence, findings []domain.Finding) error
+}
+
+// Q3NetworkResultWriter persists the network sub-result independently from
+// RBAC while retaining the same AnalysisRun identity and SQLite transaction.
+type Q3NetworkResultWriter interface {
+	SaveQ3NetworkResult(ctx context.Context, evidence domain.Evidence, findings []domain.Finding) error
+}
+
 // Repositories bundles the repositories this layer owns.
 //
 // Contexts and Profiles are NOT bundled here: their interfaces are declared by

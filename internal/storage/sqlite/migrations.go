@@ -287,6 +287,33 @@ var migrations = []migration{
 				WHERE source = 'KUBEGUARD' AND evidence_type = 'SCAN_RESULT' AND analysis_run_id IS NOT NULL`,
 		},
 	},
+	{
+		Version: 5,
+		Name:    "q1_trivy_scan_result_once_per_analysis_run",
+		Statements: []string{
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_q1_trivy_scan_run
+				ON evidence (analysis_run_id)
+				WHERE source = 'TRIVY' AND evidence_type = 'SCAN_RESULT' AND analysis_run_id IS NOT NULL`,
+		},
+	},
+	{
+		Version: 6,
+		Name:    "q3_rbac_analysis_once_per_analysis_run",
+		Statements: []string{
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_q3_rbac_analysis_run
+				ON evidence (analysis_run_id)
+				WHERE source = 'RBAC_ANALYZER' AND analysis_run_id IS NOT NULL`,
+		},
+	},
+	{
+		Version: 7,
+		Name:    "q3_network_analysis_once_per_analysis_run",
+		Statements: []string{
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_q3_network_analysis_run
+				ON evidence (analysis_run_id)
+				WHERE source = 'NETWORK_ANALYZER' AND analysis_run_id IS NOT NULL`,
+		},
+	},
 }
 
 // SchemaVersion is the schema version this build expects after migration.
