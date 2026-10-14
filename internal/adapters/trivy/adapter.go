@@ -301,6 +301,9 @@ func decodeReport(data []byte) (q1.ImageScanReport, error) {
 			if strings.TrimSpace(vuln.VulnerabilityID) == "" || strings.TrimSpace(vuln.PkgName) == "" {
 				return q1.ImageScanReport{}, fmt.Errorf("trivy: incomplete vulnerability entry")
 			}
+			if !q1.IsValidSeverity(vuln.Severity) {
+				return q1.ImageScanReport{}, fmt.Errorf("trivy: invalid vulnerability severity")
+			}
 			report.Vulnerabilities = append(report.Vulnerabilities, q1.Vulnerability{
 				ID: vuln.VulnerabilityID, Severity: strings.ToUpper(strings.TrimSpace(vuln.Severity)),
 				Package: vuln.PkgName, InstalledVersion: vuln.InstalledVersion,

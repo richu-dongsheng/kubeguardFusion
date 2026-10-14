@@ -75,7 +75,8 @@ func TestQ1ProfileReaderProjectsFindingsAndDoesNotExposeEvidencePath(t *testing.
 	}
 	if projection == nil || projection.ScanStatus != "PARTIAL" || projection.CompleteCoverage || projection.ScannerVersion != "0.75.0" ||
 		projection.EvidenceID != evidence.EvidenceID || len(projection.Findings) != 1 || projection.Findings[0].EvidenceID != evidence.EvidenceID ||
-		projection.Findings[0].Severity != domain.RiskLevelHigh || projection.UnknownSeverityCount != 1 {
+		projection.Findings[0].Severity != domain.RiskLevelHigh || projection.UnknownSeverityCount != 1 || len(projection.Diagnostics) != 1 ||
+		projection.Diagnostics[0].Code != "UNKNOWN_SEVERITY" || !strings.Contains(projection.Diagnostics[0].Message, "未评级") {
 		t.Fatalf("unexpected Q1 Profile projection: %+v", projection)
 	}
 	data, err := json.Marshal(projection)

@@ -18,6 +18,8 @@ Runtime Health Positive/Negative Tests: PASS
 
 Next Milestone: M4 Runtime Incident
 
+TASK-M2-Q1-FIX：Trivy 合法 `UNKNOWN` Severity 兼容修复已实现。UNKNOWN 保留在白名单 Evidence 并计数，已知 Severity Finding 正常持久化，Q1 覆盖标为不完整；未知等级不再触发映射错误或把 AnalysisRun 标成 FAILED。超出 Trivy 合法 Severity 集合的值仍按无效扫描结果失败。针对性及全量 Go 测试、`go vet ./...` 和 Q1/Trivy/Analysis/Profile race 测试通过；全量测试串行执行以避免既有 Cosign 短超时用例的并行负载抖动。
+
 ---
 
 ## 2. Task Status Summary

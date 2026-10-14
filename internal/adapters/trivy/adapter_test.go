@@ -117,6 +117,18 @@ func TestDecodeReportProjectsTrivyFieldsAndRejectsInvalidJSON(t *testing.T) {
 	}
 }
 
+func TestDecodeReportAcceptsUnknownAndRejectsInvalidSeverity(t *testing.T) {
+	unknown := []byte(`{"SchemaVersion":2,"ArtifactName":"registry.example/vuln@` + testDigest + `","Metadata":{"RepoDigests":["registry.example/vuln@` + testDigest + `"]},"Results":[{"Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1234","PkgName":"demo","Severity":"UNKNOWN"}]}]}`)
+	report, err := decodeReport(unknown)
+	if err != nil || len(report.Vulnerabilities) != 1 || report.Vulnerabilities[0].Severity != "UNKNOWN" {
+		t.Fatalf("decodeReport rejected legal UNKNOWN: %+v, %v", report, err)
+	}
+	invalid := []byte(strings.Replace(string(unknown), `"UNKNOWN"`, `"SEVERE"`, 1))
+	if _, err := decodeReport(invalid); err == nil {
+		t.Fatal("decodeReport accepted severity outside Trivy's supported enum")
+	}
+}
+
 func TestAdapterScansThroughBoundedSubprocess(t *testing.T) {
 	adapter := newTestAdapter(t, 3*time.Second)
 	metadata, err := adapter.Metadata(context.Background())
@@ -130,6 +142,13 @@ func TestAdapterScansThroughBoundedSubprocess(t *testing.T) {
 	vuln, err := adapter.ScanImage(context.Background(), testImage("vuln"))
 	if err != nil || len(vuln.Vulnerabilities) != 1 || vuln.Vulnerabilities[0].Severity != "HIGH" {
 		t.Fatalf("vulnerable ScanImage() = %+v, %v", vuln, err)
+	}
+	unknown, err := adapter.ScanImage(context.Background(), testImage("unknown"))
+	if err != nil || len(unknown.Vulnerabilities) != 1 || unknown.Vulnerabilities[0].Severity != "UNKNOWN" {
+		t.Fatalf("UNKNOWN ScanImage() = %+v, %v", unknown, err)
+	}
+	if _, err := adapter.ScanImage(context.Background(), testImage("badseverity")); q1.FailureCode(err) != q1.DiagnosticScanFailed {
+		t.Fatalf("invalid severity FailureCode() = %q, want %q", q1.FailureCode(err), q1.DiagnosticScanFailed)
 	}
 }
 

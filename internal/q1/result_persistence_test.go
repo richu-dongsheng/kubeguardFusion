@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,6 +116,86 @@ func TestResultServicePersistsEvidenceAndFindingAtomicallyAndRejectsDuplicates(t
 	}
 }
 
+func TestResultServicePersistsKnownAndUnknownSeverityTogetherAsPartial(t *testing.T) {
+	cases := []struct {
+		name            string
+		vulnerabilities []q1module.Vulnerability
+		wantFindings    int
+	}{
+		{
+			name: "mixed known and unknown",
+			vulnerabilities: []q1module.Vulnerability{
+				{ID: "CVE-2026-1234", Severity: "HIGH", Package: "known", InstalledVersion: "1.0"},
+				{ID: "CVE-2026-2345", Severity: "UNKNOWN", Package: "unrated", InstalledVersion: "2.0"},
+			},
+			wantFindings: 1,
+		},
+		{
+			name: "all unknown",
+			vulnerabilities: []q1module.Vulnerability{
+				{ID: "CVE-2026-2345", Severity: "UNKNOWN", Package: "unrated-a", InstalledVersion: "2.0"},
+				{ID: "CVE-2026-3456", Severity: "UNKNOWN", Package: "unrated-b", InstalledVersion: "3.0"},
+			},
+			wantFindings: 0,
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			f := newPersistenceFixture(t, 1<<20)
+			outcome := f.outcome
+			outcome.Images = append([]q1module.ImageAssessment(nil), outcome.Images...)
+			assessment := outcome.Images[0]
+			report := *assessment.Report
+			report.Vulnerabilities = append([]q1module.Vulnerability(nil), test.vulnerabilities...)
+			assessment.Report = &report
+			outcome.Images[0] = assessment
+			outcome.Status = q1module.ScanStatusPartial
+			outcome.CompleteCoverage = false
+			outcome.VulnerabilityCount = len(test.vulnerabilities)
+			outcome.UnknownSeverityCount = 0
+			for _, vulnerability := range test.vulnerabilities {
+				if strings.EqualFold(vulnerability.Severity, "UNKNOWN") {
+					outcome.UnknownSeverityCount++
+				}
+			}
+			outcome.Diagnostics = []q1module.Diagnostic{{Code: q1module.DiagnosticUnknownSeverity, Count: outcome.UnknownSeverityCount}}
+
+			persisted, err := f.service.Process(context.Background(), f.run, outcome)
+			if err != nil || !persisted.MetadataPersisted || persisted.CompleteCoverage || len(persisted.Findings) != test.wantFindings {
+				t.Fatalf("Process() = persisted=%+v err=%v", persisted, err)
+			}
+			if persisted.Evidence.Attributes["coverage_complete"] != false || persisted.Evidence.Attributes["unknown_severity_count"] != outcome.UnknownSeverityCount {
+				t.Fatalf("Evidence coverage/UNKNOWN count = %+v", persisted.Evidence.Attributes)
+			}
+			findingRows, err := f.store.Repositories().Findings.ListByAnalysisRun(context.Background(), f.run.AnalysisRunID)
+			if err != nil || len(findingRows) != test.wantFindings {
+				t.Fatalf("persisted Finding count = %d, want %d (err=%v)", len(findingRows), test.wantFindings, err)
+			}
+			for _, finding := range findingRows {
+				if finding.SourceRuleID != "CVE-2026-1234" || len(finding.EvidenceRefs) != 1 || finding.EvidenceRefs[0].EvidenceID != persisted.Evidence.EvidenceID {
+					t.Fatalf("known Finding was not linked to this Evidence: %+v", finding)
+				}
+			}
+			artifact, err := f.fs.Get(persisted.Evidence.RawRef)
+			if err != nil || q1module.VerifyArtifact(persisted.Evidence, artifact) != nil {
+				t.Fatalf("UNKNOWN Evidence artifact integrity failed: %v", err)
+			}
+			for _, vulnerability := range test.vulnerabilities {
+				for _, sourceValue := range []string{vulnerability.ID, vulnerability.Package, vulnerability.InstalledVersion, vulnerability.Severity} {
+					if !strings.Contains(string(artifact), sourceValue) {
+						t.Errorf("sanitized Evidence omitted source field %q", sourceValue)
+					}
+				}
+			}
+			for _, forbidden := range []string{"Bearer secret", "kubeconfig", "private-token-value"} {
+				if strings.Contains(string(artifact), forbidden) {
+					t.Errorf("Evidence contains sensitive marker %q", forbidden)
+				}
+			}
+		})
+	}
+}
+
 func TestResultServiceRollsBackSQLiteFailureAndCleansNewArtifact(t *testing.T) {
 	f := newPersistenceFixture(t, 1<<20)
 	if _, err := f.store.DB().Exec(`CREATE TRIGGER fail_q1_finding BEFORE INSERT ON findings BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
@@ -134,6 +215,41 @@ func TestResultServiceRollsBackSQLiteFailureAndCleansNewArtifact(t *testing.T) {
 	}
 	if got := artifactFileCount(t, f.fsRoot); got != 0 {
 		t.Fatalf("SQLite failure left %d unreferenced artifact files", got)
+	}
+}
+
+func TestUnknownSeverityBatchRollsBackWithKnownFindingsAtomically(t *testing.T) {
+	f := newPersistenceFixture(t, 1<<20)
+	if _, err := f.store.DB().Exec(`CREATE TRIGGER fail_q1_finding BEFORE INSERT ON findings BEGIN SELECT RAISE(ABORT, 'injected'); END`); err != nil {
+		t.Fatalf("create failure trigger: %v", err)
+	}
+	outcome := f.outcome
+	assessment := outcome.Images[0]
+	report := *assessment.Report
+	report.Vulnerabilities = append(report.Vulnerabilities,
+		q1module.Vulnerability{ID: "CVE-2026-2345", Severity: "UNKNOWN", Package: "unrated", InstalledVersion: "2.0"},
+	)
+	assessment.Report = &report
+	outcome.Images = []q1module.ImageAssessment{assessment}
+	outcome.Status = q1module.ScanStatusPartial
+	outcome.CompleteCoverage = false
+	outcome.VulnerabilityCount = 2
+	outcome.UnknownSeverityCount = 1
+	outcome.Diagnostics = []q1module.Diagnostic{{Code: q1module.DiagnosticUnknownSeverity, Count: 1}}
+	_, err := f.service.Process(context.Background(), f.run, outcome)
+	if !errors.Is(err, q1module.ErrPersistence) {
+		t.Fatalf("Process() error = %v, want ErrPersistence", err)
+	}
+	evidenceRows, queryErr := f.store.Repositories().Evidence.ListByAnalysisRun(context.Background(), f.run.AnalysisRunID)
+	if queryErr != nil || len(evidenceRows) != 0 {
+		t.Fatalf("SQLite rollback left Evidence rows: %d, %v", len(evidenceRows), queryErr)
+	}
+	findingRows, queryErr := f.store.Repositories().Findings.ListByAnalysisRun(context.Background(), f.run.AnalysisRunID)
+	if queryErr != nil || len(findingRows) != 0 {
+		t.Fatalf("SQLite rollback left known Finding from mixed severity batch: %d, %v", len(findingRows), queryErr)
+	}
+	if got := artifactFileCount(t, f.fsRoot); got != 0 {
+		t.Fatalf("SQLite failure left %d unreferenced Q1 Evidence artifacts", got)
 	}
 }
 

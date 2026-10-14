@@ -108,8 +108,8 @@ func ResultErrorCode(err error) string {
 	if errors.As(err, &p) {
 		return p.Code
 	}
-	if errors.Is(err, ErrUnknownSeverity) {
-		return "UNKNOWN_SEVERITY"
+	if errors.Is(err, ErrInvalidSeverity) {
+		return "INVALID_SEVERITY"
 	}
 	if err != nil {
 		return fmt.Sprintf("Q1_PROCESSING_FAILED")

@@ -82,6 +82,35 @@ func TestAnalyzerSeparatesCompleteVulnerabilityScanFromSignatureFailure(t *testi
 	}
 }
 
+func TestAnalyzerKeepsUnknownSeverityAsIncompleteScanCoverage(t *testing.T) {
+	declared := domain.ImageRef{Registry: "ghcr.io", Repository: "example/api", Tag: "v1"}
+	request := analyzerRequest("ghcr.io/example/api@"+analyzerDigest, declared)
+	scanner := &scannerStub{metadata: ScannerMetadata{Version: "0.75.0", DatabaseVersion: "2"}, report: matchingReport(
+		Vulnerability{ID: "CVE-2026-1234", Severity: "HIGH", Package: "known"},
+		Vulnerability{ID: "CVE-2026-2345", Severity: "UNKNOWN", Package: "unrated"},
+	)}
+	outcome := NewAnalyzer(scanner, nil, TrustPolicy{}).Analyze(context.Background(), request)
+	if outcome.Status != ScanStatusPartial || outcome.CompleteCoverage || outcome.VulnerabilityCount != 2 || outcome.UnknownSeverityCount != 1 {
+		t.Fatalf("UNKNOWN severity was not retained as incomplete coverage: %+v", outcome)
+	}
+	if !hasDiagnostic(outcome, DiagnosticUnknownSeverity) || outcome.Images[0].Signature.Status != SignatureNotConfigured {
+		t.Fatalf("UNKNOWN diagnostic or NOT_CONFIGURED Cosign state missing: %+v", outcome)
+	}
+}
+
+func TestAnalyzerRejectsSeverityOutsideTrivyEnum(t *testing.T) {
+	declared := domain.ImageRef{Registry: "ghcr.io", Repository: "example/api", Tag: "v1"}
+	request := analyzerRequest("ghcr.io/example/api@"+analyzerDigest, declared)
+	scanner := &scannerStub{metadata: ScannerMetadata{Version: "0.75.0", DatabaseVersion: "2"}, report: matchingReport(
+		Vulnerability{ID: "CVE-2026-1234", Severity: "SEVERE", Package: "invalid"},
+	)}
+	outcome := NewAnalyzer(scanner, nil, TrustPolicy{}).Analyze(context.Background(), request)
+	if outcome.Status != ScanStatusFailed || outcome.CompleteCoverage || outcome.UnknownSeverityCount != 0 ||
+		!hasDiagnostic(outcome, DiagnosticInvalidSeverity) {
+		t.Fatalf("invalid severity was mistaken for legal UNKNOWN: %+v", outcome)
+	}
+}
+
 func TestAnalyzerFailureAndIdentityUncertaintyDoNotBecomeZeroVulnerabilitySuccess(t *testing.T) {
 	declared := domain.ImageRef{Registry: "ghcr.io", Repository: "example/api", Tag: "v1"}
 	request := analyzerRequest("ghcr.io/example/api@"+analyzerDigest, declared)

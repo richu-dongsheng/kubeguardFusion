@@ -3,6 +3,7 @@ package q1
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
@@ -39,6 +40,7 @@ const (
 	DiagnosticSignatureFailed     = "COSIGN_VERIFY_FAILED"
 	DiagnosticCosignUnavailable   = "COSIGN_UNAVAILABLE"
 	DiagnosticCosignToolError     = "COSIGN_TOOL_ERROR"
+	DiagnosticInvalidSeverity     = "TRIVY_INVALID_SEVERITY"
 	DiagnosticUnknownSeverity     = "UNKNOWN_SEVERITY"
 	DiagnosticBasisMismatch       = "ANALYSIS_BASIS_MISMATCH"
 )
@@ -58,6 +60,21 @@ type Vulnerability struct {
 	FixedVersion     string `json:"fixed_version,omitempty"`
 	Title            string `json:"title,omitempty"`
 	PrimaryURL       string `json:"primary_url,omitempty"`
+}
+
+// IsValidSeverity validates Trivy's source severity enum. UNKNOWN is a valid
+// scanner value, but it is intentionally not a Fusion RiskLevel.
+func IsValidSeverity(value string) bool {
+	switch strings.ToUpper(strings.TrimSpace(value)) {
+	case "LOW", "MEDIUM", "HIGH", "CRITICAL", "UNKNOWN":
+		return true
+	default:
+		return false
+	}
+}
+
+func isUnknownSeverity(value string) bool {
+	return strings.EqualFold(strings.TrimSpace(value), "UNKNOWN")
 }
 
 // ImageScanReport contains a strict allow-list projection of Trivy JSON.

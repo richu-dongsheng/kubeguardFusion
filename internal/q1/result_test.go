@@ -26,7 +26,7 @@ func mapperInputs(vulnerabilities ...Vulnerability) (domain.AnalysisRun, Outcome
 		RepoDigests: []string{"ghcr.io/example/api@" + mapperDigest}, Vulnerabilities: vulnerabilities}
 	unknown := 0
 	for _, vulnerability := range vulnerabilities {
-		if !knownSeverity(vulnerability.Severity) {
+		if isUnknownSeverity(vulnerability.Severity) {
 			unknown++
 		}
 	}
@@ -109,21 +109,21 @@ func TestResultMapperRejectsWorkloadAndBasisMismatch(t *testing.T) {
 	}
 }
 
-func TestUnknownSeverityRemainsDiagnosticAndIsNeverMappedToRiskLevel(t *testing.T) {
+func TestUnknownSeverityRemainsDiagnosticAndKnownFindingIsMapped(t *testing.T) {
 	mapper, _ := NewResultMapper(&testIDs{})
 	run, outcome := mapperInputs(
 		Vulnerability{ID: "CVE-2026-1234", Severity: "HIGH", Package: "known"},
-		Vulnerability{ID: "CVE-2026-2345", Severity: "UNRECOGNIZED", Package: "unknown"},
+		Vulnerability{ID: "CVE-2026-2345", Severity: "UNKNOWN", Package: "unknown", InstalledVersion: "2.0"},
 	)
 	mapped, err := mapper.Map(run, outcome)
-	if !errors.Is(err, ErrUnknownSeverity) {
-		t.Fatalf("Map() error = %v, want ErrUnknownSeverity", err)
+	if err != nil {
+		t.Fatalf("Map() error = %v, want successful partial normalization", err)
 	}
-	if len(mapped.Findings) != 1 || mapped.Findings[0].Severity != domain.RiskLevelHigh || outcome.CompleteCoverage {
+	if len(mapped.Findings) != 1 || mapped.Findings[0].Severity != domain.RiskLevelHigh || mapped.Outcome.CompleteCoverage || mapped.Outcome.Status != ScanStatusPartial {
 		t.Fatalf("unknown severity became a RiskLevel or coverage stayed complete: findings=%+v", mapped.Findings)
 	}
 	data := mapped.Artifact
-	for _, expected := range []string{"UNRECOGNIZED", "UNKNOWN_SEVERITY", "uid-1", "0.75.0"} {
+	for _, expected := range []string{"CVE-2026-2345", "UNKNOWN", "UNKNOWN_SEVERITY", "uid-1", "0.75.0"} {
 		if !strings.Contains(string(data), expected) {
 			t.Errorf("sanitized Evidence omitted %q", expected)
 		}
@@ -132,5 +132,31 @@ func TestUnknownSeverityRemainsDiagnosticAndIsNeverMappedToRiskLevel(t *testing.
 		if strings.Contains(string(data), forbidden) {
 			t.Errorf("sanitized Evidence contains %q", forbidden)
 		}
+	}
+}
+
+func TestAllUnknownSeverityProducesEvidenceAndNoFinding(t *testing.T) {
+	mapper, _ := NewResultMapper(&testIDs{})
+	run, outcome := mapperInputs(
+		Vulnerability{ID: "CVE-2026-2345", Severity: "UNKNOWN", Package: "first", InstalledVersion: "2.0"},
+		Vulnerability{ID: "CVE-2026-3456", Severity: "UNKNOWN", Package: "second", InstalledVersion: "3.0"},
+	)
+	mapped, err := mapper.Map(run, outcome)
+	if err != nil {
+		t.Fatalf("Map() error = %v", err)
+	}
+	if mapped.Evidence.EvidenceID == "" || len(mapped.Findings) != 0 || mapped.Outcome.CompleteCoverage || mapped.Outcome.UnknownSeverityCount != 2 {
+		t.Fatalf("all-UNKNOWN result was not retained as incomplete Evidence: %+v", mapped)
+	}
+	if !strings.Contains(string(mapped.Artifact), "CVE-2026-3456") {
+		t.Fatal("UNKNOWN vulnerability source details were omitted from sanitized Evidence")
+	}
+}
+
+func TestInvalidSeverityFailsMappingWithoutEvidence(t *testing.T) {
+	mapper, _ := NewResultMapper(&testIDs{})
+	run, outcome := mapperInputs(Vulnerability{ID: "CVE-2026-1234", Severity: "SEVERE", Package: "invalid"})
+	if _, err := mapper.Map(run, outcome); !errors.Is(err, ErrInvalidSeverity) {
+		t.Fatalf("Map() error = %v, want ErrInvalidSeverity", err)
 	}
 }

@@ -779,11 +779,8 @@ func appendPersistedQ3Outputs(run *domain.AnalysisRun, analysisRunID string, res
 }
 
 func safeExecutionFailure(err error) string {
-	if errors.Is(err, q1module.ErrUnknownSeverity) {
-		return "Q1 result mapping failed: UNKNOWN_SEVERITY"
-	}
-	if code := q1module.ResultErrorCode(err); code == "UNKNOWN_SEVERITY" {
-		return "Q1 result mapping failed: UNKNOWN_SEVERITY"
+	if code := q1module.ResultErrorCode(err); code == "INVALID_SEVERITY" {
+		return "Q1 result mapping failed: INVALID_SEVERITY"
 	}
 	if errors.Is(err, ErrQ2UnknownSeverity) {
 		return "Q2 result mapping failed: UNKNOWN_SEVERITY"

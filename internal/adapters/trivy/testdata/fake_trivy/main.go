@@ -44,11 +44,18 @@ func main() {
 
 func writeReport(target string) {
 	results := []any{}
-	if strings.Contains(target, "/vuln@") {
+	if strings.Contains(target, "/vuln@") || strings.Contains(target, "/unknown@") || strings.Contains(target, "/badseverity@") {
+		severity := "HIGH"
+		if strings.Contains(target, "/unknown@") {
+			severity = "UNKNOWN"
+		}
+		if strings.Contains(target, "/badseverity@") {
+			severity = "SEVERE"
+		}
 		results = append(results, map[string]any{
 			"Target": "test", "Type": "alpine", "Vulnerabilities": []any{map[string]any{
 				"VulnerabilityID": "CVE-2026-1234", "PkgName": "demo", "InstalledVersion": "1.0",
-				"FixedVersion": "1.1", "Severity": "HIGH", "Title": "fixture vulnerability",
+				"FixedVersion": "1.1", "Severity": severity, "Title": "fixture vulnerability",
 			}},
 		})
 	}

@@ -114,13 +114,19 @@ func (a *Analyzer) Analyze(ctx context.Context, request Request) Outcome {
 				image.Diagnostics = append(image.Diagnostics, image.TrivyErrorCode)
 				outcome.Diagnostics = appendDiagnostic(outcome.Diagnostics, image.TrivyErrorCode, 1)
 				failedScans++
+			} else if !reportHasValidSeverities(report) {
+				image.ScanStatus = ImageScanFailed
+				image.TrivyErrorCode = DiagnosticInvalidSeverity
+				image.Diagnostics = append(image.Diagnostics, image.TrivyErrorCode)
+				outcome.Diagnostics = appendDiagnostic(outcome.Diagnostics, image.TrivyErrorCode, 1)
+				failedScans++
 			} else {
 				image.ScanStatus = ImageScanCompleted
 				image.Report = &report
 				successfulScans++
 				outcome.VulnerabilityCount += len(report.Vulnerabilities)
 				for _, vuln := range report.Vulnerabilities {
-					if !knownSeverity(vuln.Severity) {
+					if isUnknownSeverity(vuln.Severity) {
 						outcome.UnknownSeverityCount++
 					}
 				}
@@ -307,13 +313,13 @@ func reportMatchesImage(report ImageScanReport, image domain.ImageRef) bool {
 	return false
 }
 
-func knownSeverity(severity string) bool {
-	switch strings.ToUpper(strings.TrimSpace(severity)) {
-	case "LOW", "MEDIUM", "HIGH", "CRITICAL":
-		return true
-	default:
-		return false
+func reportHasValidSeverities(report ImageScanReport) bool {
+	for _, vulnerability := range report.Vulnerabilities {
+		if !IsValidSeverity(vulnerability.Severity) {
+			return false
+		}
 	}
+	return true
 }
 
 func appendDiagnostic(diagnostics []Diagnostic, code string, count int) []Diagnostic {

@@ -15,7 +15,7 @@ import (
 
 var (
 	ErrInvalidOutcome  = errors.New("q1 result: invalid outcome or identity binding")
-	ErrUnknownSeverity = errors.New("q1 result: UNKNOWN_SEVERITY")
+	ErrInvalidSeverity = errors.New("q1 result: invalid scanner severity")
 )
 
 type IDGenerator interface {
@@ -47,11 +47,34 @@ func (m *ResultMapper) Map(run domain.AnalysisRun, outcome Outcome) (MappedResul
 		!sameBasis(*run.InputBasis, outcome.Basis) || (outcome.Status != ScanStatusCompleted && outcome.Status != ScanStatusPartial && outcome.Status != ScanStatusFailed) {
 		return MappedResult{}, ErrInvalidOutcome
 	}
+	vulnerabilityCount, unknownSeverityCount := 0, 0
 	for _, image := range outcome.Images {
 		if image.Image.Digest == "" || image.Image.Registry == "" || image.Image.Repository == "" {
 			return MappedResult{}, ErrInvalidOutcome
 		}
 		if image.Report != nil && !reportMatchesImage(*image.Report, image.Image) {
+			return MappedResult{}, ErrInvalidOutcome
+		}
+		if image.Report != nil {
+			for _, vulnerability := range image.Report.Vulnerabilities {
+				if !IsValidSeverity(vulnerability.Severity) {
+					return MappedResult{}, ErrInvalidSeverity
+				}
+				vulnerabilityCount++
+				if isUnknownSeverity(vulnerability.Severity) {
+					unknownSeverityCount++
+				}
+			}
+		}
+	}
+	if vulnerabilityCount != outcome.VulnerabilityCount || unknownSeverityCount != outcome.UnknownSeverityCount {
+		return MappedResult{}, ErrInvalidOutcome
+	}
+	if diagnosticCount(outcome.Diagnostics, DiagnosticUnknownSeverity) != unknownSeverityCount {
+		return MappedResult{}, ErrInvalidOutcome
+	}
+	if unknownSeverityCount > 0 {
+		if outcome.Status != ScanStatusPartial || outcome.CompleteCoverage {
 			return MappedResult{}, ErrInvalidOutcome
 		}
 	}
@@ -94,9 +117,12 @@ func (m *ResultMapper) Map(run domain.AnalysisRun, outcome Outcome) (MappedResul
 			continue
 		}
 		for _, vuln := range assessment.Report.Vulnerabilities {
+			if isUnknownSeverity(vuln.Severity) {
+				continue
+			}
 			severity, known := mapSeverity(vuln.Severity)
 			if !known {
-				continue
+				return MappedResult{}, ErrInvalidSeverity
 			}
 			findingID, idErr := m.ids.NewID(domain.PrefixFinding)
 			if idErr != nil {
@@ -123,10 +149,17 @@ func (m *ResultMapper) Map(run domain.AnalysisRun, outcome Outcome) (MappedResul
 			mapped.Findings = append(mapped.Findings, finding)
 		}
 	}
-	if outcome.UnknownSeverityCount > 0 {
-		return mapped, ErrUnknownSeverity
-	}
 	return mapped, nil
+}
+
+func diagnosticCount(diagnostics []Diagnostic, code string) int {
+	total := 0
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Code == code {
+			total += diagnostic.Count
+		}
+	}
+	return total
 }
 
 type ImageSummary struct {
@@ -220,7 +253,7 @@ func safeDiagnostic(value string) string {
 	case DiagnosticIdentityUnresolved, DiagnosticDeclaredDigestOnly, DiagnosticRepositoryUnknown, DiagnosticNoRunningImages,
 		DiagnosticScannerUnavailable, DiagnosticScanFailed, DiagnosticDatabaseUnavailable, DiagnosticRegistryUnavailable,
 		DiagnosticScanTimeout, DiagnosticScanOutputTooLarge, DiagnosticTrustNotConfigured, DiagnosticSignatureFailed,
-		DiagnosticCosignUnavailable, DiagnosticCosignToolError, DiagnosticUnknownSeverity, DiagnosticBasisMismatch,
+		DiagnosticCosignUnavailable, DiagnosticCosignToolError, DiagnosticInvalidSeverity, DiagnosticUnknownSeverity, DiagnosticBasisMismatch,
 		"TRIVY_IDENTITY_MISMATCH", "TRIVY_CANCELLED", "COSIGN_TIMEOUT", "COSIGN_CANCELLED":
 		return value
 	default:

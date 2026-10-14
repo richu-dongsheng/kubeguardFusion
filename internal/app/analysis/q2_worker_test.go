@@ -94,9 +94,11 @@ func (s *controlledLiveQ2) callCount() int {
 }
 
 type controlledQ1Scanner struct {
-	mu     sync.Mutex
-	calls  int
-	status string
+	mu                   sync.Mutex
+	calls                int
+	status               string
+	unknownSeverityCount int
+	diagnostics          []q1module.Diagnostic
 }
 
 func (s *controlledQ1Scanner) Scan(_ context.Context, request analysis.Q1ScanRequest) q1module.Outcome {
@@ -108,7 +110,7 @@ func (s *controlledQ1Scanner) Scan(_ context.Context, request analysis.Q1ScanReq
 	return q1module.Outcome{AnalysisRunID: request.Run.AnalysisRunID, WorkloadRef: request.Run.WorkloadRef,
 		Basis: *request.Run.InputBasis, Status: status, CompleteCoverage: complete,
 		Scanner: q1module.ScannerMetadata{Version: "0.75.0", DatabaseVersion: "2"}, Images: []q1module.ImageAssessment{},
-		Diagnostics: []q1module.Diagnostic{}}
+		UnknownSeverityCount: s.unknownSeverityCount, Diagnostics: append([]q1module.Diagnostic{}, s.diagnostics...)}
 }
 
 type controlledQ1Results struct {
@@ -266,6 +268,37 @@ func TestAnalysisRunWorkerExecutesQ1AndQ2TogetherWithoutMarkingOtherStagesSucces
 				t.Errorf("Q1 Profile state = %s, want SUCCEEDED", got)
 			}
 		})
+	}
+}
+
+func TestAnalysisRunWorkerKeepsUnknownSeverityAsSuccessfulPartialCoverage(t *testing.T) {
+	scanner := &controlledQ1Scanner{status: q1module.ScanStatusPartial, unknownSeverityCount: 22,
+		diagnostics: []q1module.Diagnostic{{Code: q1module.DiagnosticUnknownSeverity, Count: 22}}}
+	results := &controlledQ1Results{}
+	h := newHarnessWithQ1(t, 1, 8, scanner, results)
+	created, err := h.service.Create(context.Background(), analysis.CreateRequest{Ref: testRef()})
+	if err != nil {
+		t.Fatalf("Create(): %v", err)
+	}
+	run, _ := h.waitForStatus(t, created.AnalysisRunID, domain.RunStatusPartial)
+	if got := stageStatus(run, domain.StageQ1); got != domain.StageStatusSucceeded {
+		t.Fatalf("Q1 stage status = %s, want SUCCEEDED for persisted partial coverage", got)
+	}
+	if run.Status != domain.RunStatusPartial || strings.Contains(run.Error, "Q1 result mapping failed") || strings.Contains(run.Error, "UNKNOWN_SEVERITY") {
+		t.Fatalf("legal UNKNOWN severity incorrectly failed the AnalysisRun: status=%s error=%q", run.Status, run.Error)
+	}
+	if got := len(run.OutputRefs); got != 1 {
+		t.Fatalf("Q1 output refs = %d, want persisted Evidence", got)
+	}
+	profile, err := h.service.ProfileByRun(context.Background(), created.AnalysisRunID)
+	if err != nil {
+		t.Fatalf("ProfileByRun(): %v", err)
+	}
+	if profileStage(profile, "Q1").State != analysis.StageAnalysisSucceeded || profile.Profile.UnifiedRiskLevel != nil || profile.HasRiskConclusion() {
+		t.Fatalf("Q1 partial scan state or risk-decision boundary is wrong: %+v", profile.Profile)
+	}
+	if scanner.callCount() != 1 || results.callCount() != 1 {
+		t.Fatalf("scanner/result calls = %d/%d, want 1/1", scanner.callCount(), results.callCount())
 	}
 }
 
