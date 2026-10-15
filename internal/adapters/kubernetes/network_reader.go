@@ -218,6 +218,10 @@ func networkReadErrorCode(resource string, err error) string {
 		return name + "_READ_CANCELLED"
 	case errors.Is(err, context.DeadlineExceeded):
 		return name + "_READ_TIMEOUT"
+	case errors.Is(err, cluster.ErrTimeout):
+		return name + "_READ_TIMEOUT"
+	case errors.Is(err, cluster.ErrUnauthorized):
+		return name + "_READ_UNAUTHORIZED"
 	case errors.Is(err, cluster.ErrForbidden), apierrors.IsForbidden(err):
 		return name + "_READ_FORBIDDEN"
 	case errors.Is(err, cluster.ErrNotFound), apierrors.IsNotFound(err):

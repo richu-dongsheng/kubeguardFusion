@@ -7,6 +7,7 @@ import (
 	// 别名避免与标准库 context 冲突。
 	workloadcontext "github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/context"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/q1"
+	q4incident "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/incident"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage"
 )
 
@@ -60,6 +61,25 @@ type Q1ProfileReader interface {
 
 type Q3ProfileReader interface {
 	ReadQ3Profile(ctx context.Context, profile ProfileSkeleton) (*Q3ScanProfile, error)
+}
+
+type Q4IncidentAnalyzer interface {
+	AnalyzeAndPersist(ctx context.Context, request q4incident.Request) (q4incident.Analysis, error)
+	GetAnalysis(ctx context.Context, analysisRunID string) (q4incident.Analysis, bool, error)
+}
+
+// Q5RuntimeEvidenceReader resolves only the raw Event Evidence IDs explicitly
+// linked by this run's Q4 Incident Analysis.
+type Q5RuntimeEvidenceReader interface {
+	ListByIDs(ctx context.Context, evidenceIDs []string) ([]domain.Evidence, error)
+}
+
+// Q5Finalizer atomically stores an optional authoritative RiskDecision together
+// with the terminal AnalysisRun and its Profile read model. A nil decision is
+// a persisted non-authoritative gate result, never a zero-risk conclusion.
+type Q5Finalizer interface {
+	FinalizeQ5(ctx context.Context, run domain.AnalysisRun, profile ProfileSkeleton, decision *domain.RiskDecision) error
+	GetRiskDecisionByAnalysisRun(ctx context.Context, analysisRunID string) (domain.RiskDecision, bool, error)
 }
 
 type LiveQ1Scanner interface {

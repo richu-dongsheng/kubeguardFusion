@@ -16,6 +16,8 @@ import (
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/context"
+	q4incident "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/incident"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/q5/risk"
 )
 
 // StageAnalysisState 描述某个 Q1-Q5 阶段在本 Profile 中的状态。
@@ -126,12 +128,27 @@ type ProfileSkeleton struct {
 
 	// Q2Scan 是 Q2 Evidence/Finding 的只读展示投影。nil 表示本次运行没有
 	// 持久化 KubeGuard 扫描证据；它不代表扫描通过或没有风险。
-	Q2Scan *Q2ScanProfile `json:"q2_scan,omitempty"`
-	Q1Scan *Q1ScanProfile `json:"q1_scan,omitempty"`
-	Q3Scan *Q3ScanProfile `json:"q3_scan,omitempty"`
+	Q2Scan *Q2ScanProfile       `json:"q2_scan,omitempty"`
+	Q1Scan *Q1ScanProfile       `json:"q1_scan,omitempty"`
+	Q3Scan *Q3ScanProfile       `json:"q3_scan,omitempty"`
+	Q4Scan *q4incident.Analysis `json:"q4_scan,omitempty"`
+	Q5Risk *Q5RiskProfile       `json:"q5_risk,omitempty"`
 
 	// LastUpdatedAt 是这份 Profile 的生成时间。
 	LastUpdatedAt time.Time `json:"last_updated_at"`
+}
+
+// Q5RiskProfile is an auditable read projection. A nil Decision means the
+// deterministic engine ran but one or more authority gates blocked a new
+// RiskDecision; it must not be rendered as LOW or SAFE.
+type Q5RiskProfile struct {
+	Evaluated              bool                 `json:"evaluated"`
+	Authoritative          bool                 `json:"authoritative"`
+	RiskDecisionID         string               `json:"risk_decision_id,omitempty"`
+	Decision               *domain.RiskDecision `json:"decision,omitempty"`
+	Blockers               []risk.GateBlocker   `json:"blockers"`
+	StageSummaries         []risk.StageSummary  `json:"stage_summaries"`
+	RefreshRecommendations []string             `json:"refresh_recommendations"`
 }
 
 // HasRiskConclusion reports whether any unified risk conclusion exists yet.

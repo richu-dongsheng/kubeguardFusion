@@ -16,11 +16,15 @@ package http
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/agent"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/workload"
@@ -42,15 +46,25 @@ type AnalysisAPI interface {
 type Options struct {
 	// API 是应用服务。为 nil 时所有业务端点返回 503。
 	API AnalysisAPI
+	// Agent is an optional, separately authenticated read-only assistant.
+	Agent AgentAPI
+	// AgentBearerToken is independent from any Provider API key.
+	AgentBearerToken string
 
 	// Logger 结构化日志。
 	Logger *slog.Logger
 }
 
+type AgentAPI interface {
+	Analyze(context.Context, string, agent.Task) (agent.Record, error)
+}
+
 // Handlers 持有 HTTP 层依赖。
 type Handlers struct {
-	api    AnalysisAPI
-	logger *slog.Logger
+	api              AnalysisAPI
+	agent            AgentAPI
+	agentBearerToken string
+	logger           *slog.Logger
 }
 
 // New 构造 Handlers。
@@ -59,7 +73,7 @@ func New(opts Options) *Handlers {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Handlers{api: opts.API, logger: logger}
+	return &Handlers{api: opts.API, agent: opts.Agent, agentBearerToken: opts.AgentBearerToken, logger: logger}
 }
 
 // Routes 返回挂载了 API 路径的 mux。
@@ -192,6 +206,11 @@ func (h *Handlers) handleAnalyses(w http.ResponseWriter, r *http.Request) {
 
 // handleAnalysisByID 处理 GET /api/v1/analyses/{id}。
 func (h *Handlers) handleAnalysisByID(w http.ResponseWriter, r *http.Request) {
+	segments := splitPath(strings.TrimPrefix(r.URL.Path, "/api/v1/analyses/"))
+	if len(segments) == 2 && segments[1] == "agent" {
+		h.handleAgent(w, r, segments[0])
+		return
+	}
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -200,8 +219,23 @@ func (h *Handlers) handleAnalysisByID(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "analysis service is unavailable")
 		return
 	}
-
-	segments := splitPath(strings.TrimPrefix(r.URL.Path, "/api/v1/analyses/"))
+	if len(segments) == 2 && segments[1] == "incidents" {
+		if r.Method != http.MethodGet {
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		profile, err := h.api.ProfileByRun(r.Context(), segments[0])
+		if err != nil {
+			h.writeServiceError(w, r, err)
+			return
+		}
+		if profile.Q4Scan == nil {
+			writeError(w, http.StatusNotFound, "Q4 incident analysis is not available for this run")
+			return
+		}
+		writeJSON(w, http.StatusOK, profile.Q4Scan)
+		return
+	}
 	if len(segments) != 1 {
 		writeError(w, http.StatusNotFound, "unknown path")
 		return
@@ -234,6 +268,63 @@ func (h *Handlers) handleAnalysisByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, response)
+}
+
+func (h *Handlers) handleAgent(w http.ResponseWriter, r *http.Request, runID string) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if h.agent == nil || h.agentBearerToken == "" {
+		writeError(w, http.StatusServiceUnavailable, "read-only Agent is unavailable")
+		return
+	}
+	provided := strings.TrimSpace(r.Header.Get("Authorization"))
+	const prefix = "Bearer "
+	if !strings.HasPrefix(provided, prefix) {
+		writeError(w, http.StatusUnauthorized, "Agent bearer token is required")
+		return
+	}
+	providedToken := strings.TrimSpace(strings.TrimPrefix(provided, prefix))
+	if len(providedToken) != len(h.agentBearerToken) || subtle.ConstantTimeCompare([]byte(providedToken), []byte(h.agentBearerToken)) != 1 {
+		writeError(w, http.StatusUnauthorized, "Agent bearer token is invalid")
+		return
+	}
+	var request struct {
+		Task agent.Task `json:"task"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	decodeErr := decoder.Decode(&request)
+	var trailing any
+	if decodeErr != nil || decoder.Decode(&trailing) != io.EOF || !request.Task.Valid() {
+		writeError(w, http.StatusBadRequest, "invalid Agent task")
+		return
+	}
+	record, err := h.agent.Analyze(r.Context(), runID, request.Task)
+	if err != nil {
+		if record.RequestID != "" {
+			writeJSON(w, http.StatusUnprocessableEntity, record)
+			return
+		}
+		switch {
+		case errors.Is(err, agent.ErrInvalidRequest):
+			writeError(w, http.StatusBadRequest, "invalid Agent request")
+		case errors.Is(err, agent.ErrRunUnavailable):
+			writeError(w, http.StatusNotFound, "analysis run is unavailable")
+		case errors.Is(err, agent.ErrScopeMismatch):
+			writeError(w, http.StatusConflict, "analysis identity or basis validation failed")
+		case errors.Is(err, agent.ErrPersistence):
+			writeError(w, http.StatusInternalServerError, "Agent audit persistence failed")
+		case errors.Is(err, agent.ErrUnavailable):
+			writeError(w, http.StatusServiceUnavailable, "read-only Agent is unavailable")
+		default:
+			writeError(w, http.StatusUnprocessableEntity, "Agent analysis failed")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, record)
 }
 
 // writeServiceError 把应用层错误映射为 HTTP 状态码与安全错误消息。

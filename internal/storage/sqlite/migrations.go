@@ -314,6 +314,175 @@ var migrations = []migration{
 				WHERE source = 'NETWORK_ANALYZER' AND analysis_run_id IS NOT NULL`,
 		},
 	},
+	{
+		Version: 8,
+		Name:    "q4_runtime_event_imports",
+		Statements: []string{
+			`CREATE TABLE IF NOT EXISTS q4_runtime_imports (
+				import_key           TEXT NOT NULL PRIMARY KEY,
+				source               TEXT NOT NULL,
+				source_file_sha256   TEXT NOT NULL,
+				imported_at          TEXT NOT NULL,
+				observed_event_count INTEGER NOT NULL,
+				new_event_count      INTEGER NOT NULL DEFAULT 0,
+				raw_ref              TEXT NOT NULL,
+				doc                  TEXT NOT NULL,
+				UNIQUE (source, source_file_sha256)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_q4_runtime_imports_time
+				ON q4_runtime_imports (imported_at DESC, source)`,
+			`CREATE TABLE IF NOT EXISTS q4_runtime_events (
+				source          TEXT NOT NULL,
+				event_key       TEXT NOT NULL,
+				observed_at     TEXT NOT NULL,
+				ingested_at     TEXT NOT NULL,
+				cluster         TEXT NOT NULL DEFAULT '',
+				namespace       TEXT NOT NULL DEFAULT '',
+				workload_key    TEXT NOT NULL DEFAULT '',
+				pod_uid         TEXT NOT NULL DEFAULT '',
+				assignment      TEXT NOT NULL,
+				evidence_id     TEXT,
+				doc             TEXT NOT NULL,
+				PRIMARY KEY (source, event_key),
+				FOREIGN KEY (evidence_id) REFERENCES evidence (evidence_id)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_q4_runtime_events_workload_time
+				ON q4_runtime_events (workload_key, observed_at DESC, ingested_at DESC)`,
+			`CREATE INDEX IF NOT EXISTS idx_q4_runtime_events_unresolved_time
+				ON q4_runtime_events (assignment, observed_at DESC, ingested_at DESC)`,
+			`CREATE TABLE IF NOT EXISTS q4_runtime_import_events (
+				import_key  TEXT NOT NULL,
+				source      TEXT NOT NULL,
+				event_key   TEXT NOT NULL,
+				PRIMARY KEY (import_key, source, event_key),
+				FOREIGN KEY (import_key) REFERENCES q4_runtime_imports (import_key) ON DELETE CASCADE,
+				FOREIGN KEY (source, event_key) REFERENCES q4_runtime_events (source, event_key) ON DELETE CASCADE
+			)`,
+		},
+	},
+	{
+		Version: 9,
+		Name:    "q4_runtime_incident_correlation",
+		Statements: []string{
+			`CREATE TABLE IF NOT EXISTS q4_incident_analyses (
+				analysis_run_id TEXT NOT NULL PRIMARY KEY,
+				workload_key TEXT NOT NULL,
+				workload_uid TEXT NOT NULL,
+				analysis_window_start TEXT NOT NULL,
+				analysis_window_end TEXT NOT NULL,
+				input_hash TEXT NOT NULL,
+				created_at TEXT NOT NULL,
+				doc TEXT NOT NULL,
+				FOREIGN KEY (analysis_run_id) REFERENCES analysis_runs (analysis_run_id) ON DELETE CASCADE
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_q4_incident_analyses_workload
+				ON q4_incident_analyses (workload_key, analysis_window_end DESC)`,
+			`CREATE TABLE IF NOT EXISTS q4_runtime_incidents (
+				incident_id TEXT NOT NULL PRIMARY KEY,
+				incident_key TEXT NOT NULL UNIQUE,
+				first_analysis_run_id TEXT NOT NULL,
+				workload_key TEXT NOT NULL,
+				workload_uid TEXT NOT NULL,
+				pod_uid TEXT NOT NULL,
+				start_at TEXT NOT NULL,
+				end_at TEXT NOT NULL,
+				doc TEXT NOT NULL,
+				FOREIGN KEY (first_analysis_run_id) REFERENCES analysis_runs (analysis_run_id) ON DELETE RESTRICT
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_q4_runtime_incidents_workload_time
+				ON q4_runtime_incidents (workload_key, start_at DESC)`,
+			`CREATE TABLE IF NOT EXISTS q4_incident_analysis_links (
+				analysis_run_id TEXT NOT NULL,
+				incident_id TEXT NOT NULL,
+				doc TEXT NOT NULL,
+				PRIMARY KEY (analysis_run_id, incident_id),
+				FOREIGN KEY (analysis_run_id) REFERENCES q4_incident_analyses (analysis_run_id) ON DELETE CASCADE,
+				FOREIGN KEY (incident_id) REFERENCES q4_runtime_incidents (incident_id) ON DELETE CASCADE
+			)`,
+			`CREATE TABLE IF NOT EXISTS q4_incident_events (
+				source TEXT NOT NULL,
+				event_key TEXT NOT NULL,
+				incident_id TEXT NOT NULL,
+				evidence_id TEXT NOT NULL,
+				PRIMARY KEY (source, event_key),
+				FOREIGN KEY (incident_id) REFERENCES q4_runtime_incidents (incident_id) ON DELETE CASCADE,
+				FOREIGN KEY (source, event_key) REFERENCES q4_runtime_events (source, event_key) ON DELETE CASCADE,
+				FOREIGN KEY (evidence_id) REFERENCES evidence (evidence_id)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_q4_incident_events_evidence
+				ON q4_incident_events (evidence_id)`,
+		},
+	},
+	{
+		Version: 10,
+		Name:    "q4_runtime_attribution_audit",
+		Statements: []string{
+			`CREATE TABLE IF NOT EXISTS q4_runtime_attribution_attempts (
+				attempt_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+				source              TEXT NOT NULL,
+				event_key           TEXT NOT NULL,
+				attempted_at         TEXT NOT NULL,
+				cluster             TEXT NOT NULL DEFAULT '',
+				namespace           TEXT NOT NULL DEFAULT '',
+				pod_uid             TEXT NOT NULL DEFAULT '',
+				previous_assignment TEXT NOT NULL,
+				assignment          TEXT NOT NULL,
+				resolution          TEXT NOT NULL DEFAULT '',
+				diagnostic_codes    TEXT NOT NULL DEFAULT '[]',
+				workload_key        TEXT NOT NULL DEFAULT '',
+				workload_uid        TEXT NOT NULL DEFAULT '',
+				FOREIGN KEY (source, event_key) REFERENCES q4_runtime_events (source, event_key) ON DELETE CASCADE
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_q4_runtime_attribution_event_time
+				ON q4_runtime_attribution_attempts (source, event_key, attempted_at, attempt_id)`,
+		},
+	},
+	{
+		Version: 11,
+		Name:    "q5_risk_decision_per_analysis_run",
+		Statements: []string{
+			`CREATE TABLE IF NOT EXISTS risk_decisions (
+				risk_decision_id TEXT NOT NULL PRIMARY KEY,
+				analysis_run_id  TEXT NOT NULL UNIQUE,
+				workload_key     TEXT NOT NULL,
+				workload_uid     TEXT NOT NULL,
+				engine_version   TEXT NOT NULL,
+				policy_version   TEXT NOT NULL,
+				calibration_version TEXT NOT NULL,
+				created_at       TEXT NOT NULL,
+				doc              TEXT NOT NULL,
+				FOREIGN KEY (analysis_run_id) REFERENCES analysis_runs (analysis_run_id) ON DELETE RESTRICT
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_risk_decisions_workload
+				ON risk_decisions (workload_key, created_at DESC)`,
+		},
+	},
+	{
+		Version: 12,
+		Name:    "readonly_agent_audit",
+		Statements: []string{
+			`CREATE TABLE IF NOT EXISTS agent_runs (
+				request_id          TEXT NOT NULL PRIMARY KEY,
+				analysis_run_id     TEXT NOT NULL,
+				workload_key        TEXT NOT NULL,
+				workload_uid        TEXT NOT NULL,
+				task                TEXT NOT NULL,
+				input_fingerprint   TEXT NOT NULL,
+				provider            TEXT NOT NULL,
+				model               TEXT NOT NULL,
+				policy_version      TEXT NOT NULL,
+				status              TEXT NOT NULL,
+				created_at          TEXT NOT NULL,
+				doc                 TEXT NOT NULL,
+				FOREIGN KEY (analysis_run_id) REFERENCES analysis_runs (analysis_run_id) ON DELETE RESTRICT
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_agent_runs_analysis_time
+				ON agent_runs (analysis_run_id, created_at DESC)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_runs_success_idempotency
+				ON agent_runs (analysis_run_id, input_fingerprint, provider, model, policy_version)
+				WHERE status = 'SUCCEEDED'`,
+		},
+	},
 }
 
 // SchemaVersion is the schema version this build expects after migration.

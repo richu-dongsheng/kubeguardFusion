@@ -48,6 +48,57 @@ func TestDefaultsAreUsable(t *testing.T) {
 	if cfg.Cluster.ReadPlaneConfigured() {
 		t.Error("cluster read plane must not be configured by default")
 	}
+	if cfg.Agent.Enabled {
+		t.Error("Agent provider calls must be disabled by default")
+	}
+}
+
+func TestAgentRequiresExactPublicHTTPSDomainAndIndependentEnvironmentNames(t *testing.T) {
+	cfg := config.Default()
+	cfg.Agent.Enabled = true
+	cfg.Agent.ProviderURL = "https://api.example.com/v1"
+	cfg.Agent.ProviderModel = "owner-selected-model"
+	cfg.Agent.ProviderAllowedDomains = []string{"api.example.com"}
+	cfg.Agent.InputCostPerMillionMicros = 1000000
+	cfg.Agent.OutputCostPerMillionMicros = 2000000
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid core config rejected: %v", err)
+	}
+	if err := cfg.Agent.Validate(); err != nil {
+		t.Fatalf("valid opt-in Agent config rejected: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*config.Config)
+	}{
+		{"http provider", func(c *config.Config) { c.Agent.ProviderURL = "http://api.example.com/v1" }},
+		{"unlisted host", func(c *config.Config) { c.Agent.ProviderURL = "https://other.example.com/v1" }},
+		{"wildcard domain", func(c *config.Config) { c.Agent.ProviderAllowedDomains = []string{"*.example.com"} }},
+		{"private address", func(c *config.Config) {
+			c.Agent.ProviderURL = "https://127.0.0.1/v1"
+			c.Agent.ProviderAllowedDomains = []string{"127.0.0.1"}
+		}},
+		{"shared secret env name", func(c *config.Config) { c.Agent.APIBearerTokenEnv = c.Agent.ProviderAPIKeyEnv }},
+		{"missing cost ceiling", func(c *config.Config) { c.Agent.InputCostPerMillionMicros = 0; c.Agent.OutputCostPerMillionMicros = 0 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			copy := cfg
+			tc.mutate(&copy)
+			if err := copy.Agent.Validate(); err == nil {
+				t.Fatal("unsafe Agent configuration passed validation")
+			}
+			if err := copy.Validate(); err != nil {
+				t.Fatalf("optional Agent misconfiguration must not invalidate core config: %v", err)
+			}
+		})
+	}
+
+	redacted := cfg.Redacted()
+	if redacted.Agent.ProviderURL == cfg.Agent.ProviderURL || len(redacted.Agent.ProviderAllowedDomains) != 0 {
+		t.Fatal("Agent provider endpoint was not redacted from Config.Redacted")
+	}
 }
 
 // TestLoadCommittedExampleFile loads the real configs/app.example.yaml so the
@@ -385,6 +436,9 @@ func TestResolvePathsIsIdempotent(t *testing.T) {
 	if first.Storage.EvidenceDir != second.Storage.EvidenceDir {
 		t.Errorf("evidence dir changed on re-resolve: %q → %q",
 			first.Storage.EvidenceDir, second.Storage.EvidenceDir)
+	}
+	if first.Q4.RuntimeImportDir != second.Q4.RuntimeImportDir || first.Q4.RuntimeImportDir != filepath.Join(configDir, "var", "runtime-imports") {
+		t.Errorf("Q4 import directory = %q, want stable config-relative path %q", first.Q4.RuntimeImportDir, filepath.Join(configDir, "var", "runtime-imports"))
 	}
 }
 
@@ -727,6 +781,7 @@ func TestRedactedHidesPathsAndKeepsContext(t *testing.T) {
 		"storage.sqlite_path":           redacted.Storage.SQLitePath,
 		"cluster.read_kubeconfig_path":  redacted.Cluster.ReadKubeconfigPath,
 		"cluster.write_kubeconfig_path": redacted.Cluster.WriteKubeconfigPath,
+		"q4.runtime_import_dir":         redacted.Q4.RuntimeImportDir,
 	} {
 		if strings.Contains(value, "/home/user") || strings.Contains(value, "/var/lib") {
 			t.Errorf("%s was not redacted: %q", name, value)

@@ -32,10 +32,14 @@ var (
 	ErrUnreachable = errors.New("cluster: kubernetes API is unreachable")
 	// ErrNotFound means the requested object does not exist.
 	ErrNotFound = errors.New("cluster: object not found")
+	// ErrUnauthorized means the Kubernetes API rejected the supplied identity.
+	ErrUnauthorized = errors.New("cluster: authentication rejected")
 	// ErrForbidden means the read credential lacks the required permission. This
 	// is distinct from "no data": a permissions problem must never be reported as
 	// "no risk" (03 §40).
 	ErrForbidden = errors.New("cluster: read access denied")
+	// ErrTimeout means the Kubernetes API request exceeded its bounded deadline.
+	ErrTimeout = errors.New("cluster: request timed out")
 )
 
 // ConnectivityStatus describes whether the read plane can currently reach the
@@ -285,10 +289,11 @@ type NetworkReader interface {
 }
 
 type ServiceAccountSnapshot struct {
-	Name            string `json:"name"`
-	Namespace       string `json:"namespace"`
-	UID             string `json:"uid,omitempty"`
-	ResourceVersion string `json:"resource_version,omitempty"`
+	Name                         string `json:"name"`
+	Namespace                    string `json:"namespace"`
+	UID                          string `json:"uid,omitempty"`
+	ResourceVersion              string `json:"resource_version,omitempty"`
+	AutomountServiceAccountToken *bool  `json:"automount_service_account_token,omitempty"`
 }
 type RBACRuleSnapshot struct {
 	APIGroups       []string `json:"api_groups,omitempty"`

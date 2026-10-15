@@ -93,6 +93,27 @@ func TestNewWiresInfrastructureWithoutACluster(t *testing.T) {
 	}
 }
 
+func TestInvalidOptionalAgentConfigurationDoesNotBlockCoreBootstrap(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Agent.Enabled = true
+	cfg.Agent.ProviderURL = "http://localhost/v1"
+	app, err := bootstrap.New(context.Background(), bootstrap.Options{Config: cfg, Logger: quietLogger()})
+	if err != nil {
+		t.Fatalf("invalid optional Agent config blocked core startup: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := app.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	if !app.PersistenceAvailable() {
+		t.Fatal("Agent configuration failure disabled core persistence")
+	}
+	if app.Agent != nil {
+		t.Fatal("invalid optional Agent configuration must leave Agent unavailable")
+	}
+}
+
 // TestReadPlaneUnavailableIsNotReportedAsClean verifies that with no cluster
 // configured, the Kubernetes source is marked unavailable and never healthy.
 func TestReadPlaneUnavailableIsNotReportedAsClean(t *testing.T) {

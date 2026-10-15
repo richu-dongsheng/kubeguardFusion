@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/q5/risk"
 )
 
 type Q3ScanRequest struct {
@@ -27,6 +28,7 @@ type Q3PersistedResult struct {
 	Evidence           domain.Evidence
 	AdditionalEvidence []domain.Evidence
 	Findings           []domain.Finding
+	RiskContext        risk.Q3Context
 	MetadataPersisted  bool
 	CompleteCoverage   bool
 }

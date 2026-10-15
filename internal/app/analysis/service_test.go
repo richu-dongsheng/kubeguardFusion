@@ -20,6 +20,8 @@ import (
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/workload"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/platform/clock"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/platform/idgen"
+	q4incident "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/incident"
+	q5risk "github.com/richu-dongsheng/kubeguard-fusion/internal/q5/risk"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage"
 )
 
@@ -165,6 +167,37 @@ func (m *memoryContexts) GetLatestByWorkload(_ context.Context, ref domain.Workl
 type memoryProfiles struct {
 	mu   sync.Mutex
 	byID map[string]analysis.ProfileSkeleton
+}
+
+type fakeQ4Incidents struct {
+	mu       sync.Mutex
+	result   q4incident.Analysis
+	err      error
+	requests []q4incident.Request
+}
+
+func (f *fakeQ4Incidents) AnalyzeAndPersist(_ context.Context, request q4incident.Request) (q4incident.Analysis, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, request)
+	if f.err != nil {
+		return q4incident.Analysis{}, f.err
+	}
+	result := f.result
+	result.AnalysisRunID = request.AnalysisRunID
+	result.WorkloadRef = request.WorkloadRef
+	result.AnalysisBasis = request.AnalysisBasis
+	result.AnalysisAt = request.AnalysisAt
+	f.result = result
+	return result, nil
+}
+func (f *fakeQ4Incidents) GetAnalysis(_ context.Context, runID string) (q4incident.Analysis, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.result.AnalysisRunID != runID {
+		return q4incident.Analysis{}, false, nil
+	}
+	return f.result, true, nil
 }
 
 func newMemoryProfiles() *memoryProfiles {
@@ -342,9 +375,20 @@ type harness struct {
 	reader   *fakeReader
 }
 
+type harnessExtras struct {
+	q4Incidents       analysis.Q4IncidentAnalyzer
+	q5RuntimeEvidence analysis.Q5RuntimeEvidenceReader
+	q5Finalizer       analysis.Q5Finalizer
+}
+
 // newHarness 构造被测的 AnalysisService。
 func newHarness(t *testing.T, workers, queueSize int) *harness {
 	return newHarnessWithQ2(t, workers, queueSize, nil, nil)
+}
+
+func newHarnessWithQ4(t *testing.T, workers, queueSize int, incidents analysis.Q4IncidentAnalyzer) *harness {
+	runs := newMemoryRuns()
+	return newHarnessWithScannersAndRunRepository(t, workers, queueSize, nil, nil, nil, nil, nil, nil, runs, runs, harnessExtras{q4Incidents: incidents})
 }
 
 func newHarnessWithQ2(t *testing.T, workers, queueSize int, scanner analysis.LiveQ2Scanner, results analysis.Q2ResultProcessor) *harness {
@@ -390,6 +434,7 @@ func newHarnessWithScannersAndRunRepository(
 	q3Results analysis.Q3ResultProcessor,
 	memory *memoryRuns,
 	repository analysis.RunRepository,
+	extras ...harnessExtras,
 ) *harness {
 	t.Helper()
 
@@ -423,26 +468,42 @@ func newHarnessWithScannersAndRunRepository(
 	contexts := newMemoryContexts()
 	profiles := newMemoryProfiles()
 
+	var extra harnessExtras
+	if len(extras) > 0 {
+		extra = extras[0]
+	}
+	if finalizer, ok := extra.q5Finalizer.(*capturingQ5Finalizer); ok && finalizer.profiles == nil {
+		finalizer.profiles = profiles
+	}
+	var q5Engine *q5risk.Engine
+	if extra.q5RuntimeEvidence != nil && extra.q5Finalizer != nil {
+		engine := q5risk.NewEngine()
+		q5Engine = &engine
+	}
 	service, err := analysis.NewService(analysis.Options{
-		Discovery:    discovery,
-		Collector:    collector,
-		BasisBuilder: freshness.NewBuilder(clock.System{}),
-		BasisChecker: checker,
-		Runs:         repository,
-		Contexts:     contexts,
-		Profiles:     profiles,
-		Q1Scanner:    q1Scanner,
-		Q1Results:    q1Results,
-		Q2Scanner:    q2Scanner,
-		Q2Results:    q2Results,
-		Q3Scanner:    q3Scanner,
-		Q3Results:    q3Results,
-		SourceHealth: sourcehealth.NewRegistry(clock.System{}),
-		IDs:          idgen.New(clock.System{}),
-		Clock:        clock.System{},
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
-		Workers:      workers,
-		QueueSize:    queueSize,
+		Discovery:         discovery,
+		Collector:         collector,
+		BasisBuilder:      freshness.NewBuilder(clock.System{}),
+		BasisChecker:      checker,
+		Runs:              repository,
+		Contexts:          contexts,
+		Profiles:          profiles,
+		Q1Scanner:         q1Scanner,
+		Q1Results:         q1Results,
+		Q2Scanner:         q2Scanner,
+		Q2Results:         q2Results,
+		Q3Scanner:         q3Scanner,
+		Q3Results:         q3Results,
+		Q4Incidents:       extra.q4Incidents,
+		Q5Engine:          q5Engine,
+		Q5RuntimeEvidence: extra.q5RuntimeEvidence,
+		Q5Finalizer:       extra.q5Finalizer,
+		SourceHealth:      sourcehealth.NewRegistry(clock.System{}),
+		IDs:               idgen.New(clock.System{}),
+		Clock:             clock.System{},
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Workers:           workers,
+		QueueSize:         queueSize,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
@@ -545,6 +606,146 @@ func TestCreateAndCompleteAnalysisRun(t *testing.T) {
 	if _, err := h.contexts.GetByAnalysisRun(context.Background(), created.AnalysisRunID); err != nil {
 		t.Fatalf("workload context must be persisted: %v", err)
 	}
+}
+
+func TestQ4IncidentCorrelationRunsInsideExistingAnalysisRunAndKeepsOtherStagesSkipped(t *testing.T) {
+	q4 := &fakeQ4Incidents{result: q4incident.Analysis{
+		SchemaVersion:    q4incident.SchemaVersion,
+		CompleteCoverage: false,
+		SourceCoverage:   []q4incident.SourceCoverage{{Source: "FALCO"}, {Source: "TETRAGON"}},
+		Diagnostics:      []string{"SOURCE_AUTHENTICITY_UNVERIFIED"},
+		Incidents:        []q4incident.IncidentRecord{{Incident: domain.RuntimeIncident{IncidentID: "inc_01J8ZN000000000000000000A8", EvidenceRefs: []domain.EvidenceRef{{EvidenceID: "evd_01J8ZN000000000000000000A9"}}}}},
+	}}
+	h := newHarnessWithQ4(t, 1, 4, q4)
+	created, err := h.service.Create(context.Background(), analysis.CreateRequest{Ref: testRef()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, _ := h.waitForStatus(t, created.AnalysisRunID, domain.RunStatusPartial)
+	stageStates := map[domain.FindingStage]domain.StageStatus{}
+	for _, stage := range run.StageStatuses {
+		stageStates[stage.Stage] = stage.Status
+	}
+	if stageStates[domain.StageQ4] != domain.StageStatusSucceeded {
+		t.Fatalf("Q4 stage=%s, want SUCCEEDED with partial source coverage", stageStates[domain.StageQ4])
+	}
+	for _, stage := range []domain.FindingStage{domain.StageQ1, domain.StageQ2, domain.StageQ3} {
+		if stageStates[stage] != domain.StageStatusSkipped {
+			t.Errorf("unconfigured %s stage=%s, want SKIPPED", stage, stageStates[stage])
+		}
+	}
+	if run.Status != domain.RunStatusPartial {
+		t.Fatalf("run status=%s, Q4 does not imply other stages completed", run.Status)
+	}
+	if !hasObjectRef(run.OutputRefs, domain.RefTypeRuntimeIncident, "inc_01J8ZN000000000000000000A8") {
+		t.Fatalf("AnalysisRun did not reference Q4 RuntimeIncident: %#v", run.OutputRefs)
+	}
+	if !hasObjectRef(run.OutputRefs, domain.RefTypeEvidence, "evd_01J8ZN000000000000000000A9") {
+		t.Fatalf("AnalysisRun did not reference the RuntimeIncident Evidence: %#v", run.OutputRefs)
+	}
+	if len(q4.requests) != 1 || q4.requests[0].AnalysisRunID != run.AnalysisRunID || q4.requests[0].AnalysisBasis.WorkloadUID != run.WorkloadRef.UID {
+		t.Fatalf("Q4 not bound to the persisted Workload basis: %#v", q4.requests)
+	}
+	profile, err := h.service.ProfileByRun(context.Background(), run.AnalysisRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile.Q4Scan == nil || profile.Q4Scan.CompleteCoverage {
+		t.Fatalf("Q4 analysis DTO missing or falsely complete: %#v", profile.Q4Scan)
+	}
+	if profile.Profile.UnifiedRiskLevel != nil {
+		t.Fatal("Q4 incident analysis must not create a RiskDecision")
+	}
+	latestProfile, err := h.service.Profile(context.Background(), run.WorkloadRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latestProfile.AnalysisRunID != run.AnalysisRunID || latestProfile.Q4Scan == nil {
+		t.Fatalf("latest Workload Profile lost Q4 result: %#v", latestProfile.Q4Scan)
+	}
+	q4.mu.Lock()
+	q4.result.AnalysisBasis.WorkloadResourceVersion = "stale-workload-rv"
+	q4.mu.Unlock()
+	if _, err := h.service.ProfileByRun(context.Background(), run.AnalysisRunID); err == nil {
+		t.Fatal("Profile attached a Q4 result from a different AnalysisBasis")
+	}
+}
+
+type emptyQ5RuntimeEvidence struct{}
+
+func (emptyQ5RuntimeEvidence) ListByIDs(context.Context, []string) ([]domain.Evidence, error) {
+	return []domain.Evidence{}, nil
+}
+
+type capturingQ5Finalizer struct {
+	mu       sync.Mutex
+	runs     *memoryRuns
+	profiles *memoryProfiles
+	finalRun domain.AnalysisRun
+	profile  analysis.ProfileSkeleton
+	decision *domain.RiskDecision
+	called   bool
+}
+
+func (f *capturingQ5Finalizer) FinalizeQ5(ctx context.Context, run domain.AnalysisRun, profile analysis.ProfileSkeleton, decision *domain.RiskDecision) error {
+	f.mu.Lock()
+	f.finalRun, f.profile, f.decision, f.called = run, profile, decision, true
+	f.mu.Unlock()
+	if err := f.runs.Update(ctx, run); err != nil {
+		return err
+	}
+	return f.profiles.Save(ctx, run.AnalysisRunID, profile)
+}
+
+func (*capturingQ5Finalizer) GetRiskDecisionByAnalysisRun(context.Context, string) (domain.RiskDecision, bool, error) {
+	return domain.RiskDecision{}, false, nil
+}
+
+func TestWorkerRunsQ5AfterFinalRunStatusAndKeepsPartialGateNonAuthoritative(t *testing.T) {
+	runs := newMemoryRuns()
+	finalizer := &capturingQ5Finalizer{runs: runs}
+	q2Scanner := &controlledLiveQ2{outcome: analysis.Q2ScanOutcome{ScannerStatus: analysis.Q2ScannerStatusCompleted, ResultHandle: struct{}{}}}
+	q2Results := &controlledQ2Results{result: analysis.Q2PersistedResult{
+		Evidence:          domain.Evidence{EvidenceID: "evd_q2_q5_partial", Source: "KUBEGUARD"},
+		ScannerStatus:     analysis.Q2ScannerStatusCompleted,
+		CompleteCoverage:  true,
+		MetadataPersisted: true,
+	}}
+	h := newHarnessWithScannersAndRunRepository(t, 1, 4, nil, nil, q2Scanner, q2Results, nil, nil, runs, runs,
+		harnessExtras{q5RuntimeEvidence: emptyQ5RuntimeEvidence{}, q5Finalizer: finalizer})
+	created, err := h.service.Create(context.Background(), analysis.CreateRequest{Ref: testRef()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, _ := h.waitForStatus(t, created.AnalysisRunID, domain.RunStatusPartial)
+	if run.Status != domain.RunStatusPartial {
+		t.Fatalf("Q2-only AnalysisRun status=%s, want PARTIAL", run.Status)
+	}
+	finalizer.mu.Lock()
+	defer finalizer.mu.Unlock()
+	if !finalizer.called || finalizer.finalRun.Status != domain.RunStatusPartial || finalizer.decision != nil {
+		t.Fatalf("Q5 finalized before gate status or minted a decision: called=%v status=%s decision=%+v", finalizer.called, finalizer.finalRun.Status, finalizer.decision)
+	}
+	if finalizer.profile.Q5Risk == nil || !finalizer.profile.Q5Risk.Evaluated || finalizer.profile.Q5Risk.Authoritative || finalizer.profile.Profile.UnifiedRiskLevel != nil || finalizer.profile.Profile.PriorityScore != nil {
+		t.Fatalf("partial Q5 profile contains an authoritative conclusion: %+v", finalizer.profile.Q5Risk)
+	}
+	if !hasQ5Blocker(finalizer.profile.Q5Risk.Blockers, "ANALYSIS_RUN_NOT_SUCCEEDED") || !hasQ5Blocker(finalizer.profile.Q5Risk.Blockers, "STAGE_NOT_SUCCEEDED") {
+		t.Fatalf("partial gate diagnostics missing run/stage blockers: %+v", finalizer.profile.Q5Risk.Blockers)
+	}
+	for _, ref := range run.OutputRefs {
+		if ref.Type == domain.RefTypeRiskDecision {
+			t.Fatalf("partial AnalysisRun references a RiskDecision: %+v", ref)
+		}
+	}
+}
+
+func hasQ5Blocker(blockers []q5risk.GateBlocker, code string) bool {
+	for _, blocker := range blockers {
+		if blocker.Code == code {
+			return true
+		}
+	}
+	return false
 }
 
 // TestWorkerTransitionsPendingToRunning 验证 worker 真正开始时会落库 RUNNING。
@@ -1333,4 +1534,13 @@ func lower(s string) string {
 		}
 	}
 	return string(out)
+}
+
+func hasObjectRef(refs []domain.ObjectRef, refType domain.ObjectRefType, id string) bool {
+	for _, ref := range refs {
+		if ref.Type == refType && ref.ID == id {
+			return true
+		}
+	}
+	return false
 }

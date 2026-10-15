@@ -32,6 +32,15 @@ type SourceMetadata struct {
 	UID             string
 	Generation      int64
 	ResourceVersion string
+	// PodSecurity is a minimal, explicit projection used by Q5 amplification
+	// rules. It never contains the original PodSpec or unrelated metadata.
+	PodSecurity PodSecurityFacts
+}
+
+type PodSecurityFacts struct {
+	ServiceAccountName           string   `json:"service_account_name"`
+	AutomountServiceAccountToken *bool    `json:"automount_service_account_token,omitempty"`
+	PrivilegedContainers         []string `json:"privileged_containers"`
 }
 
 // DeploymentInput combines the existing WorkloadRef with its live client-go
@@ -86,8 +95,31 @@ func (Normalizer) Normalize(input DeploymentInput) (NormalizedManifest, error) {
 			UID:             string(deployment.UID),
 			Generation:      deployment.Generation,
 			ResourceVersion: deployment.ResourceVersion,
+			PodSecurity:     podSecurityFacts(deployment.Spec.Template.Spec),
 		},
 	}, nil
+}
+
+func podSecurityFacts(spec corev1.PodSpec) PodSecurityFacts {
+	facts := PodSecurityFacts{
+		ServiceAccountName:           spec.ServiceAccountName,
+		AutomountServiceAccountToken: cloneBool(spec.AutomountServiceAccountToken),
+		PrivilegedContainers:         []string{},
+	}
+	for _, container := range append(append([]corev1.Container(nil), spec.InitContainers...), spec.Containers...) {
+		if container.SecurityContext != nil && container.SecurityContext.Privileged != nil && *container.SecurityContext.Privileged {
+			facts.PrivilegedContainers = append(facts.PrivilegedContainers, container.Name)
+		}
+	}
+	return facts
+}
+
+func cloneBool(value *bool) *bool {
+	if value == nil {
+		return nil
+	}
+	copy := *value
+	return &copy
 }
 
 type deploymentManifest struct {

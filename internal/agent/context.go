@@ -1,0 +1,900 @@
+package agent
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"sort"
+	"strings"
+	"unicode"
+
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	q4incident "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/incident"
+)
+
+var (
+	secretAssignment = regexp.MustCompile(`(?i)((?:api[_-]?key|authorization|credential|client[_-]?secret|access[_-]?key|secret[_-]?key|token|access[_-]?token|refresh[_-]?token|password|passwd|secret|private[_-]?key)\s*[:=]\s*)[^\s,;]+`)
+	bearerValue      = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
+	jwtValue         = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	openAIKey        = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}\b`)
+	knownCloudKey    = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
+	// Environment variable names can be sensitive even when the value is not
+	// present. Limit this to conventional all-caps names containing an explicit
+	// credential marker; ordinary prose such as "secret" is left intact.
+	sensitiveEnvName    = regexp.MustCompile(`(?i)\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:API[_-]?KEY|ACCESS[_-]?(?:KEY|TOKEN)|AUTH(?:ORIZATION)?|BEARER|TOKEN|PASSWORD|PASSWD|SECRET|PRIVATE[_-]?KEY|KUBECONFIG)(?:_[A-Z0-9]+)*\b|\bKUBECONFIG\b`)
+	absoluteLocalPath   = regexp.MustCompile(`(?i)\b[A-Z]:\\[^\s"'<>|]+|/(?:home|Users|private|secrets|etc|var)/[^\s"'<>|]+`)
+	pemBlock            = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
+	confirmedWords      = regexp.MustCompile(`(?i)\b(?:compromised|breached|exfiltrated|confirmed)\b|(?:已|已经)?(?:证实|确认)(?:入侵|攻陷|读取|窃取|成功)?|已(?:经)?(?:入侵|攻陷|读取|窃取)`)
+	observedWords       = regexp.MustCompile(`(?i)\b(?:observed|witnessed|captured)\b|观察到|已观测|捕获到`)
+	lowRiskWords        = regexp.MustCompile(`(?i)\b(?:risk is low|low risk|risk level\s*[:=]?\s*low)\b|低风险|风险(?:等级)?(?:为|是|：|:)?低`)
+	safeConclusionWords = regexp.MustCompile(`(?i)\b(?:safe|no risk|no security issues)\b|安全结论|判定为安全|(?:未发现|没有|暂无|不存在)(?:任何)?(?:风险|安全问题)|无风险`)
+)
+
+type workloadView = WorkloadIdentity
+
+type basisView struct {
+	WorkloadUID     string `json:"workload_uid"`
+	Generation      int64  `json:"generation"`
+	ResourceVersion string `json:"resource_version"`
+	CollectedAt     string `json:"collected_at"`
+}
+
+type stageView struct {
+	Stage     string `json:"stage"`
+	State     string `json:"state"`
+	Freshness string `json:"freshness,omitempty"`
+	Note      string `json:"note,omitempty"`
+}
+
+type runView struct {
+	AnalysisRunID string      `json:"analysis_run_id"`
+	Status        string      `json:"status"`
+	StartedAt     string      `json:"started_at"`
+	CompletedAt   string      `json:"completed_at,omitempty"`
+	Stages        []stageView `json:"stages"`
+}
+
+type q1FindingView struct {
+	FindingID        string `json:"finding_id"`
+	EvidenceID       string `json:"evidence_id"`
+	CVE              string `json:"cve"`
+	Severity         string `json:"severity"`
+	Package          string `json:"package"`
+	InstalledVersion string `json:"installed_version"`
+	FixedVersion     string `json:"fixed_version,omitempty"`
+	Title            string `json:"title,omitempty"`
+}
+
+type q1ImageView struct {
+	Digest           string `json:"digest,omitempty"`
+	RuntimeConfirmed bool   `json:"runtime_confirmed"`
+	ScanStatus       string `json:"scan_status"`
+	SignatureStatus  string `json:"signature_status"`
+	SignatureReason  string `json:"signature_reason,omitempty"`
+}
+
+type q1View struct {
+	ScanStatus           string          `json:"scan_status"`
+	ScannerVersion       string          `json:"scanner_version,omitempty"`
+	DatabaseVersion      string          `json:"database_version,omitempty"`
+	CompleteCoverage     bool            `json:"complete_coverage"`
+	UnknownSeverityCount int             `json:"unknown_severity_count"`
+	EvidenceID           string          `json:"evidence_id,omitempty"`
+	Diagnostics          []string        `json:"diagnostics,omitempty"`
+	Images               []q1ImageView   `json:"images,omitempty"`
+	Findings             []q1FindingView `json:"findings,omitempty"`
+}
+
+type q2FindingView struct {
+	FindingID  string `json:"finding_id"`
+	EvidenceID string `json:"evidence_id"`
+	RuleID     string `json:"rule_id"`
+	Severity   string `json:"severity"`
+	Message    string `json:"message"`
+	Reason     string `json:"reason,omitempty"`
+	Suggestion string `json:"suggestion,omitempty"`
+	Resource   string `json:"resource"`
+	Namespace  string `json:"namespace,omitempty"`
+	Container  string `json:"container,omitempty"`
+}
+
+type q2View struct {
+	ScannerStatus        string          `json:"scanner_status"`
+	ScannerVersion       string          `json:"scanner_version,omitempty"`
+	CompleteCoverage     bool            `json:"complete_coverage"`
+	FindingCount         int64           `json:"finding_count"`
+	SkippedResourceCount int64           `json:"skipped_resource_count"`
+	EvidenceID           string          `json:"evidence_id,omitempty"`
+	Findings             []q2FindingView `json:"findings,omitempty"`
+	Diagnostics          []string        `json:"diagnostics,omitempty"`
+}
+
+type q3FindingView struct {
+	FindingID      string `json:"finding_id"`
+	EvidenceID     string `json:"evidence_id"`
+	RuleID         string `json:"rule_id"`
+	Severity       string `json:"severity"`
+	Title          string `json:"title"`
+	Message        string `json:"message"`
+	AssertionLevel string `json:"assertion_level"`
+	Permission     string `json:"permission"`
+}
+
+type permissionView struct {
+	APIGroups     []string `json:"api_groups,omitempty"`
+	Resources     []string `json:"resources,omitempty"`
+	Verbs         []string `json:"verbs,omitempty"`
+	ResourceNames []string `json:"resource_names,omitempty"`
+	BindingKind   string   `json:"binding_kind"`
+	Binding       string   `json:"binding"`
+	Role          string   `json:"role"`
+	Namespace     string   `json:"namespace,omitempty"`
+}
+
+type pathView struct {
+	PathID         string   `json:"path_id"`
+	AssertionLevel string   `json:"assertion_level"`
+	Reachability   string   `json:"reachability"`
+	SensitiveRule  string   `json:"sensitive_rule"`
+	Unverified     []string `json:"unverified,omitempty"`
+	EvidenceIDs    []string `json:"evidence_ids,omitempty"`
+}
+
+type networkPortView struct {
+	ServicePort        int32  `json:"service_port"`
+	ServicePortName    string `json:"service_port_name,omitempty"`
+	Protocol           string `json:"protocol"`
+	TargetPort         int32  `json:"target_port,omitempty"`
+	EndpointPort       int32  `json:"endpoint_port,omitempty"`
+	EndpointSliceCount int    `json:"endpoint_slice_count"`
+	Diagnostic         string `json:"diagnostic,omitempty"`
+}
+
+type serviceView struct {
+	ServiceName             string            `json:"service_name"`
+	Namespace               string            `json:"namespace"`
+	Type                    string            `json:"type"`
+	ExposureClass           string            `json:"exposure_class"`
+	ExternalAddressSet      bool              `json:"external_address_set"`
+	SelectorMatchesTemplate bool              `json:"selector_matches_template"`
+	EndpointCount           int               `json:"endpoint_count"`
+	EndpointSlices          []string          `json:"endpoint_slices"`
+	IngressState            string            `json:"ingress_policy_state"`
+	IngressReasons          []string          `json:"ingress_reasons"`
+	Ports                   []networkPortView `json:"ports"`
+}
+
+type networkView struct {
+	CompleteCoverage  bool          `json:"complete_coverage"`
+	EvidenceID        string        `json:"evidence_id,omitempty"`
+	HubbleObserved    bool          `json:"hubble_observed"`
+	CiliumPolicyCount int           `json:"cilium_policy_count"`
+	Diagnostics       []string      `json:"diagnostics,omitempty"`
+	Services          []serviceView `json:"services,omitempty"`
+	PotentialPaths    []pathView    `json:"potential_paths,omitempty"`
+}
+
+type q3View struct {
+	CompleteCoverage         bool             `json:"complete_coverage"`
+	RBACCompleteCoverage     bool             `json:"rbac_complete_coverage"`
+	ServiceAccount           string           `json:"service_account"`
+	EffectivePermissionCount int              `json:"effective_permission_count"`
+	EvidenceID               string           `json:"evidence_id,omitempty"`
+	Diagnostics              []string         `json:"diagnostics,omitempty"`
+	Permissions              []permissionView `json:"effective_permissions,omitempty"`
+	Findings                 []q3FindingView  `json:"findings,omitempty"`
+	Network                  *networkView     `json:"network,omitempty"`
+}
+
+type runtimeSourceView struct {
+	Source               string   `json:"source"`
+	EventCount           int      `json:"event_count"`
+	UnresolvedEventCount int      `json:"unresolved_event_count"`
+	WindowCovered        bool     `json:"window_covered"`
+	AuthenticityVerified bool     `json:"authenticity_verified"`
+	Complete             bool     `json:"complete"`
+	ProvenanceKinds      []string `json:"provenance_kinds,omitempty"`
+	Diagnostics          []string `json:"diagnostics,omitempty"`
+}
+
+type timelineView struct {
+	Source                 string   `json:"source"`
+	EventKey               string   `json:"event_key"`
+	EventType              string   `json:"event_type"`
+	ObservedAt             string   `json:"observed_at"`
+	AttributionResolution  string   `json:"attribution_resolution,omitempty"`
+	AttributionDiagnostics []string `json:"attribution_diagnostics,omitempty"`
+	RuleName               string   `json:"rule_name,omitempty"`
+	Priority               string   `json:"priority,omitempty"`
+	ProcessName            string   `json:"process_name,omitempty"`
+	EvidenceID             string   `json:"evidence_id"`
+}
+
+type incidentView struct {
+	IncidentID              string              `json:"incident_id"`
+	AssertionLevel          string              `json:"assertion_level"`
+	PodUID                  string              `json:"pod_uid,omitempty"`
+	WorkloadVersionRelation string              `json:"workload_version_relation"`
+	SourceCoverage          []runtimeSourceView `json:"source_coverage,omitempty"`
+	Timeline                []timelineView      `json:"timeline,omitempty"`
+	ProvenanceVerified      bool                `json:"provenance_verified"`
+	Diagnostics             []string            `json:"diagnostics,omitempty"`
+}
+
+type q4View struct {
+	CompleteCoverage    bool                `json:"complete_coverage"`
+	AnalysisWindowStart string              `json:"analysis_window_start"`
+	AnalysisWindowEnd   string              `json:"analysis_window_end"`
+	Diagnostics         []string            `json:"diagnostics,omitempty"`
+	SourceCoverage      []runtimeSourceView `json:"source_coverage,omitempty"`
+	Incidents           []incidentView      `json:"incidents,omitempty"`
+}
+
+type q5View struct {
+	Evaluated        bool            `json:"evaluated"`
+	Authoritative    bool            `json:"authoritative"`
+	RiskDecisionID   string          `json:"risk_decision_id,omitempty"`
+	UnifiedRiskLevel string          `json:"unified_risk_level,omitempty"`
+	DecisionState    string          `json:"decision_state,omitempty"`
+	Confidence       string          `json:"confidence,omitempty"`
+	Blockers         []string        `json:"gate_blockers,omitempty"`
+	StageSummaries   []stageRiskView `json:"stage_summaries,omitempty"`
+}
+
+type stageRiskView struct {
+	Stage            string `json:"stage"`
+	Status           string `json:"status"`
+	Freshness        string `json:"freshness"`
+	CompleteCoverage bool   `json:"complete_coverage"`
+	FindingCount     int    `json:"finding_count"`
+	IncidentCount    int    `json:"incident_count,omitempty"`
+}
+
+type safeSnapshot struct {
+	Run          runView           `json:"run"`
+	Workload     workloadView      `json:"workload"`
+	Basis        basisView         `json:"basis"`
+	SourceHealth map[string]string `json:"source_health"`
+	Q1           *q1View           `json:"q1,omitempty"`
+	Q2           *q2View           `json:"q2,omitempty"`
+	Q3           *q3View           `json:"q3,omitempty"`
+	Q4           *q4View           `json:"q4,omitempty"`
+	Q5           *q5View           `json:"q5,omitempty"`
+	citations    map[string]citationFact
+}
+
+type toolScope struct {
+	CapturedAt   string            `json:"captured_at"`
+	SourceHealth map[string]string `json:"source_health"`
+}
+
+type citationFact struct {
+	Kind      string
+	Level     string
+	Authentic bool
+}
+
+func buildSnapshot(run domain.AnalysisRun, profile analysis.ProfileSkeleton) (safeSnapshot, error) {
+	if run.AnalysisRunID == "" || run.AnalysisRunID != profile.AnalysisRunID || run.InputBasis == nil || profile.AnalysisBasis == nil || !run.Status.IsTerminal() {
+		return safeSnapshot{}, errors.New("agent: run identity or basis is unavailable")
+	}
+	basis := *run.InputBasis
+	if run.WorkloadRef.Cluster == "" || run.WorkloadRef.Namespace == "" || run.WorkloadRef.Kind == "" || run.WorkloadRef.Name == "" ||
+		run.WorkloadRef.UID == "" || basis.WorkloadUID == "" || run.WorkloadRef.UID != basis.WorkloadUID || basis.CollectedAt.IsZero() ||
+		basis.WorkloadResourceVersion == "" || profile.AnalysisBasis.WorkloadUID != basis.WorkloadUID ||
+		profile.AnalysisBasis.WorkloadGeneration != basis.WorkloadGeneration ||
+		profile.AnalysisBasis.WorkloadResourceVersion != basis.WorkloadResourceVersion ||
+		!reflect.DeepEqual(*profile.AnalysisBasis, basis) ||
+		!sameWorkloadIdentity(run.WorkloadRef, profile.Profile.WorkloadRef) || profile.Profile.WorkloadRef.UID != run.WorkloadRef.UID || profile.RunStatus != run.Status {
+		return safeSnapshot{}, errors.New("agent: workload identity or analysis basis mismatch")
+	}
+	if profile.Q1Scan != nil && (profile.Q1Scan.AnalysisRunID != run.AnalysisRunID || profile.Q1Scan.WorkloadUID != run.WorkloadRef.UID ||
+		profile.Q1Scan.WorkloadGeneration != basis.WorkloadGeneration || profile.Q1Scan.WorkloadResourceVersion != basis.WorkloadResourceVersion) {
+		return safeSnapshot{}, errors.New("agent: stage result identity mismatch")
+	}
+	if profile.Q2Scan != nil && (profile.Q2Scan.AnalysisRunID != run.AnalysisRunID || profile.Q2Scan.WorkloadUID != run.WorkloadRef.UID ||
+		profile.Q2Scan.WorkloadGeneration != basis.WorkloadGeneration || profile.Q2Scan.WorkloadResourceVersion != basis.WorkloadResourceVersion) {
+		return safeSnapshot{}, errors.New("agent: stage result identity mismatch")
+	}
+	if profile.Q3Scan != nil && (profile.Q3Scan.AnalysisRunID != run.AnalysisRunID || profile.Q3Scan.WorkloadUID != run.WorkloadRef.UID ||
+		profile.Q3Scan.WorkloadGeneration != basis.WorkloadGeneration || profile.Q3Scan.WorkloadResourceVersion != basis.WorkloadResourceVersion) {
+		return safeSnapshot{}, errors.New("agent: stage result identity mismatch")
+	}
+	if profile.Q1Scan != nil {
+		for _, image := range profile.Q1Scan.Images {
+			if image.Digest != "" && !containsString(basis.ImageDigests, image.Digest) {
+				return safeSnapshot{}, errors.New("agent: image identity is outside the AnalysisBasis")
+			}
+		}
+		for _, finding := range profile.Q1Scan.Findings {
+			if finding.ImageDigest != "" && !containsString(basis.ImageDigests, finding.ImageDigest) {
+				return safeSnapshot{}, errors.New("agent: image finding is outside the AnalysisBasis")
+			}
+		}
+	}
+	if q4 := profile.Q4Scan; q4 != nil {
+		if q4.AnalysisRunID != run.AnalysisRunID ||
+			!sameWorkloadIdentity(q4.WorkloadRef, run.WorkloadRef) || q4.WorkloadRef.UID != run.WorkloadRef.UID ||
+			!sameBasis(q4.AnalysisBasis, basis) {
+			return safeSnapshot{}, errors.New("agent: runtime result identity mismatch")
+		}
+		if err := validateQ4References(run, *q4); err != nil {
+			return safeSnapshot{}, err
+		}
+	}
+	if q5 := profile.Q5Risk; q5 != nil {
+		if (q5.Authoritative && q5.Decision == nil) || (q5.Decision == nil && q5.RiskDecisionID != "") {
+			return safeSnapshot{}, errors.New("agent: risk decision identity mismatch")
+		}
+		if q5.Decision != nil && (!q5.Authoritative || q5.RiskDecisionID != q5.Decision.RiskDecisionID ||
+			!run.Status.MayProduceRiskDecision() || q5.Decision.AnalysisRunID != run.AnalysisRunID ||
+			!sameWorkloadIdentity(q5.Decision.WorkloadRef, run.WorkloadRef) || q5.Decision.WorkloadRef.UID != run.WorkloadRef.UID ||
+			!hasOutputRef(run, domain.RefTypeRiskDecision, q5.Decision.RiskDecisionID)) {
+			return safeSnapshot{}, errors.New("agent: risk decision identity mismatch")
+		}
+	}
+
+	s := safeSnapshot{
+		Run:          runView{AnalysisRunID: run.AnalysisRunID, Status: string(run.Status), StartedAt: run.StartedAt.UTC().Format("2006-01-02T15:04:05Z07:00"), Stages: []stageView{}},
+		Workload:     workloadView{Cluster: safeText(run.WorkloadRef.Cluster, 120), Namespace: safeText(run.WorkloadRef.Namespace, 120), Kind: safeText(run.WorkloadRef.Kind, 60), Name: safeText(run.WorkloadRef.Name, 120), UID: run.WorkloadRef.UID},
+		Basis:        basisView{WorkloadUID: basis.WorkloadUID, Generation: basis.WorkloadGeneration, ResourceVersion: basis.WorkloadResourceVersion, CollectedAt: basis.CollectedAt.UTC().Format("2006-01-02T15:04:05Z07:00")},
+		SourceHealth: projectSourceHealth(profile.SourceHealth),
+		citations:    map[string]citationFact{},
+	}
+	s.citations[run.AnalysisRunID] = citationFact{Kind: "ANALYSIS_RUN", Level: "POTENTIAL"}
+	if run.CompletedAt != nil {
+		s.Run.CompletedAt = run.CompletedAt.UTC().Format("2006-01-02T15:04:05Z07:00")
+	}
+	for _, stage := range profile.StageAnalysis {
+		view := stageView{Stage: stage.Stage, State: string(stage.State), Note: safeText(stage.Note, 240)}
+		for _, status := range run.StageStatuses {
+			if string(status.Stage) == stage.Stage {
+				view.Freshness = string(status.Freshness)
+				if view.Note == "" {
+					view.Note = safeText(status.Error, 240)
+				}
+				break
+			}
+		}
+		s.Run.Stages = append(s.Run.Stages, view)
+	}
+	if profile.Q1Scan != nil {
+		s.Q1 = projectQ1(profile.Q1Scan, &s)
+	}
+	if profile.Q2Scan != nil {
+		s.Q2 = projectQ2(profile.Q2Scan, &s)
+	}
+	if profile.Q3Scan != nil {
+		s.Q3 = projectQ3(profile.Q3Scan, &s)
+	}
+	if profile.Q4Scan != nil {
+		s.Q4 = projectQ4(profile.Q4Scan, &s)
+	}
+	if profile.Q5Risk != nil {
+		s.Q5 = projectQ5(profile.Q5Risk)
+	}
+	return s, nil
+}
+
+func sameWorkloadIdentity(a, b domain.WorkloadRef) bool {
+	return a.Cluster == b.Cluster && a.Namespace == b.Namespace && a.Kind == b.Kind && a.Name == b.Name
+}
+
+func sameBasis(a, b domain.AnalysisBasis) bool {
+	return a.WorkloadUID == b.WorkloadUID && a.WorkloadGeneration == b.WorkloadGeneration &&
+		a.WorkloadResourceVersion == b.WorkloadResourceVersion && a.CollectedAt.Equal(b.CollectedAt)
+}
+
+// validateQ4References prevents a profile containing a cross-run or
+// cross-workload incident from expanding the Agent's citation scope. Each
+// incident's EvidenceRefs must be exactly the set represented by its timeline.
+func validateQ4References(run domain.AnalysisRun, result q4incident.Analysis) error {
+	seenIncidents := make(map[string]struct{}, len(result.Incidents))
+	for _, record := range result.Incidents {
+		incident := record.Incident
+		if !strings.HasPrefix(incident.IncidentID, domain.PrefixIncident) || len(incident.IncidentID) > 128 || incident.AnalysisRunID != run.AnalysisRunID ||
+			!sameWorkloadIdentity(incident.WorkloadRef, run.WorkloadRef) || incident.WorkloadRef.UID == "" || incident.WorkloadRef.UID != run.WorkloadRef.UID ||
+			!hasOutputRef(run, domain.RefTypeRuntimeIncident, incident.IncidentID) {
+			return errors.New("agent: runtime incident reference is outside the authorized run")
+		}
+		if _, exists := seenIncidents[incident.IncidentID]; exists {
+			return errors.New("agent: duplicate runtime incident reference")
+		}
+		seenIncidents[incident.IncidentID] = struct{}{}
+		if record.PodUID == "" || len(record.Timeline) == 0 || len(record.Provenance) == 0 {
+			return errors.New("agent: runtime incident attribution is incomplete")
+		}
+
+		provenanceSources := make(map[string]struct{}, len(record.Provenance))
+		for _, provenance := range record.Provenance {
+			if provenance.Source != "" {
+				provenanceSources[provenance.Source] = struct{}{}
+			}
+		}
+		timelineEvidence := make(map[string]struct{}, len(record.Timeline))
+		eventKeys := make(map[string]struct{}, len(record.Timeline))
+		for _, entry := range record.Timeline {
+			if !strings.HasPrefix(entry.EvidenceID, domain.PrefixEvidence) || len(entry.EvidenceID) > 128 || entry.Source == "" || len(entry.EventKey) != 64 || entry.ObservedAt.IsZero() ||
+				!hasOutputRef(run, domain.RefTypeEvidence, entry.EvidenceID) {
+				return errors.New("agent: runtime timeline evidence is outside the authorized run")
+			}
+			if _, err := hex.DecodeString(entry.EventKey); err != nil {
+				return errors.New("agent: runtime timeline event key is invalid")
+			}
+			if _, ok := provenanceSources[entry.Source]; !ok {
+				return errors.New("agent: runtime timeline source has no matching provenance")
+			}
+			eventKey := entry.Source + "\x00" + entry.EventKey
+			if _, exists := eventKeys[eventKey]; exists {
+				return errors.New("agent: duplicate runtime timeline event")
+			}
+			eventKeys[eventKey] = struct{}{}
+			if _, exists := timelineEvidence[entry.EvidenceID]; exists {
+				return errors.New("agent: duplicate runtime timeline evidence")
+			}
+			timelineEvidence[entry.EvidenceID] = struct{}{}
+		}
+		incidentEvidence := make(map[string]struct{}, len(incident.EvidenceRefs))
+		for _, ref := range incident.EvidenceRefs {
+			if !strings.HasPrefix(ref.EvidenceID, domain.PrefixEvidence) || len(ref.EvidenceID) > 128 || !hasOutputRef(run, domain.RefTypeEvidence, ref.EvidenceID) {
+				return errors.New("agent: runtime incident evidence is outside the authorized run")
+			}
+			if _, exists := incidentEvidence[ref.EvidenceID]; exists {
+				return errors.New("agent: duplicate runtime incident evidence reference")
+			}
+			incidentEvidence[ref.EvidenceID] = struct{}{}
+		}
+		if len(incidentEvidence) != len(timelineEvidence) {
+			return errors.New("agent: runtime incident evidence does not match its timeline")
+		}
+		for evidenceID := range timelineEvidence {
+			if _, ok := incidentEvidence[evidenceID]; !ok {
+				return errors.New("agent: runtime incident evidence does not match its timeline")
+			}
+		}
+	}
+	return nil
+}
+
+func hasOutputRef(run domain.AnalysisRun, kind domain.ObjectRefType, id string) bool {
+	for _, ref := range run.OutputRefs {
+		if ref.Type == kind && ref.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
+func projectSourceHealth(sourceHealth map[string]domain.SourceHealthState) map[string]string {
+	keys := make([]string, 0, len(sourceHealth))
+	for key := range sourceHealth {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make(map[string]string, len(keys))
+	for _, key := range keys {
+		name := safeText(key, 80)
+		if name == "" {
+			continue
+		}
+		state := sourceHealth[key]
+		if !state.IsValid() {
+			state = domain.SourceHealthUnknown
+		}
+		out[name] = string(state)
+	}
+	return out
+}
+
+func (s safeSnapshot) toolScope() toolScope {
+	return toolScope{CapturedAt: s.Basis.CollectedAt, SourceHealth: s.SourceHealth}
+}
+
+func (s safeSnapshot) stageSummary(name string) stageView {
+	for _, stage := range s.Run.Stages {
+		if stage.Stage == name {
+			return stage
+		}
+	}
+	return stageView{Stage: name, State: "NOT_ANALYZED", Freshness: string(domain.FreshnessUnknown)}
+}
+
+func projectQ1(in *analysis.Q1ScanProfile, s *safeSnapshot) *q1View {
+	out := &q1View{ScanStatus: safeText(in.ScanStatus, 40), ScannerVersion: safeText(in.ScannerVersion, 80), DatabaseVersion: safeText(in.DatabaseVersion, 80), CompleteCoverage: in.CompleteCoverage, UnknownSeverityCount: in.UnknownSeverityCount, EvidenceID: in.EvidenceID, Diagnostics: safeStrings(q1DiagnosticTexts(in.Diagnostics), 32, 240), Images: []q1ImageView{}, Findings: []q1FindingView{}}
+	addEvidence(s, in.EvidenceID, "POTENTIAL", false)
+	for _, image := range in.Images[:boundedLen(len(in.Images), 24)] {
+		out.Images = append(out.Images, q1ImageView{Digest: safeText(image.Digest, 100), RuntimeConfirmed: image.RuntimeConfirmed, ScanStatus: safeText(image.ScanStatus, 40), SignatureStatus: safeText(image.SignatureStatus, 40), SignatureReason: safeText(image.SignatureReason, 160)})
+	}
+	for _, f := range in.Findings[:boundedLen(len(in.Findings), 100)] {
+		out.Findings = append(out.Findings, q1FindingView{FindingID: f.FindingID, EvidenceID: f.EvidenceID, CVE: safeText(f.CVE, 80), Severity: string(f.Severity), Package: safeText(f.Package, 160), InstalledVersion: safeText(f.InstalledVersion, 100), FixedVersion: safeText(f.FixedVersion, 100), Title: safeText(f.Title, 300)})
+		addFinding(s, f.FindingID, "POTENTIAL")
+		addEvidence(s, f.EvidenceID, "POTENTIAL", false)
+	}
+	return out
+}
+
+func projectQ2(in *analysis.Q2ScanProfile, s *safeSnapshot) *q2View {
+	out := &q2View{ScannerStatus: safeText(in.ScannerStatus, 40), ScannerVersion: safeText(in.ScannerVersion, 80), CompleteCoverage: in.CompleteCoverage, FindingCount: in.FindingCount, SkippedResourceCount: in.SkippedResourceCount, EvidenceID: in.EvidenceID, Diagnostics: safeStrings(q2DiagnosticTexts(in.Diagnostics), 32, 240), Findings: []q2FindingView{}}
+	addEvidence(s, in.EvidenceID, "POTENTIAL", false)
+	for _, f := range in.Findings[:boundedLen(len(in.Findings), 100)] {
+		container := ""
+		if f.Container != nil {
+			container = safeText(f.Container.Type+"/"+f.Container.Name, 160)
+		}
+		out.Findings = append(out.Findings, q2FindingView{FindingID: f.FindingID, EvidenceID: f.EvidenceID, RuleID: safeText(f.RuleID, 120), Severity: string(f.Severity), Message: safeText(f.Message, 800), Reason: safeText(f.Reason, 500), Suggestion: safeText(f.Suggestion, 500), Resource: safeText(f.ResourceKind+"/"+f.ResourceName, 200), Namespace: safeText(f.Namespace, 120), Container: container})
+		addFinding(s, f.FindingID, "POTENTIAL")
+		addEvidence(s, f.EvidenceID, "POTENTIAL", false)
+	}
+	return out
+}
+
+func projectQ3(in *analysis.Q3ScanProfile, s *safeSnapshot) *q3View {
+	out := &q3View{CompleteCoverage: in.CompleteCoverage, RBACCompleteCoverage: in.RBACCompleteCoverage, ServiceAccount: safeText(in.ServiceAccountNamespace+"/"+in.ServiceAccountName, 200), EffectivePermissionCount: in.EffectivePermissionCount, EvidenceID: in.EvidenceID, Diagnostics: safeStrings(in.Diagnostics, 48, 240), Permissions: []permissionView{}, Findings: []q3FindingView{}}
+	addEvidence(s, in.EvidenceID, "POTENTIAL", false)
+	for _, p := range in.Permissions[:boundedLen(len(in.Permissions), 100)] {
+		out.Permissions = append(out.Permissions, permissionView{APIGroups: safeStrings(p.APIGroups, 32, 120), Resources: safeStrings(p.Resources, 32, 120), Verbs: safeStrings(p.Verbs, 32, 80), ResourceNames: safeStrings(p.ResourceNames, 32, 120), BindingKind: safeText(p.BindingKind, 80), Binding: safeText(p.Binding, 160), Role: safeText(p.Role, 160), Namespace: safeText(p.Namespace, 120)})
+	}
+	for _, f := range in.Findings[:boundedLen(len(in.Findings), 100)] {
+		permission, _ := json.Marshal(permissionView{APIGroups: safeStrings(f.Permission.APIGroups, 20, 100), Resources: safeStrings(f.Permission.Resources, 20, 100), Verbs: safeStrings(f.Permission.Verbs, 20, 80), BindingKind: safeText(f.Permission.BindingKind, 80), Binding: safeText(f.Permission.Binding, 160), Role: safeText(f.Permission.Role, 160), Namespace: safeText(f.Permission.Namespace, 120)})
+		out.Findings = append(out.Findings, q3FindingView{FindingID: f.FindingID, EvidenceID: f.EvidenceID, RuleID: safeText(f.RuleID, 120), Severity: string(f.Severity), Title: safeText(f.Title, 300), Message: safeText(f.Message, 800), AssertionLevel: string(f.AssertionLevel), Permission: string(permission)})
+		addFinding(s, f.FindingID, string(f.AssertionLevel))
+		addEvidence(s, f.EvidenceID, string(f.AssertionLevel), false)
+	}
+	if in.Network != nil {
+		n := in.Network
+		view := &networkView{CompleteCoverage: n.CompleteCoverage, EvidenceID: n.EvidenceID, HubbleObserved: n.HubbleObserved, CiliumPolicyCount: n.CiliumPolicyCount, Diagnostics: safeStrings(n.Diagnostics, 48, 240), Services: []serviceView{}, PotentialPaths: []pathView{}}
+		for _, service := range n.Services[:boundedLen(len(n.Services), 100)] {
+			serviceView := serviceView{ServiceName: safeText(service.ServiceName, 160), Namespace: safeText(service.Namespace, 120), Type: safeText(service.Type, 40), ExposureClass: safeText(service.ExposureClass, 60), ExternalAddressSet: service.ExternalAddressSet, SelectorMatchesTemplate: service.SelectorMatchesTemplate, EndpointCount: service.EndpointCount, EndpointSlices: safeStrings(service.EndpointSlices, 20, 160), IngressState: safeText(service.IngressState, 60), IngressReasons: safeStrings(service.IngressReasons, 24, 240), Ports: []networkPortView{}}
+			for _, port := range service.Ports[:boundedLen(len(service.Ports), 32)] {
+				serviceView.Ports = append(serviceView.Ports, networkPortView{ServicePort: port.ServicePort, ServicePortName: safeText(port.ServicePortName, 80), Protocol: safeText(port.Protocol, 20), TargetPort: port.TargetPort, EndpointPort: port.EndpointPort, EndpointSliceCount: port.EndpointSliceCount, Diagnostic: safeText(port.Diagnostic, 200)})
+			}
+			view.Services = append(view.Services, serviceView)
+		}
+		for _, p := range n.PotentialPaths[:boundedLen(len(n.PotentialPaths), 50)] {
+			view.PotentialPaths = append(view.PotentialPaths, pathView{PathID: p.PathID, AssertionLevel: safeText(p.AssertionLevel, 40), Reachability: safeText(p.Reachability, 40), SensitiveRule: safeText(p.SensitiveRule, 160), Unverified: safeStrings(p.Unverified, 32, 240), EvidenceIDs: append([]string(nil), p.EvidenceIDs...)})
+			addPath(s, p.PathID)
+			for _, evidenceID := range p.EvidenceIDs {
+				addEvidence(s, evidenceID, safeText(p.AssertionLevel, 40), false)
+			}
+		}
+		addEvidence(s, n.EvidenceID, "POTENTIAL", false)
+		out.Network = view
+	}
+	return out
+}
+
+func projectQ4(in *q4incident.Analysis, s *safeSnapshot) *q4View {
+	out := &q4View{CompleteCoverage: in.CompleteCoverage, AnalysisWindowStart: in.AnalysisWindow.Start.UTC().Format("2006-01-02T15:04:05Z07:00"), AnalysisWindowEnd: in.AnalysisWindow.End.UTC().Format("2006-01-02T15:04:05Z07:00"), Diagnostics: safeStrings(in.Diagnostics, 64, 180), SourceCoverage: []runtimeSourceView{}, Incidents: []incidentView{}}
+	for _, coverage := range in.SourceCoverage[:boundedLen(len(in.SourceCoverage), 20)] {
+		out.SourceCoverage = append(out.SourceCoverage, runtimeSourceView{Source: safeText(coverage.Source, 40), EventCount: coverage.EventCount, UnresolvedEventCount: coverage.UnresolvedEventCount, WindowCovered: coverage.WindowCovered, AuthenticityVerified: coverage.AuthenticityVerified, Complete: coverage.Complete, ProvenanceKinds: safeStrings(coverage.ProvenanceKinds, 10, 60), Diagnostics: safeStrings(coverage.Diagnostics, 32, 180)})
+	}
+	for _, record := range in.Incidents[:boundedLen(len(in.Incidents), 100)] {
+		authentic := len(record.Provenance) > 0
+		for _, provenance := range record.Provenance {
+			authentic = authentic && provenance.Authentic
+		}
+		iv := incidentView{IncidentID: record.Incident.IncidentID, AssertionLevel: string(record.AssertionLevel), PodUID: record.PodUID, WorkloadVersionRelation: safeText(record.WorkloadVersionRelation, 100), ProvenanceVerified: authentic, Diagnostics: safeStrings(record.Diagnostics, 32, 180), SourceCoverage: []runtimeSourceView{}, Timeline: []timelineView{}}
+		for _, coverage := range record.SourceCoverage[:boundedLen(len(record.SourceCoverage), 20)] {
+			iv.SourceCoverage = append(iv.SourceCoverage, runtimeSourceView{Source: safeText(coverage.Source, 40), EventCount: coverage.EventCount, UnresolvedEventCount: coverage.UnresolvedEventCount, WindowCovered: coverage.WindowCovered, AuthenticityVerified: coverage.AuthenticityVerified, Complete: coverage.Complete, ProvenanceKinds: safeStrings(coverage.ProvenanceKinds, 10, 60), Diagnostics: safeStrings(coverage.Diagnostics, 24, 180)})
+		}
+		for _, entry := range record.Timeline[:boundedLen(len(record.Timeline), 100)] {
+			iv.Timeline = append(iv.Timeline, timelineView{Source: safeText(entry.Source, 40), EventKey: entry.EventKey, EventType: safeText(entry.EventType, 60), ObservedAt: entry.ObservedAt.UTC().Format("2006-01-02T15:04:05Z07:00"), AttributionResolution: safeText(entry.AttributionResolution, 60), AttributionDiagnostics: safeStrings(entry.AttributionDiagnostics, 16, 120), RuleName: safeText(entry.RuleName, 160), Priority: safeText(entry.Priority, 40), ProcessName: safeText(filepath.Base(entry.Process.Binary), 80), EvidenceID: entry.EvidenceID})
+			addEvidence(s, entry.EvidenceID, string(record.AssertionLevel), authentic)
+		}
+		out.Incidents = append(out.Incidents, iv)
+		addIncident(s, record.Incident.IncidentID, string(record.AssertionLevel), authentic)
+		for _, ref := range record.Incident.EvidenceRefs {
+			addEvidence(s, ref.EvidenceID, string(record.AssertionLevel), authentic)
+		}
+	}
+	return out
+}
+
+func projectQ5(in *analysis.Q5RiskProfile) *q5View {
+	out := &q5View{Evaluated: in.Evaluated, Authoritative: in.Authoritative, RiskDecisionID: in.RiskDecisionID, Blockers: []string{}, StageSummaries: []stageRiskView{}}
+	for _, blocker := range in.Blockers {
+		out.Blockers = append(out.Blockers, safeText(blocker.Code+": "+blocker.Detail, 300))
+	}
+	for _, stage := range in.StageSummaries {
+		out.StageSummaries = append(out.StageSummaries, stageRiskView{Stage: stage.Stage, Status: string(stage.Status), Freshness: string(stage.Freshness), CompleteCoverage: stage.CompleteCoverage, FindingCount: stage.FindingCount, IncidentCount: stage.IncidentCount})
+	}
+	if in.Authoritative && in.Decision != nil {
+		out.UnifiedRiskLevel = string(in.Decision.UnifiedRiskLevel)
+		out.DecisionState = string(in.Decision.DecisionState)
+		out.Confidence = string(in.Decision.Confidence)
+	}
+	return out
+}
+
+func addEvidence(s *safeSnapshot, id, level string, authentic bool) {
+	if id != "" {
+		s.citations[id] = citationFact{Kind: "EVIDENCE", Level: level, Authentic: authentic}
+	}
+}
+func addFinding(s *safeSnapshot, id, level string) {
+	if id != "" {
+		s.citations[id] = citationFact{Kind: "FINDING", Level: level}
+	}
+}
+func addIncident(s *safeSnapshot, id, level string, authentic bool) {
+	if id != "" {
+		s.citations[id] = citationFact{Kind: "INCIDENT", Level: level, Authentic: authentic}
+	}
+}
+func addPath(s *safeSnapshot, id string) {
+	if id != "" {
+		s.citations[id] = citationFact{Kind: "PATH", Level: "POTENTIAL"}
+	}
+}
+
+func safeText(value string, max int) string {
+	value = strings.TrimSpace(value)
+	value = secretAssignment.ReplaceAllString(value, "$1[REDACTED]")
+	value = bearerValue.ReplaceAllString(value, "$1[REDACTED]")
+	value = jwtValue.ReplaceAllString(value, "[REDACTED]")
+	value = openAIKey.ReplaceAllString(value, "[REDACTED]")
+	value = knownCloudKey.ReplaceAllString(value, "[REDACTED]")
+	value = sensitiveEnvName.ReplaceAllString(value, "[REDACTED_ENV]")
+	value = absoluteLocalPath.ReplaceAllString(value, "[REDACTED_PATH]")
+	value = pemBlock.ReplaceAllString(value, "[REDACTED PRIVATE KEY]")
+	var b strings.Builder
+	for _, r := range value {
+		if r == '\n' || r == '\t' || !unicode.IsControl(r) {
+			b.WriteRune(r)
+		}
+	}
+	value = strings.TrimSpace(b.String())
+	if max < 0 {
+		max = 0
+	}
+	runes := []rune(value)
+	if len(runes) > max {
+		value = string(runes[:max])
+	}
+	return value
+}
+
+func hasSensitiveText(value string) bool {
+	return safeText(value, len(value)+1) != value || knownCloudKey.MatchString(value) || absoluteLocalPath.MatchString(value)
+}
+func safeStrings(values []string, maxCount, maxLen int) []string {
+	if len(values) > maxCount {
+		values = values[:maxCount]
+	}
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		out = append(out, safeText(value, maxLen))
+	}
+	return out
+}
+func boundedLen(length int, max int) int {
+	if length > max {
+		return max
+	}
+	return length
+}
+
+func (s safeSnapshot) fingerprint(task Task) (string, error) {
+	copy := s
+	copy.citations = nil
+	doc, err := json.Marshal(struct {
+		Task     Task         `json:"task"`
+		Snapshot safeSnapshot `json:"snapshot"`
+	}{task, copy})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(doc)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func (s safeSnapshot) toolData(name string, args []byte) (any, error) {
+	switch name {
+	case "get_analysis_run_summary":
+		if !emptyObject(args) {
+			return nil, errors.New("invalid tool arguments")
+		}
+		return struct {
+			Run      runView      `json:"run"`
+			Workload workloadView `json:"workload"`
+			Basis    basisView    `json:"basis"`
+			Scope    toolScope    `json:"scope"`
+		}{s.Run, s.Workload, s.Basis, s.toolScope()}, nil
+	case "get_workload_security_profile":
+		if !emptyObject(args) {
+			return nil, errors.New("invalid tool arguments")
+		}
+		return struct {
+			Workload   workloadView        `json:"workload"`
+			Stages     []stageView         `json:"stages"`
+			Scope      toolScope           `json:"scope"`
+			Q1         *q1View             `json:"q1,omitempty"`
+			Q2         *q2View             `json:"q2,omitempty"`
+			Q3         *q3View             `json:"q3,omitempty"`
+			Q4Coverage []runtimeSourceView `json:"q4_coverage,omitempty"`
+		}{s.Workload, s.Run.Stages, s.toolScope(), s.Q1, s.Q2, s.Q3, func() []runtimeSourceView {
+			if s.Q4 == nil {
+				return nil
+			}
+			return s.Q4.SourceCoverage
+		}()}, nil
+	case "get_stage_findings":
+		var request struct {
+			Stage string `json:"stage"`
+		}
+		if err := decodeStrict(args, &request); err != nil {
+			return nil, errors.New("invalid tool arguments")
+		}
+		switch request.Stage {
+		case "Q1":
+			if s.Q1 == nil {
+				return map[string]any{"stage": "Q1", "state": "NOT_ANALYZED", "stage_analysis": s.stageSummary("Q1"), "scope": s.toolScope()}, nil
+			}
+			return map[string]any{"stage": "Q1", "stage_analysis": s.stageSummary("Q1"), "findings": s.Q1.Findings, "complete_coverage": s.Q1.CompleteCoverage, "diagnostics": s.Q1.Diagnostics, "scope": s.toolScope()}, nil
+		case "Q2":
+			if s.Q2 == nil {
+				return map[string]any{"stage": "Q2", "state": "NOT_ANALYZED", "stage_analysis": s.stageSummary("Q2"), "scope": s.toolScope()}, nil
+			}
+			return map[string]any{"stage": "Q2", "stage_analysis": s.stageSummary("Q2"), "findings": s.Q2.Findings, "complete_coverage": s.Q2.CompleteCoverage, "diagnostics": s.Q2.Diagnostics, "scope": s.toolScope()}, nil
+		case "Q3":
+			if s.Q3 == nil {
+				return map[string]any{"stage": "Q3", "state": "NOT_ANALYZED", "stage_analysis": s.stageSummary("Q3"), "scope": s.toolScope()}, nil
+			}
+			return map[string]any{"stage": "Q3", "stage_analysis": s.stageSummary("Q3"), "findings": s.Q3.Findings, "complete_coverage": s.Q3.CompleteCoverage, "diagnostics": s.Q3.Diagnostics, "scope": s.toolScope()}, nil
+		default:
+			return nil, errors.New("unsupported stage")
+		}
+	case "get_runtime_incidents":
+		if !emptyObject(args) {
+			return nil, errors.New("invalid tool arguments")
+		}
+		if s.Q4 == nil {
+			return struct {
+				State string    `json:"state"`
+				Scope toolScope `json:"scope"`
+			}{"NOT_ANALYZED", s.toolScope()}, nil
+		}
+		return struct {
+			AnalysisWindowStart string              `json:"analysis_window_start"`
+			AnalysisWindowEnd   string              `json:"analysis_window_end"`
+			CompleteCoverage    bool                `json:"complete_coverage"`
+			SourceCoverage      []runtimeSourceView `json:"source_coverage"`
+			Diagnostics         []string            `json:"diagnostics"`
+			Incidents           []incidentView      `json:"incidents"`
+			Scope               toolScope           `json:"scope"`
+		}{s.Q4.AnalysisWindowStart, s.Q4.AnalysisWindowEnd, s.Q4.CompleteCoverage, s.Q4.SourceCoverage, s.Q4.Diagnostics, s.Q4.Incidents, s.toolScope()}, nil
+	case "get_risk_decision_or_gate_diagnostics":
+		if !emptyObject(args) {
+			return nil, errors.New("invalid tool arguments")
+		}
+		if s.Q5 == nil {
+			return struct {
+				State         string    `json:"state"`
+				Authoritative bool      `json:"authoritative"`
+				Scope         toolScope `json:"scope"`
+			}{"NOT_ANALYZED", false, s.toolScope()}, nil
+		}
+		return struct {
+			RiskDecisionOrGate *q5View   `json:"risk_decision_or_gate"`
+			Scope              toolScope `json:"scope"`
+		}{s.Q5, s.toolScope()}, nil
+	default:
+		return nil, errors.New("unknown tool")
+	}
+}
+
+func emptyObject(raw []byte) bool {
+	var value map[string]json.RawMessage
+	return json.Unmarshal(raw, &value) == nil && len(value) == 0
+}
+
+func decodeStrict(raw []byte, target any) error {
+	if err := rejectDuplicateJSONKeys(raw); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(target); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("trailing JSON")
+	}
+	return nil
+}
+
+func rejectDuplicateJSONKeys(raw []byte) error {
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.UseNumber()
+	if err := scanJSONValue(decoder, 0); err != nil {
+		return err
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("trailing JSON")
+	}
+	return nil
+}
+
+func scanJSONValue(decoder *json.Decoder, depth int) error {
+	if depth > 32 {
+		return errors.New("JSON nesting limit exceeded")
+	}
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	delimiter, composite := token.(json.Delim)
+	if !composite {
+		return nil
+	}
+	switch delimiter {
+	case '{':
+		seen := make(map[string]struct{})
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return errors.New("invalid object key")
+			}
+			if _, exists := seen[key]; exists {
+				return errors.New("duplicate object key")
+			}
+			seen[key] = struct{}{}
+			if err := scanJSONValue(decoder, depth+1); err != nil {
+				return err
+			}
+		}
+		end, err := decoder.Token()
+		if err != nil || end != json.Delim('}') {
+			return errors.New("invalid object")
+		}
+	case '[':
+		for decoder.More() {
+			if err := scanJSONValue(decoder, depth+1); err != nil {
+				return err
+			}
+		}
+		end, err := decoder.Token()
+		if err != nil || end != json.Delim(']') {
+			return errors.New("invalid array")
+		}
+	default:
+		return errors.New("invalid JSON delimiter")
+	}
+	return nil
+}
+
+func q1DiagnosticTexts(in []analysis.Q1Diagnostic) []string {
+	out := make([]string, 0, len(in))
+	for _, d := range in {
+		out = append(out, d.Code+": "+d.Message)
+	}
+	return out
+}
+func q2DiagnosticTexts(in []analysis.Q2ProfileDiagnostic) []string {
+	out := make([]string, 0, len(in))
+	for _, d := range in {
+		out = append(out, d.Code+": "+d.Message)
+	}
+	return out
+}

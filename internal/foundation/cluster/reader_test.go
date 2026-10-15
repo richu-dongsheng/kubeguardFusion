@@ -424,6 +424,33 @@ func TestNotFoundIsClassified(t *testing.T) {
 	}
 }
 
+func TestUnauthorizedForbiddenAndTimeoutRemainDistinct(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want error
+	}{
+		{name: "unauthorized", err: apierrors.NewUnauthorized("sensitive authentication detail"), want: cluster.ErrUnauthorized},
+		{name: "forbidden", err: apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "pod", errors.New("sensitive policy detail")), want: cluster.ErrForbidden},
+		{name: "deadline", err: context.DeadlineExceeded, want: cluster.ErrTimeout},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reader, clientset := newReader(t)
+			clientset.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, tc.err
+			})
+			_, err := reader.ListPods(context.Background(), cluster.ListOptions{Namespace: "payments"})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("error = %v, want %v", err, tc.want)
+			}
+			if strings.Contains(err.Error(), "sensitive") {
+				t.Fatalf("classified error leaked API detail: %v", err)
+			}
+		})
+	}
+}
+
 // TestUnreachableIsClassifiedWithoutLeakingAddresses verifies a transport failure
 // is classified as unreachable and never exposes the API server address.
 func TestUnreachableIsClassifiedWithoutLeakingAddresses(t *testing.T) {
@@ -518,7 +545,9 @@ func TestSentinelErrorsAreDistinct(t *testing.T) {
 		"ErrNotConfigured": cluster.ErrNotConfigured,
 		"ErrUnreachable":   cluster.ErrUnreachable,
 		"ErrNotFound":      cluster.ErrNotFound,
+		"ErrUnauthorized":  cluster.ErrUnauthorized,
 		"ErrForbidden":     cluster.ErrForbidden,
+		"ErrTimeout":       cluster.ErrTimeout,
 	}
 
 	seen := map[string]string{}

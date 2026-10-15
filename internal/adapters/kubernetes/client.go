@@ -365,7 +365,12 @@ func (r *Reader) ListServiceAccounts(ctx context.Context, namespace string) ([]c
 	}
 	out := make([]cluster.ServiceAccountSnapshot, 0, len(list.Items))
 	for _, x := range list.Items {
-		out = append(out, cluster.ServiceAccountSnapshot{Name: x.Name, Namespace: x.Namespace, UID: string(x.UID), ResourceVersion: x.ResourceVersion})
+		var automount *bool
+		if x.AutomountServiceAccountToken != nil {
+			value := *x.AutomountServiceAccountToken
+			automount = &value
+		}
+		out = append(out, cluster.ServiceAccountSnapshot{Name: x.Name, Namespace: x.Namespace, UID: string(x.UID), ResourceVersion: x.ResourceVersion, AutomountServiceAccountToken: automount})
 	}
 	return out, nil
 }
@@ -532,13 +537,21 @@ func classifyError(err error) error {
 		return nil
 	}
 	switch {
-	case apierrors.IsForbidden(err), apierrors.IsUnauthorized(err), mentionsAny(err, "forbidden", "unauthorized", "cannot list resource", "cannot get resource"):
+	case errors.Is(err, context.Canceled):
+		return context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%w: the Kubernetes API request exceeded its deadline", cluster.ErrTimeout)
+	case apierrors.IsUnauthorized(err), mentionsAny(err, "unauthorized", "authentication failed", "authentication required"):
+		return fmt.Errorf("%w: the read identity was rejected", cluster.ErrUnauthorized)
+	case apierrors.IsForbidden(err), mentionsAny(err, "forbidden", "cannot list resource", "cannot get resource"):
 		return fmt.Errorf("%w: the read credential lacks the required permission", cluster.ErrForbidden)
 	case apierrors.IsNotFound(err), mentionsAny(err, "not found"):
 		return fmt.Errorf("%w: object does not exist", cluster.ErrNotFound)
 	case apierrors.IsTimeout(err), apierrors.IsServerTimeout(err), apierrors.IsTooManyRequests(err),
-		mentionsAny(err, "timeout", "timed out", "deadline exceeded", "connection refused", "no such host"):
-		return fmt.Errorf("%w: the API server did not respond in time", cluster.ErrUnreachable)
+		mentionsAny(err, "timeout", "timed out", "deadline exceeded"):
+		return fmt.Errorf("%w: the Kubernetes API request exceeded its deadline", cluster.ErrTimeout)
+	case mentionsAny(err, "connection refused", "no such host"):
+		return fmt.Errorf("%w: the API server could not be reached", cluster.ErrUnreachable)
 	default:
 		return fmt.Errorf("%w: request to the Kubernetes API failed", cluster.ErrUnreachable)
 	}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	q4runtime "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/runtime"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage/sqlite"
 )
@@ -118,7 +119,24 @@ func TestMigrationUpgradeFromV3PreservesExistingData(t *testing.T) {
 	if _, err := store.DB().ExecContext(ctx, `DROP INDEX IF EXISTS idx_q3_network_analysis_run`); err != nil {
 		t.Fatalf("remove v7 index from test database: %v", err)
 	}
-	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version IN (4, 5, 6, 7)`); err != nil {
+	for _, table := range []string{"risk_decisions", "q4_incident_events", "q4_incident_analysis_links", "q4_incident_analyses", "q4_runtime_incidents", "q4_runtime_attribution_attempts"} {
+		if _, err := store.DB().ExecContext(ctx, `DROP TABLE IF EXISTS `+table); err != nil {
+			t.Fatalf("drop %s for v3 fixture: %v", table, err)
+		}
+	}
+	if _, err := store.DB().ExecContext(ctx, `DROP TABLE IF EXISTS q4_runtime_import_events`); err != nil {
+		t.Fatalf("drop Q4 import links for v3 fixture: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DROP TABLE IF EXISTS q4_runtime_events`); err != nil {
+		t.Fatalf("drop Q4 events for v3 fixture: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DROP TABLE IF EXISTS q4_runtime_imports`); err != nil {
+		t.Fatalf("drop Q4 imports for v3 fixture: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DROP TABLE IF EXISTS agent_runs`); err != nil {
+		t.Fatalf("drop Agent table for v3 fixture: %v", err)
+	}
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version IN (4, 5, 6, 7, 8, 9, 10, 11, 12)`); err != nil {
 		t.Fatalf("remove v4-v7 markers from test database: %v", err)
 	}
 	if err := store.Migrate(ctx); err != nil {
@@ -135,8 +153,12 @@ func TestMigrationUpgradeFromV3PreservesExistingData(t *testing.T) {
 	if err := store.DB().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("read migration version: %v", err)
 	}
-	if version != 7 {
-		t.Fatalf("schema migration version = %d, want 7", version)
+	if version != 12 {
+		t.Fatalf("schema migration version = %d, want 12", version)
+	}
+	var agentTable int
+	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='agent_runs'`).Scan(&agentTable); err != nil || agentTable != 1 {
+		t.Fatalf("read-only Agent audit migration missing: count=%d err=%v", agentTable, err)
 	}
 	var unique int
 	if err := store.DB().QueryRowContext(ctx, `
@@ -158,6 +180,52 @@ func TestMigrationUpgradeFromV3PreservesExistingData(t *testing.T) {
 	}
 	if unique != 1 {
 		t.Fatalf("Q3 network index unique = %d, want 1", unique)
+	}
+}
+
+func TestMigrationV8ToV10UpgradePreservesCanonicalEvidence(t *testing.T) {
+	store := newStore(t)
+	ctx := context.Background()
+	ref := paymentWorkload()
+	evidence := domain.Evidence{SchemaVersion: domain.SchemaVersion, EvidenceID: "evd_01J8ZN000000000000000000A1", Source: "Q2_TEST", EvidenceType: "CONFIG_FRAGMENT", SubjectRef: domain.Subject{Kind: domain.SubjectKindWorkload, Workload: &ref}, AssertionLevel: domain.AssertionObserved, Summary: "preserved pre-Q4 evidence", Redacted: true, CollectedAt: testTime, Producer: "test", ProducerVersion: "1"}
+	if err := store.Repositories().Evidence.Save(ctx, evidence); err != nil {
+		t.Fatal(err)
+	}
+	runtimeEvent, _, runtimeImport := persistedFalcoFixture(ref, "migration-v8-event")
+	if _, err := store.RuntimeEvents().SaveImport(ctx, runtimeImport, []q4runtime.RuntimeEvent{runtimeEvent}); err != nil {
+		t.Fatalf("save pre-v9 Q4 runtime event: %v", err)
+	}
+	for _, table := range []string{"q4_incident_events", "q4_incident_analysis_links", "q4_incident_analyses", "q4_runtime_incidents", "q4_runtime_attribution_attempts"} {
+		if _, err := store.DB().ExecContext(ctx, `DROP TABLE `+table); err != nil {
+			t.Fatalf("drop %s: %v", table, err)
+		}
+	}
+	if _, err := store.DB().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version IN (9,10)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("upgrade v8 fixture: %v", err)
+	}
+	if _, err := store.Repositories().Evidence.GetByID(ctx, evidence.EvidenceID); err != nil {
+		t.Fatalf("canonical Evidence lost during v8 migration: %v", err)
+	}
+	var count int
+	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM q4_runtime_imports`).Scan(&count); err != nil {
+		t.Fatalf("Q4 table unavailable after v8 migration: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("preserved Q4 runtime import row count = %d, want 1", count)
+	}
+	var attributionTable int
+	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='q4_runtime_attribution_attempts'`).Scan(&attributionTable); err != nil {
+		t.Fatalf("check Q4 attribution audit migration: %v", err)
+	}
+	if attributionTable != 1 {
+		t.Fatal("Q4 attribution audit table was not created while upgrading the existing runtime database")
+	}
+	events, err := store.RuntimeEvents().ListEvents(ctx, q4runtime.ImportFilter{WorkloadKey: ref.LogicalKey(), Limit: 10})
+	if err != nil || len(events) != 1 || events[0].EventKey != runtimeEvent.EventKey {
+		t.Fatalf("v8 RuntimeEvent was not preserved: events=%d err=%v", len(events), err)
 	}
 }
 
@@ -349,10 +417,10 @@ func TestAnalysisRunStatusTransitionUpdates(t *testing.T) {
 	}
 }
 
-// TestAnalysisRunCannotReturnToRunning enforces the Freshness Gate guard from
-// 03 §20: a terminal run must not be reopened, because that would let a finished
-// run mint a second authoritative RiskDecision.
-func TestAnalysisRunCannotReturnToRunning(t *testing.T) {
+// TestAnalysisRunCannotChangeTerminalState enforces the lifecycle guard from
+// 03 §20: once terminal, a run cannot be reopened or downgraded after a
+// transaction's commit outcome is uncertain.
+func TestAnalysisRunCannotChangeTerminalState(t *testing.T) {
 	store := newStore(t)
 	ctx := context.Background()
 	repo := store.Repositories().AnalysisRuns
@@ -372,6 +440,10 @@ func TestAnalysisRunCannotReturnToRunning(t *testing.T) {
 	run.Status = domain.RunStatusRunning
 	if err := repo.Update(ctx, run); !errors.Is(err, storage.ErrConflict) {
 		t.Fatalf("Update error = %v, want ErrConflict", err)
+	}
+	run.Status = domain.RunStatusFailed
+	if err := repo.Update(ctx, run); !errors.Is(err, storage.ErrConflict) {
+		t.Fatalf("terminal state downgrade error = %v, want ErrConflict", err)
 	}
 }
 

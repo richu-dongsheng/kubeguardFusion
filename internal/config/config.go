@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -49,6 +50,8 @@ type Config struct {
 	EvidenceStore EvidenceStoreConfig `yaml:"evidence_store"`
 	Q2            Q2Config            `yaml:"q2"`
 	Q1            Q1Config            `yaml:"q1"`
+	Q4            Q4Config            `yaml:"q4"`
+	Agent         AgentConfig         `yaml:"agent"`
 
 	// sourcePath is the file this configuration was loaded from, if any. It is
 	// unexported so it is never serialized back out.
@@ -128,6 +131,33 @@ type Q1Config struct {
 	OIDCIssuer          string `yaml:"oidc_issuer"`
 }
 
+// Q4Config bounds explicit runtime event imports to a local configured root.
+// It does not start a receiver or background file poller.
+type Q4Config struct {
+	RuntimeImportDir string `yaml:"runtime_import_dir"`
+}
+
+// AgentConfig enables the explicitly opt-in, read-only LLM assistant. Secret
+// values are read only from the named environment variables at bootstrap.
+type AgentConfig struct {
+	Enabled                    bool     `yaml:"enabled"`
+	ProviderURL                string   `yaml:"provider_url"`
+	ProviderModel              string   `yaml:"provider_model"`
+	ProviderAllowedDomains     []string `yaml:"provider_allowed_domains"`
+	ProviderAPIKeyEnv          string   `yaml:"provider_api_key_env"`
+	APIBearerTokenEnv          string   `yaml:"api_bearer_token_env"`
+	RequestTimeoutSeconds      int      `yaml:"request_timeout_seconds"`
+	MaxSteps                   int      `yaml:"max_steps"`
+	MaxToolCalls               int      `yaml:"max_tool_calls"`
+	MaxContextBytes            int      `yaml:"max_context_bytes"`
+	MaxInputTokens             int      `yaml:"max_input_tokens"`
+	MaxOutputTokens            int      `yaml:"max_output_tokens"`
+	MaxTotalTokens             int      `yaml:"max_total_tokens"`
+	MaxCostMicros              int64    `yaml:"max_cost_micros"`
+	InputCostPerMillionMicros  int64    `yaml:"input_cost_per_million_micros"`
+	OutputCostPerMillionMicros int64    `yaml:"output_cost_per_million_micros"`
+}
+
 func (c Q1Config) Configured() bool { return strings.TrimSpace(c.TrivyExecutable) != "" }
 
 // Configured reports whether the complete Q2 scanner boundary is configured.
@@ -172,6 +202,19 @@ func Default() Config {
 		Cluster: ClusterConfig{},
 		EvidenceStore: EvidenceStoreConfig{
 			MaxBytes: DefaultEvidenceMaxBytes,
+		},
+		Q4: Q4Config{RuntimeImportDir: "./var/runtime-imports"},
+		Agent: AgentConfig{
+			ProviderAPIKeyEnv:     "KGF_AGENT_PROVIDER_API_KEY",
+			APIBearerTokenEnv:     "KGF_AGENT_API_TOKEN",
+			RequestTimeoutSeconds: 45,
+			MaxSteps:              6,
+			MaxToolCalls:          8,
+			MaxContextBytes:       65536,
+			MaxInputTokens:        8000,
+			MaxOutputTokens:       1500,
+			MaxTotalTokens:        16000,
+			MaxCostMicros:         1000000,
 		},
 	}
 }
@@ -289,6 +332,9 @@ func (c Config) Validate() error {
 		strings.ContainsRune(c.Q1.CosignPublicKeyPath, '\x00') || strings.ContainsRune(c.Q1.CertificateIdentity, '\x00') || strings.ContainsRune(c.Q1.OIDCIssuer, '\x00') {
 		return errors.New("config: q1 settings contain an invalid character")
 	}
+	if strings.TrimSpace(c.Q4.RuntimeImportDir) == "" || strings.ContainsRune(c.Q4.RuntimeImportDir, '\x00') {
+		return errors.New("config: q4.runtime_import_dir must be a valid directory path")
+	}
 	if (strings.TrimSpace(c.Q1.CertificateIdentity) == "") != (strings.TrimSpace(c.Q1.OIDCIssuer) == "") ||
 		(strings.TrimSpace(c.Q1.CosignPublicKeyPath) != "" && strings.TrimSpace(c.Q1.CertificateIdentity) != "") {
 		return errors.New("config: q1 requires exactly one complete Cosign trust policy")
@@ -300,6 +346,89 @@ func (c Config) Validate() error {
 		return err
 	}
 	return nil
+}
+
+// Validate checks the optional Agent configuration independently from core
+// service configuration so a disabled or invalid Agent cannot prevent Q1-Q5
+// services from starting.
+func (c AgentConfig) Validate() error {
+	if !c.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(c.ProviderURL) == "" || strings.TrimSpace(c.ProviderModel) == "" || len(c.ProviderModel) > 128 || strings.ContainsAny(c.ProviderModel, "\r\n\x00") {
+		return errors.New("config: agent requires provider_url and provider_model when enabled")
+	}
+	if strings.TrimSpace(c.ProviderAPIKeyEnv) == "" || strings.TrimSpace(c.APIBearerTokenEnv) == "" || c.ProviderAPIKeyEnv == c.APIBearerTokenEnv {
+		return errors.New("config: agent requires distinct provider_api_key_env and api_bearer_token_env")
+	}
+	for _, name := range []string{c.ProviderAPIKeyEnv, c.APIBearerTokenEnv} {
+		if !validEnvName(name) {
+			return errors.New("config: agent environment variable names are invalid")
+		}
+	}
+	if c.RequestTimeoutSeconds < 1 || c.RequestTimeoutSeconds > 120 || c.MaxSteps < 1 || c.MaxSteps > 12 ||
+		c.MaxToolCalls < 1 || c.MaxToolCalls > 16 || c.MaxContextBytes < 4096 || c.MaxContextBytes > 262144 ||
+		c.MaxInputTokens < 256 || c.MaxInputTokens > 100000 || c.MaxOutputTokens < 64 || c.MaxOutputTokens > 16000 || c.MaxTotalTokens < c.MaxOutputTokens || c.MaxTotalTokens > 100000 ||
+		c.MaxCostMicros <= 0 || c.MaxCostMicros > 1000000000000 || c.InputCostPerMillionMicros < 0 || c.InputCostPerMillionMicros > 1000000000000 || c.OutputCostPerMillionMicros < 0 || c.OutputCostPerMillionMicros > 1000000000000 ||
+		(c.InputCostPerMillionMicros == 0 && c.OutputCostPerMillionMicros == 0) {
+		return errors.New("config: agent execution budgets are invalid")
+	}
+	u, err := url.Parse(c.ProviderURL)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Hostname() == "" ||
+		(u.Port() != "" && u.Port() != "443") || net.ParseIP(u.Hostname()) != nil {
+		return errors.New("config: agent provider_url must be an HTTPS URL with a DNS hostname")
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if strings.ContainsAny(host, "\x00\r\n") || !validDNSName(host) {
+		return errors.New("config: agent provider_url hostname is invalid")
+	}
+	allowed := make(map[string]struct{}, len(c.ProviderAllowedDomains))
+	for _, entry := range c.ProviderAllowedDomains {
+		domain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(entry), "."))
+		if !validDNSName(domain) || net.ParseIP(domain) != nil {
+			return errors.New("config: agent provider_allowed_domains must contain exact DNS hostnames")
+		}
+		allowed[domain] = struct{}{}
+	}
+	if _, ok := allowed[host]; !ok {
+		return errors.New("config: agent provider_url hostname must match provider_allowed_domains exactly")
+	}
+	for _, segment := range strings.Split(u.Path, "/") {
+		if segment == "." || segment == ".." || strings.Contains(segment, "\\") {
+			return errors.New("config: agent provider_url path is invalid")
+		}
+	}
+	return nil
+}
+
+func validEnvName(value string) bool {
+	if value == "" || !((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z') || value[0] == '_') {
+		return false
+	}
+	for i := 1; i < len(value); i++ {
+		c := value[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func validDNSName(value string) bool {
+	if len(value) < 3 || len(value) > 253 || !strings.Contains(value, ".") {
+		return false
+	}
+	for _, label := range strings.Split(value, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // validate checks the cluster section.
@@ -403,6 +532,7 @@ func (c *Config) resolvePaths() error {
 		c.Q1.CosignExecutable = resolvePath(baseDir, c.Q1.CosignExecutable)
 	}
 	c.Q1.CosignPublicKeyPath = resolveOptionalPath(baseDir, c.Q1.CosignPublicKeyPath)
+	c.Q4.RuntimeImportDir = resolvePath(baseDir, c.Q4.RuntimeImportDir)
 
 	if c.EvidenceStore.MaxBytes == 0 {
 		c.EvidenceStore.MaxBytes = DefaultEvidenceMaxBytes
@@ -433,7 +563,7 @@ func resolveOptionalPath(baseDir, p string) string {
 
 // Redacted returns a copy of the configuration safe for structured logging.
 //
-// Kubeconfig paths are replaced with a placeholder. The context name is kept
+// Filesystem paths are replaced with a placeholder. The context name is kept
 // because it is a non-secret selector that operators need in order to diagnose
 // which cluster is in use.
 func (c Config) Redacted() Config {
@@ -451,6 +581,10 @@ func (c Config) Redacted() Config {
 	out.Q1.CosignPublicKeyPath = redactIfSet(c.Q1.CosignPublicKeyPath)
 	out.Q1.CertificateIdentity = redactIfSet(c.Q1.CertificateIdentity)
 	out.Q1.OIDCIssuer = redactIfSet(c.Q1.OIDCIssuer)
+	out.Q4.RuntimeImportDir = redactIfSet(c.Q4.RuntimeImportDir)
+	out.Agent.ProviderURL = redactIfSet(c.Agent.ProviderURL)
+	out.Agent.ProviderModel = redactIfSet(c.Agent.ProviderModel)
+	out.Agent.ProviderAllowedDomains = nil
 	out.sourcePath = redactIfSet(c.sourcePath)
 	return out
 }

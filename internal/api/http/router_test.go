@@ -12,11 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/agent"
 	httpapi "github.com/richu-dongsheng/kubeguard-fusion/internal/api/http"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
 	workloadcontext "github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/context"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/workload"
+	q4incident "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/incident"
 )
 
 // fakeAPI 是 AnalysisAPI 的测试替身。
@@ -34,10 +36,23 @@ type fakeAPI struct {
 
 	profile    analysis.ProfileSkeleton
 	profileErr error
+	q4Analysis *q4incident.Analysis
 
 	lastCreate analysis.CreateRequest
 	lastNS     string
 	lastRunID  string
+}
+
+type fakeAgentAPI struct {
+	runID  string
+	task   agent.Task
+	record agent.Record
+	err    error
+}
+
+func (f *fakeAgentAPI) Analyze(_ context.Context, runID string, task agent.Task) (agent.Record, error) {
+	f.runID, f.task = runID, task
+	return f.record, f.err
 }
 
 func (f *fakeAPI) ListWorkloads(_ context.Context, namespace string) ([]workload.Discovery, error) {
@@ -73,7 +88,11 @@ func (f *fakeAPI) ProfileByRun(_ context.Context, runID string) (analysis.Profil
 	if f.profileErr != nil {
 		return analysis.ProfileSkeleton{}, f.profileErr
 	}
-	return f.profile, nil
+	profile := f.profile
+	if f.q4Analysis != nil {
+		profile.Q4Scan = f.q4Analysis
+	}
+	return profile, nil
 }
 
 // paymentRef 返回比赛主角 Workload 引用。
@@ -344,6 +363,27 @@ func TestGetAnalysisReturnsRunState(t *testing.T) {
 	}
 	if len(response.Profile.NotAnalyzedStages) != 5 {
 		t.Errorf("not_analyzed_stages = %v, want five stages", response.Profile.NotAnalyzedStages)
+	}
+}
+
+func TestQ4IncidentQueryReturnsStructuredReadOnlyAnalysis(t *testing.T) {
+	analysisResult := &q4incident.Analysis{
+		SchemaVersion:    q4incident.SchemaVersion,
+		AnalysisRunID:    "run_01J8ZN00000000000000000001",
+		CompleteCoverage: false,
+		Diagnostics:      []string{"SOURCE_AUTHENTICITY_UNVERIFIED"},
+		Incidents:        []q4incident.IncidentRecord{{PodUID: "pod-uid", AssertionLevel: domain.AssertionPotential, Timeline: []q4incident.TimelineEntry{{Source: "FALCO", EvidenceID: "evd_01J8ZN00000000000000000001"}}}},
+	}
+	api := &fakeAPI{q4Analysis: analysisResult}
+	response := doRequest(t, newServer(api), http.MethodGet, "/api/v1/analyses/run_01J8ZN00000000000000000001/incidents", "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), "SOURCE_AUTHENTICITY_UNVERIFIED") || !strings.Contains(response.Body.String(), "pod-uid") || !strings.Contains(response.Body.String(), "POTENTIAL") {
+		t.Fatalf("Q4 provenance/identity/assertion missing from query response: %s", response.Body.String())
+	}
+	if api.lastRunID != "run_01J8ZN00000000000000000001" {
+		t.Fatalf("query used run id %q", api.lastRunID)
 	}
 }
 
@@ -647,6 +687,36 @@ func TestProfileEndpointWithAnalysisRunQuery(t *testing.T) {
 	}
 	if api.lastRunID != "run_01J8ZN00000000000000000001" {
 		t.Errorf("run id passed to service = %q", api.lastRunID)
+	}
+}
+
+func TestAgentEndpointRequiresIndependentBearerAndBindsRunFromPath(t *testing.T) {
+	fake := &fakeAgentAPI{record: agent.Record{RequestID: "agent_test", AnalysisRunID: "run_test", Status: "SUCCEEDED", AIGenerated: true, NonAuthoritative: true}}
+	handler := httpapi.New(httpapi.Options{API: &fakeAPI{}, Agent: fake, AgentBearerToken: "independent-test-token"}).Routes()
+	call := func(auth, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/analyses/run_test/agent", strings.NewReader(body))
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, req)
+		return recorder
+	}
+	if got := call("", `{"task":"EXPLAIN_POSTURE"}`); got.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token status=%d body=%s", got.Code, got.Body)
+	}
+	if got := call("Bearer wrong-token", `{"task":"EXPLAIN_POSTURE"}`); got.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token status=%d", got.Code)
+	}
+	if got := call("Bearer independent-test-token", `{"task":"EXPLAIN_POSTURE","run_id":"other"}`); got.Code != http.StatusBadRequest {
+		t.Fatalf("extra scope parameter status=%d body=%s", got.Code, got.Body)
+	}
+	got := call("Bearer independent-test-token", `{"task":"EXPLAIN_POSTURE"}`)
+	if got.Code != http.StatusOK || fake.runID != "run_test" || fake.task != agent.TaskExplainPosture {
+		t.Fatalf("authorized request not bound to URL run: status=%d id=%s task=%s body=%s", got.Code, fake.runID, fake.task, got.Body)
+	}
+	if strings.Contains(got.Body.String(), "independent-test-token") {
+		t.Fatal("API bearer token leaked in response")
 	}
 }
 

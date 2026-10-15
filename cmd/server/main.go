@@ -234,7 +234,13 @@ func newRouter(app *bootstrap.App) http.Handler {
 		analysisAPI = app.Analysis
 		logger = app.Logger
 	}
-	api := httpapi.New(httpapi.Options{API: analysisAPI, Logger: logger})
+	var agentAPI httpapi.AgentAPI
+	agentToken := ""
+	if app != nil {
+		agentAPI = app.Agent
+		agentToken = app.AgentBearerToken
+	}
+	api := httpapi.New(httpapi.Options{API: analysisAPI, Agent: agentAPI, AgentBearerToken: agentToken, Logger: logger})
 	mux.Handle("/api/v1/", api.Routes())
 
 	return mux

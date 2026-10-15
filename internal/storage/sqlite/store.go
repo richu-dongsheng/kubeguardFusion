@@ -27,6 +27,9 @@ import (
 	// Registers the pure-Go "sqlite" database/sql driver.
 	_ "modernc.org/sqlite"
 
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/agent"
+	q4incident "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/incident"
+	q4runtime "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/runtime"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage"
 )
 
@@ -146,6 +149,27 @@ func (s *Store) Repositories() storage.Repositories {
 		Findings:     &FindingRepo{db: s.db},
 	}
 }
+
+// RuntimeEvents returns the Q4 runtime event repository implemented by this
+// existing SQLite store. It does not create a second database or connection.
+func (s *Store) RuntimeEvents() *RuntimeEventRepo {
+	return &RuntimeEventRepo{db: s.db}
+}
+
+// RuntimeIncidents exposes Q4's transactional incident repository over the
+// existing SQLite connection.
+func (s *Store) RuntimeIncidents() *RuntimeIncidentRepo {
+	return &RuntimeIncidentRepo{db: s.db}
+}
+
+// AgentRuns exposes the read-only Agent audit repository on the existing
+// SQLite database. It is independent from RiskDecision persistence.
+func (s *Store) AgentRuns() *AgentRunRepo { return &AgentRunRepo{db: s.db} }
+
+var _ q4runtime.Repository = (*RuntimeEventRepo)(nil)
+var _ q4runtime.AttributionRepository = (*RuntimeEventRepo)(nil)
+var _ q4incident.Repository = (*RuntimeIncidentRepo)(nil)
+var _ agent.Repository = (*AgentRunRepo)(nil)
 
 // WorkloadContexts returns the WorkloadContext snapshot repository.
 //

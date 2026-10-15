@@ -275,7 +275,7 @@ func validateQ3Result(e domain.Evidence, findings []domain.Finding) error {
 	if _, err := hex.DecodeString(digest); err != nil {
 		return fmt.Errorf("%w: Q3 Evidence integrity digest is invalid", storage.ErrInvalidArgument)
 	}
-	allowedAttributes := map[string]bool{"artifact_schema_version": true, "artifact_sha256": true, "analysis_basis": true, "service_account": true, "effective_permission_count": true, "finding_count": true, "complete_coverage": true, "diagnostic_codes": true}
+	allowedAttributes := map[string]bool{"artifact_schema_version": true, "artifact_sha256": true, "analysis_basis": true, "service_account": true, "service_account_automount_service_account_token_configured": true, "service_account_automount_service_account_token": true, "effective_permission_count": true, "finding_count": true, "complete_coverage": true, "diagnostic_codes": true}
 	if len(e.Attributes) != len(allowedAttributes) {
 		return fmt.Errorf("%w: invalid Q3 Evidence attribute set", storage.ErrInvalidArgument)
 	}

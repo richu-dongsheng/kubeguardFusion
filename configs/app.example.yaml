@@ -47,3 +47,29 @@ q2:
   python_executable: "python"
   engine_dir: "../engines/kubeguard-lite"
   snapshot_dir: "../var/q2-scan"
+
+# Q4 accepts only an explicit local JSONL import command. The root is resolved
+# relative to this configuration file; source authenticity is not inferred.
+q4:
+  runtime_import_dir: "../var/runtime-imports"
+
+# The read-only Agent is disabled by default. When enabled, configure one exact
+# public HTTPS hostname and set the two independent secrets in the process
+# environment: KGF_AGENT_PROVIDER_API_KEY and KGF_AGENT_API_TOKEN.
+agent:
+  enabled: false
+  provider_url: ""
+  provider_model: ""
+  provider_allowed_domains: []
+  provider_api_key_env: "KGF_AGENT_PROVIDER_API_KEY"
+  api_bearer_token_env: "KGF_AGENT_API_TOKEN"
+  request_timeout_seconds: 45
+  max_steps: 6
+  max_tool_calls: 8
+  max_context_bytes: 65536
+  max_input_tokens: 8000
+  max_output_tokens: 1500
+  max_total_tokens: 16000
+  max_cost_micros: 1000000
+  input_cost_per_million_micros: 0
+  output_cost_per_million_micros: 0

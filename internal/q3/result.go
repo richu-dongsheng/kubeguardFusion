@@ -48,10 +48,11 @@ type Artifact struct {
 }
 
 type ServiceAccountIdentity struct {
-	Name            string `json:"name"`
-	Namespace       string `json:"namespace"`
-	UID             string `json:"uid"`
-	ResourceVersion string `json:"resource_version"`
+	Name                         string `json:"name"`
+	Namespace                    string `json:"namespace"`
+	UID                          string `json:"uid"`
+	ResourceVersion              string `json:"resource_version"`
+	AutomountServiceAccountToken *bool  `json:"automount_service_account_token,omitempty"`
 }
 
 // Map converts a Q3 outcome into an explicitly minimized artifact and frozen
@@ -125,7 +126,7 @@ func (m ResultMapper) Map(run domain.AnalysisRun, outcome Outcome) (MappedResult
 		SchemaVersion:  artifactSchemaVersion,
 		AnalysisRunID:  run.AnalysisRunID,
 		Workload:       cleanWorkloadRef(run.WorkloadRef),
-		ServiceAccount: ServiceAccountIdentity{Name: outcome.ServiceAccount.Name, Namespace: outcome.ServiceAccount.Namespace, UID: outcome.ServiceAccount.UID, ResourceVersion: outcome.ServiceAccount.ResourceVersion},
+		ServiceAccount: ServiceAccountIdentity{Name: outcome.ServiceAccount.Name, Namespace: outcome.ServiceAccount.Namespace, UID: outcome.ServiceAccount.UID, ResourceVersion: outcome.ServiceAccount.ResourceVersion, AutomountServiceAccountToken: cloneBool(outcome.ServiceAccount.AutomountServiceAccountToken)},
 		Basis:          q3Basis,
 		Complete:       outcome.Complete,
 		Permissions:    outcome.Permissions,
@@ -137,8 +138,21 @@ func (m ResultMapper) Map(run domain.AnalysisRun, outcome Outcome) (MappedResult
 		return MappedResult{}, errors.New("q3: encode minimized evidence")
 	}
 	digest := sha256.Sum256(artifact)
-	evidence := domain.Evidence{SchemaVersion: domain.SchemaVersion, EvidenceID: evidenceID, Source: "RBAC_ANALYZER", EvidenceType: "CONFIG_FRAGMENT", SubjectRef: domain.Subject{Kind: domain.SubjectKindWorkload, Workload: ptrWorkload(cleanWorkloadRef(run.WorkloadRef))}, AssertionLevel: domain.AssertionDerived, Summary: fmt.Sprintf("RBAC analysis for %s/%s produced %d effective permission rule(s) and %d potential risk finding(s)", run.WorkloadRef.Namespace, run.WorkloadRef.Name, len(outcome.Permissions), len(findings)), Sensitive: false, Redacted: true, CollectedAt: collected, Producer: "KUBEGUARD_FUSION_Q3", ProducerVersion: "1", AnalysisRunID: run.AnalysisRunID, Attributes: map[string]any{"artifact_schema_version": artifactSchemaVersion, "artifact_sha256": hex.EncodeToString(digest[:]), "analysis_basis": q3Basis, "service_account": outcome.ServiceAccount.Name, "effective_permission_count": len(outcome.Permissions), "finding_count": len(findings), "complete_coverage": outcome.Complete, "diagnostic_codes": append([]string(nil), outcome.Diagnostics...)}}
+	serviceAccountAutomountConfigured := outcome.ServiceAccount.AutomountServiceAccountToken != nil
+	serviceAccountAutomount := true // Kubernetes default when the ServiceAccount field is omitted.
+	if outcome.ServiceAccount.AutomountServiceAccountToken != nil {
+		serviceAccountAutomount = *outcome.ServiceAccount.AutomountServiceAccountToken
+	}
+	evidence := domain.Evidence{SchemaVersion: domain.SchemaVersion, EvidenceID: evidenceID, Source: "RBAC_ANALYZER", EvidenceType: "CONFIG_FRAGMENT", SubjectRef: domain.Subject{Kind: domain.SubjectKindWorkload, Workload: ptrWorkload(cleanWorkloadRef(run.WorkloadRef))}, AssertionLevel: domain.AssertionDerived, Summary: fmt.Sprintf("RBAC analysis for %s/%s produced %d effective permission rule(s) and %d potential risk finding(s)", run.WorkloadRef.Namespace, run.WorkloadRef.Name, len(outcome.Permissions), len(findings)), Sensitive: false, Redacted: true, CollectedAt: collected, Producer: "KUBEGUARD_FUSION_Q3", ProducerVersion: "1", AnalysisRunID: run.AnalysisRunID, Attributes: map[string]any{"artifact_schema_version": artifactSchemaVersion, "artifact_sha256": hex.EncodeToString(digest[:]), "analysis_basis": q3Basis, "service_account": outcome.ServiceAccount.Name, "service_account_automount_service_account_token_configured": serviceAccountAutomountConfigured, "service_account_automount_service_account_token": serviceAccountAutomount, "effective_permission_count": len(outcome.Permissions), "finding_count": len(findings), "complete_coverage": outcome.Complete, "diagnostic_codes": append([]string(nil), outcome.Diagnostics...)}}
 	return MappedResult{Evidence: evidence, Findings: findings, Artifact: artifact, CompleteCoverage: outcome.Complete}, nil
+}
+
+func cloneBool(value *bool) *bool {
+	if value == nil {
+		return nil
+	}
+	copy := *value
+	return &copy
 }
 
 // DecodeArtifact strictly decodes a Q3 evidence payload for read-only Profile

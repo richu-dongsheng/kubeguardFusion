@@ -29,10 +29,12 @@ import (
 	"sync"
 	"time"
 
+	llmadapter "github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/agent/openai"
 	cosignadapter "github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/cosign"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/kubeguard"
 	k8sadapter "github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/kubernetes"
 	trivyadapter "github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/trivy"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/agent"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/config"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
@@ -47,6 +49,8 @@ import (
 	q1module "github.com/richu-dongsheng/kubeguard-fusion/internal/q1"
 	q2module "github.com/richu-dongsheng/kubeguard-fusion/internal/q2"
 	q3module "github.com/richu-dongsheng/kubeguard-fusion/internal/q3"
+	q4incident "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/incident"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/q5/risk"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage/sqlite"
 )
@@ -143,7 +147,9 @@ type App struct {
 
 	// Analysis is the M1-002 application orchestration service
 	// (AnalysisRun → WorkloadContext → Profile Skeleton).
-	Analysis *analysis.Service
+	Analysis         *analysis.Service
+	Agent            *agent.Service
+	AgentBearerToken string
 
 	// healthState 是**当前**Read Plane 的运行健康，来自缓存的 SourceHealth。
 	//
@@ -518,12 +524,61 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		}
 		logger.Warn("analysis service unavailable; analysis endpoints disabled", "reason", err)
 	}
+	if err := app.initAgent(); err != nil {
+		// Agent provider failure is isolated from deterministic analysis.
+		logger.Warn("read-only Agent unavailable; analysis services remain enabled")
+	}
 
 	ok = true
 	return app, nil
 }
 
 // initAnalysis 装配 Workload Discovery / OwnerResolver / Collector / AnalysisService。
+func (a *App) initAgent() error {
+	if a == nil || !a.Config.Agent.Enabled {
+		return nil
+	}
+	if err := a.Config.Agent.Validate(); err != nil {
+		return errors.New("agent configuration is invalid")
+	}
+	if a.Analysis == nil || a.SQLite == nil {
+		return errors.New("agent dependencies are unavailable")
+	}
+	providerKey := os.Getenv(a.Config.Agent.ProviderAPIKeyEnv)
+	apiToken := os.Getenv(a.Config.Agent.APIBearerTokenEnv)
+	if strings.TrimSpace(providerKey) == "" || strings.TrimSpace(apiToken) == "" || len(apiToken) < 32 || providerKey == apiToken {
+		return errors.New("agent credentials are unavailable or not independent")
+	}
+	provider, err := llmadapter.New(llmadapter.Config{
+		BaseURL:        a.Config.Agent.ProviderURL,
+		Model:          a.Config.Agent.ProviderModel,
+		APIKey:         providerKey,
+		AllowedDomains: append([]string(nil), a.Config.Agent.ProviderAllowedDomains...),
+		Timeout:        time.Duration(a.Config.Agent.RequestTimeoutSeconds) * time.Second,
+	})
+	if err != nil {
+		return errors.New("agent provider configuration is unavailable")
+	}
+	service, err := agent.NewService(a.Analysis, provider, a.SQLite.AgentRuns(), agent.Limits{
+		Timeout:              time.Duration(a.Config.Agent.RequestTimeoutSeconds) * time.Second,
+		MaxSteps:             a.Config.Agent.MaxSteps,
+		MaxToolCalls:         a.Config.Agent.MaxToolCalls,
+		MaxContextBytes:      a.Config.Agent.MaxContextBytes,
+		MaxInputTokens:       a.Config.Agent.MaxInputTokens,
+		MaxOutputTokens:      a.Config.Agent.MaxOutputTokens,
+		MaxTotalTokens:       a.Config.Agent.MaxTotalTokens,
+		MaxCostMicros:        a.Config.Agent.MaxCostMicros,
+		InputCostPerMillion:  a.Config.Agent.InputCostPerMillionMicros,
+		OutputCostPerMillion: a.Config.Agent.OutputCostPerMillionMicros,
+	})
+	if err != nil {
+		return errors.New("agent service configuration is unavailable")
+	}
+	a.Agent = service
+	a.AgentBearerToken = apiToken
+	return nil
+}
+
 func (a *App) initAnalysis(_ context.Context) error {
 	if a.Cluster == nil {
 		return errors.New("bootstrap: analysis requires the kubernetes read plane")
@@ -575,6 +630,11 @@ func (a *App) initAnalysis(_ context.Context) error {
 	if err != nil {
 		return err
 	}
+	q4Incidents, err := q4incident.NewService(a.SQLite.RuntimeEvents(), a.SQLite.RuntimeIncidents(), q4incident.DefaultLookback, a.IDs)
+	if err != nil {
+		return fmt.Errorf("bootstrap: init Q4 incident service: %w", err)
+	}
+	q5Engine := risk.NewEngine()
 
 	service, err := analysis.NewService(analysis.Options{
 		Discovery:    discovery,
@@ -588,18 +648,22 @@ func (a *App) initAnalysis(_ context.Context) error {
 			evidence: a.Repos.Evidence,
 			findings: a.Repos.Findings,
 		},
-		Q1ProfileReader: q1ProfileReaderAdapter{evidence: a.Repos.Evidence, findings: a.Repos.Findings},
-		Q3ProfileReader: q3ProfileReaderAdapter{evidence: a.Repos.Evidence, findings: a.Repos.Findings, raw: a.Evidence},
-		Q2Scanner:       q2Scanner,
-		Q2Results:       q2Results,
-		Q1Scanner:       q1Scanner,
-		Q1Results:       q1Results,
-		Q3Scanner:       q3Scanner,
-		Q3Results:       q3Results,
-		SourceHealth:    a.SourceHealth,
-		IDs:             a.IDs,
-		Clock:           a.Clock,
-		Logger:          a.Logger,
+		Q1ProfileReader:   q1ProfileReaderAdapter{evidence: a.Repos.Evidence, findings: a.Repos.Findings},
+		Q3ProfileReader:   q3ProfileReaderAdapter{evidence: a.Repos.Evidence, findings: a.Repos.Findings, raw: a.Evidence},
+		Q2Scanner:         q2Scanner,
+		Q2Results:         q2Results,
+		Q1Scanner:         q1Scanner,
+		Q1Results:         q1Results,
+		Q3Scanner:         q3Scanner,
+		Q3Results:         q3Results,
+		Q4Incidents:       q4Incidents,
+		Q5Engine:          &q5Engine,
+		Q5RuntimeEvidence: a.Repos.Evidence,
+		Q5Finalizer:       a.SQLite.Q5Finalizer(),
+		SourceHealth:      a.SourceHealth,
+		IDs:               a.IDs,
+		Clock:             a.Clock,
+		Logger:            a.Logger,
 	})
 	if err != nil {
 		return fmt.Errorf("bootstrap: init analysis service: %w", err)
@@ -751,6 +815,22 @@ func (a q3ResultProcessorAdapter) ProcessQ3(ctx context.Context, run domain.Anal
 		return analysis.Q3PersistedResult{Evidence: persisted.Evidence, Findings: persisted.Findings, MetadataPersisted: persisted.MetadataPersisted, CompleteCoverage: false}, analysis.NewQ3ProcessingError(code, err)
 	}
 	combined := analysis.Q3PersistedResult{Evidence: persisted.Evidence, Findings: append([]domain.Finding(nil), persisted.Findings...), MetadataPersisted: persisted.MetadataPersisted, CompleteCoverage: false}
+	riskContext := risk.Q3Context{
+		RBACEvidenceID:          persisted.Evidence.EvidenceID,
+		ServiceAccountName:      result.RBAC.ServiceAccount.Name,
+		ServiceAccountNamespace: result.RBAC.ServiceAccount.Namespace,
+		ServiceAccountAutomount: cloneBool(result.RBAC.ServiceAccount.AutomountServiceAccountToken),
+		RBACCompleteCoverage:    persisted.CompleteCoverage,
+	}
+	for _, permission := range result.RBAC.Permissions {
+		riskContext.Permissions = append(riskContext.Permissions, risk.Permission{
+			APIGroups: append([]string(nil), permission.APIGroups...), Resources: append([]string(nil), permission.Resources...),
+			Verbs: append([]string(nil), permission.Verbs...), ResourceNames: append([]string(nil), permission.ResourceNames...),
+			NonResourceURLs: append([]string(nil), permission.NonResourceURLs...), BindingKind: permission.BindingKind,
+			Binding: permission.Binding, Role: permission.Role, Namespace: permission.Namespace,
+		})
+	}
+	combined.RiskContext = riskContext
 	if result.NetworkFailureCode != "" || result.Network == nil {
 		code := result.NetworkFailureCode
 		if code == "" {
@@ -761,6 +841,15 @@ func (a q3ResultProcessorAdapter) ProcessQ3(ctx context.Context, run domain.Anal
 	result.Network.RBACEvidenceID = persisted.Evidence.EvidenceID
 	networkPersisted, networkErr := a.networkService.Process(ctx, run, *result.Network)
 	combined.CompleteCoverage = persisted.CompleteCoverage && networkPersisted.CompleteCoverage
+	combined.RiskContext.CompleteCoverage = combined.CompleteCoverage
+	combined.RiskContext.NetworkCompleteCoverage = networkPersisted.CompleteCoverage
+	combined.RiskContext.NetworkEvidenceID = networkPersisted.Evidence.EvidenceID
+	for _, service := range result.Network.ServiceAssessments {
+		combined.RiskContext.Services = append(combined.RiskContext.Services, risk.NetworkService{
+			ServiceName: service.ServiceName, ExposureClass: service.ExposureClass,
+			EndpointCount: service.EndpointCount, IngressState: string(service.IngressState),
+		})
+	}
 	if networkPersisted.MetadataPersisted {
 		combined.AdditionalEvidence = []domain.Evidence{networkPersisted.Evidence}
 		combined.Findings = append(combined.Findings, networkPersisted.Findings...)
@@ -779,6 +868,14 @@ func (a q3ResultProcessorAdapter) ProcessQ3(ctx context.Context, run domain.Anal
 		return combined, analysis.NewQ3ProcessingError(code, networkErr)
 	}
 	return combined, nil
+}
+
+func cloneBool(value *bool) *bool {
+	if value == nil {
+		return nil
+	}
+	copy := *value
+	return &copy
 }
 
 // initQ2Services optionally wires the existing KubeGuard adapter and Q2

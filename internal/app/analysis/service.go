@@ -2,9 +2,11 @@ package analysis
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,6 +18,8 @@ import (
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/sourcehealth"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/workload"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/platform/clock"
+	q4incident "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/incident"
+	q5risk "github.com/richu-dongsheng/kubeguard-fusion/internal/q5/risk"
 )
 
 // 错误定义：HTTP 层据此映射状态码，避免把内部错误直接暴露给用户。
@@ -61,12 +65,16 @@ type Options struct {
 
 	// Q2Scanner / Q2Results 将已有 live scan 与结果持久化接入当前 Worker。
 	// 两者同时为空表示保持 M1 的安全退化行为：Q2 明确未分析。
-	Q2Scanner LiveQ2Scanner
-	Q2Results Q2ResultProcessor
-	Q1Scanner LiveQ1Scanner
-	Q1Results Q1ResultProcessor
-	Q3Scanner LiveQ3Scanner
-	Q3Results Q3ResultProcessor
+	Q2Scanner         LiveQ2Scanner
+	Q2Results         Q2ResultProcessor
+	Q1Scanner         LiveQ1Scanner
+	Q1Results         Q1ResultProcessor
+	Q3Scanner         LiveQ3Scanner
+	Q3Results         Q3ResultProcessor
+	Q4Incidents       Q4IncidentAnalyzer
+	Q5Engine          *q5risk.Engine
+	Q5RuntimeEvidence Q5RuntimeEvidenceReader
+	Q5Finalizer       Q5Finalizer
 
 	// SourceHealth 提供数据源健康度摘要。
 	SourceHealth *sourcehealth.Registry
@@ -97,18 +105,22 @@ type Service struct {
 	basisBuilder *freshness.Builder
 	basisChecker *freshness.BasisChecker
 
-	runs            RunRepository
-	contexts        ContextStore
-	profiles        ProfileStore
-	q2ProfileReader Q2ProfileReader
-	q1ProfileReader Q1ProfileReader
-	q3ProfileReader Q3ProfileReader
-	q2Scanner       LiveQ2Scanner
-	q2Results       Q2ResultProcessor
-	q1Scanner       LiveQ1Scanner
-	q1Results       Q1ResultProcessor
-	q3Scanner       LiveQ3Scanner
-	q3Results       Q3ResultProcessor
+	runs              RunRepository
+	contexts          ContextStore
+	profiles          ProfileStore
+	q2ProfileReader   Q2ProfileReader
+	q1ProfileReader   Q1ProfileReader
+	q3ProfileReader   Q3ProfileReader
+	q2Scanner         LiveQ2Scanner
+	q2Results         Q2ResultProcessor
+	q1Scanner         LiveQ1Scanner
+	q1Results         Q1ResultProcessor
+	q3Scanner         LiveQ3Scanner
+	q3Results         Q3ResultProcessor
+	q4Incidents       Q4IncidentAnalyzer
+	q5Engine          *q5risk.Engine
+	q5RuntimeEvidence Q5RuntimeEvidenceReader
+	q5Finalizer       Q5Finalizer
 
 	sourceHealth *sourcehealth.Registry
 	ids          IDGenerator
@@ -139,6 +151,8 @@ func NewService(opts Options) (*Service, error) {
 		return nil, errors.New("analysis: Q1 scanner and result processor must be configured together")
 	case (opts.Q3Scanner == nil) != (opts.Q3Results == nil):
 		return nil, errors.New("analysis: Q3 scanner and result processor must be configured together")
+	case (opts.Q5Engine != nil) != (opts.Q5RuntimeEvidence != nil) || (opts.Q5Engine != nil) != (opts.Q5Finalizer != nil):
+		return nil, errors.New("analysis: Q5 engine, runtime evidence reader and finalizer must be configured together")
 	}
 
 	clk := opts.Clock
@@ -151,26 +165,30 @@ func NewService(opts Options) (*Service, error) {
 	}
 
 	svc := &Service{
-		discovery:       opts.Discovery,
-		collector:       opts.Collector,
-		basisBuilder:    opts.BasisBuilder,
-		basisChecker:    opts.BasisChecker,
-		runs:            opts.Runs,
-		contexts:        opts.Contexts,
-		profiles:        opts.Profiles,
-		q2ProfileReader: opts.Q2ProfileReader,
-		q1ProfileReader: opts.Q1ProfileReader,
-		q3ProfileReader: opts.Q3ProfileReader,
-		q2Scanner:       opts.Q2Scanner,
-		q2Results:       opts.Q2Results,
-		q1Scanner:       opts.Q1Scanner,
-		q1Results:       opts.Q1Results,
-		q3Scanner:       opts.Q3Scanner,
-		q3Results:       opts.Q3Results,
-		sourceHealth:    opts.SourceHealth,
-		ids:             opts.IDs,
-		clk:             clk,
-		logger:          logger,
+		discovery:         opts.Discovery,
+		collector:         opts.Collector,
+		basisBuilder:      opts.BasisBuilder,
+		basisChecker:      opts.BasisChecker,
+		runs:              opts.Runs,
+		contexts:          opts.Contexts,
+		profiles:          opts.Profiles,
+		q2ProfileReader:   opts.Q2ProfileReader,
+		q1ProfileReader:   opts.Q1ProfileReader,
+		q3ProfileReader:   opts.Q3ProfileReader,
+		q2Scanner:         opts.Q2Scanner,
+		q2Results:         opts.Q2Results,
+		q1Scanner:         opts.Q1Scanner,
+		q1Results:         opts.Q1Results,
+		q3Scanner:         opts.Q3Scanner,
+		q3Results:         opts.Q3Results,
+		q4Incidents:       opts.Q4Incidents,
+		q5Engine:          opts.Q5Engine,
+		q5RuntimeEvidence: opts.Q5RuntimeEvidence,
+		q5Finalizer:       opts.Q5Finalizer,
+		sourceHealth:      opts.SourceHealth,
+		ids:               opts.IDs,
+		clk:               clk,
+		logger:            logger,
 	}
 
 	pool, err := NewPool(PoolOptions{
@@ -307,7 +325,7 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (CreateResult, 
 		RequestedBy: requestedBy,
 		// M1 阶段没有 Q1-Q5 分析器，阶段状态如实标记为 SKIPPED，
 		// 并由 StageAnalysis 进一步表达 NOT_ANALYZED。
-		StageStatuses: initialStageStatuses(s.q1Scanner != nil, s.q2Scanner != nil, s.q3Scanner != nil),
+		StageStatuses: initialStageStatuses(s.q1Scanner != nil, s.q2Scanner != nil, s.q3Scanner != nil, s.q4Incidents != nil),
 		OutputRefs:    []domain.ObjectRef{},
 	}
 
@@ -354,10 +372,10 @@ func m1StageStatuses() []domain.StageRunStatus {
 // initialStageStatuses keeps the existing skipped semantics for stages not
 // wired in this task, while marking Q2 as queued only when both Q2 services are
 // configured.
-func initialStageStatuses(q1Enabled, q2Enabled, q3Enabled bool) []domain.StageRunStatus {
+func initialStageStatuses(q1Enabled, q2Enabled, q3Enabled, q4Enabled bool) []domain.StageRunStatus {
 	stages := m1StageStatuses()
 	for i := range stages {
-		if (stages[i].Stage == domain.StageQ1 && q1Enabled) || (stages[i].Stage == domain.StageQ2 && q2Enabled) || (stages[i].Stage == domain.StageQ3 && q3Enabled) {
+		if (stages[i].Stage == domain.StageQ1 && q1Enabled) || (stages[i].Stage == domain.StageQ2 && q2Enabled) || (stages[i].Stage == domain.StageQ3 && q3Enabled) || (stages[i].Stage == domain.StageQ4 && q4Enabled) {
 			stages[i].Status = domain.StageStatusPending
 			stages[i].Error = ""
 		}
@@ -437,6 +455,22 @@ func (s *Service) attachQ2Profile(ctx context.Context, profile ProfileSkeleton) 
 		}
 		profile.Q3Scan = q3Profile
 	}
+	if s.q4Incidents != nil {
+		q4Profile, found, err := s.q4Incidents.GetAnalysis(ctx, profile.AnalysisRunID)
+		if err != nil {
+			return ProfileSkeleton{}, errors.New("analysis: Q4 incident data is unavailable")
+		}
+		if found {
+			if q4Profile.AnalysisRunID != profile.AnalysisRunID || !sameWorkloadIdentity(q4Profile.WorkloadRef, profile.Profile.WorkloadRef) ||
+				profile.AnalysisBasis == nil ||
+				q4Profile.AnalysisBasis.WorkloadUID != profile.AnalysisBasis.WorkloadUID ||
+				q4Profile.AnalysisBasis.WorkloadGeneration != profile.AnalysisBasis.WorkloadGeneration ||
+				q4Profile.AnalysisBasis.WorkloadResourceVersion != profile.AnalysisBasis.WorkloadResourceVersion {
+				return ProfileSkeleton{}, errors.New("analysis: Q4 incident identity does not match Profile basis")
+			}
+			profile.Q4Scan = &q4Profile
+		}
+	}
 	return profile, nil
 }
 
@@ -498,6 +532,11 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 	q1Started := false
 	q1Status := ""
 	var q1ExecutionErr error
+	var q1Persisted Q1PersistedResult
+	var q2Persisted Q2PersistedResult
+	var q3Persisted Q3PersistedResult
+	var q4Analysis *q4incident.Analysis
+	q1CoverageComplete, q2CoverageComplete, q3CoverageComplete, q4CoverageComplete := false, false, false, false
 	if s.q1Scanner != nil {
 		if assessment.State == domain.FreshnessStale {
 			q1ExecutionErr = errors.New("analysis basis changed before Q1 scan")
@@ -512,6 +551,8 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 			outcome := s.q1Scanner.Scan(ctx, Q1ScanRequest{Run: run, Context: workloadContext})
 			q1Status = outcome.Status
 			persisted, processErr := s.q1Results.Process(ctx, run, outcome)
+			q1Persisted = persisted
+			q1CoverageComplete = persisted.MetadataPersisted && persisted.CompleteCoverage
 			if persisted.MetadataPersisted {
 				if persisted.Evidence.EvidenceID == "" || persisted.Outcome.AnalysisRunID != run.AnalysisRunID {
 					processErr = errors.Join(processErr, errors.New("Q1 persisted result identity is inconsistent"))
@@ -543,6 +584,8 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 	q3Started := false
 	var q3ExecutionErr error
 	q3CoverageIncomplete := false
+	q4Started := false
+	var q4ExecutionErr error
 
 	if s.q2Scanner != nil {
 		if assessment.State == domain.FreshnessStale {
@@ -561,6 +604,8 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 			if outcome.ResultHandle != nil {
 				q2Status = outcome.ScannerStatus
 				persisted, processErr := s.q2Results.Process(ctx, run, outcome)
+				q2Persisted = persisted
+				q2CoverageComplete = persisted.MetadataPersisted && persisted.CompleteCoverage
 				if persisted.MetadataPersisted {
 					if persisted.Evidence.EvidenceID == "" || persisted.ScannerStatus != outcome.ScannerStatus {
 						processErr = errors.Join(processErr, errors.New("Q2 persisted result identity or scanner status is inconsistent"))
@@ -611,6 +656,8 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 				q3ExecutionErr = errors.New("persist Q3 AnalysisBasis failed")
 			} else {
 				persisted, processErr := s.q3Results.ProcessQ3(ctx, run, outcome)
+				q3Persisted = persisted
+				q3CoverageComplete = persisted.MetadataPersisted && persisted.CompleteCoverage
 				if persisted.MetadataPersisted {
 					processErr = errors.Join(processErr, appendPersistedQ3Outputs(&run, run.AnalysisRunID, persisted))
 				}
@@ -640,7 +687,42 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 			}
 		}
 	}
-	if (q1Started || q2Started || q3Started) && executionErr == nil && q1ExecutionErr == nil && q3ExecutionErr == nil {
+	if s.q4Incidents != nil {
+		q4Started = true
+		setRunStage(run, domain.StageQ4, domain.StageStatusRunning, domain.FreshnessUnknown, "")
+		if err := s.runs.Update(ctx, run); err != nil {
+			s.failRun(ctx, run, errors.New("persist analysis basis before Q4 correlation failed"))
+			return nil
+		}
+		if run.InputBasis == nil || run.InputBasis.WorkloadUID != run.WorkloadRef.UID {
+			q4ExecutionErr = errors.New("Q4 analysis basis does not match Workload identity")
+		} else {
+			result, err := s.q4Incidents.AnalyzeAndPersist(ctx, q4incident.Request{
+				AnalysisRunID: run.AnalysisRunID,
+				WorkloadRef:   run.WorkloadRef,
+				AnalysisBasis: *run.InputBasis,
+				AnalysisAt:    s.clk.Now().UTC(),
+			})
+			if err != nil {
+				q4ExecutionErr = err
+			} else if result.AnalysisRunID != run.AnalysisRunID || result.WorkloadRef.UID != run.WorkloadRef.UID || result.AnalysisBasis.WorkloadUID != run.WorkloadRef.UID {
+				q4ExecutionErr = errors.New("Q4 result identity is inconsistent")
+			} else {
+				q4Analysis = &result
+				q4CoverageComplete = result.CompleteCoverage
+				appendQ4IncidentOutputRefs(&run, result)
+				if !result.CompleteCoverage {
+					setRunStage(run, domain.StageQ4, domain.StageStatusSucceeded, domain.FreshnessUnknown, "Q4 runtime source coverage is incomplete; no-event results do not imply safety")
+				} else {
+					setRunStage(run, domain.StageQ4, domain.StageStatusSucceeded, domain.FreshnessUnknown, "Q4 event correlation completed for the declared collection window")
+				}
+			}
+		}
+		if q4ExecutionErr != nil {
+			setRunStage(run, domain.StageQ4, domain.StageStatusFailed, domain.FreshnessUnknown, "Q4 incident correlation failed")
+		}
+	}
+	if (q1Started || q2Started || q3Started || q4Started) && executionErr == nil && q1ExecutionErr == nil && q3ExecutionErr == nil && q4ExecutionErr == nil {
 		// 保留初始 Basis 做扫描输入，并在扫描后再次检查当前版本。
 		// 若扫描期间对象变化，持久化结果仍是绑定旧 Basis 的历史证据，
 		// 但本次 Run 必须降级为 PARTIAL，Q2 视图标记 STALE。
@@ -655,38 +737,43 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 			if q3Started {
 				setRunStage(run, domain.StageQ3, domain.StageStatusStale, assessment.State, "analysis basis changed during Q3 analysis; persisted result is historical")
 			}
+			if q4Started {
+				setRunStage(run, domain.StageQ4, domain.StageStatusStale, assessment.State, "analysis basis changed during Q4 correlation; results remain bound to the captured Workload UID")
+			}
 		}
 	}
 
 	// Run status 描述整体计划覆盖；只接入 Q2 时保留已分析阶段，但整体
 	// AnalysisRun 必须为 PARTIAL，因为 Q1/Q3/Q4 尚未执行。
 	finalStatus := domain.RunStatusSucceeded
-	if assessment.State == domain.FreshnessStale {
+	anyAnalyzerConfigured := s.q1Scanner != nil || s.q2Scanner != nil || s.q3Scanner != nil || s.q4Incidents != nil
+	allAnalyzersConfigured := s.q1Scanner != nil && s.q2Scanner != nil && s.q3Scanner != nil && s.q4Incidents != nil
+	combinedErr := errors.Join(q1ExecutionErr, executionErr, q3ExecutionErr, q4ExecutionErr)
+	switch {
+	case assessment.State == domain.FreshnessStale:
 		finalStatus = domain.RunStatusPartial
-	}
-	if s.q2Scanner != nil || s.q1Scanner != nil || s.q3Scanner != nil {
-		combinedErr := errors.Join(q1ExecutionErr, executionErr, q3ExecutionErr)
-		if combinedErr != nil {
-			if assessment.State == domain.FreshnessStale {
-				finalStatus = domain.RunStatusPartial
-			} else {
-				finalStatus = domain.RunStatusFailed
-			}
-		} else {
-			finalStatus = domain.RunStatusPartial
-		}
+	case combinedErr != nil:
+		finalStatus = domain.RunStatusFailed
+	case anyAnalyzerConfigured && !allAnalyzersConfigured:
+		finalStatus = domain.RunStatusPartial
+	case allAnalyzersConfigured && !(q1CoverageComplete && q2CoverageComplete && q3CoverageComplete && q4CoverageComplete &&
+		stageFresh(run, domain.StageQ1) && stageFresh(run, domain.StageQ2) && stageFresh(run, domain.StageQ3) &&
+		stageSucceeded(run, domain.StageQ4)):
+		finalStatus = domain.RunStatusPartial
 	}
 
 	completed := s.clk.Now().UTC()
 	run.CompletedAt = &completed
 	run.Status = finalStatus
-	combinedExecutionErr := errors.Join(q1ExecutionErr, executionErr, q3ExecutionErr)
+	combinedExecutionErr := combinedErr
 	if combinedExecutionErr != nil {
 		run.Error = safeExecutionFailure(combinedExecutionErr)
 	} else if finalStatus == domain.RunStatusPartial && assessment.State == domain.FreshnessStale {
 		run.Error = "context changed during analysis: " + assessment.Detail
-	} else if (s.q2Scanner != nil || s.q1Scanner != nil || s.q3Scanner != nil) && finalStatus == domain.RunStatusPartial {
-		run.Error = "analysis is partial: stages outside Q1/Q2/Q3 were not executed"
+	} else if anyAnalyzerConfigured && !allAnalyzersConfigured && finalStatus == domain.RunStatusPartial {
+		run.Error = "analysis is partial: stages outside the configured Q1-Q4 analyzers were not executed"
+	} else if finalStatus == domain.RunStatusPartial {
+		run.Error = "analysis is partial: one or more stage coverage or freshness gates are incomplete"
 	}
 
 	profile := s.buildProfile(run, workloadContext, assessment)
@@ -699,6 +786,30 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 	if s.q3Scanner != nil {
 		applyQ3ProfileState(&profile, run, q3CoverageIncomplete, q3ExecutionErr)
 	}
+	if s.q4Incidents != nil {
+		applyQ4ProfileState(&profile, run, q4ExecutionErr)
+	}
+	var q5Decision *domain.RiskDecision
+	if s.q5Engine != nil {
+		q5Assessment, q5Err := s.evaluateQ5(ctx, run, q1Persisted, q2Persisted, q3Persisted, q4Analysis)
+		if q5Err != nil {
+			// Q5 evaluation infrastructure failure is a failed AnalysisRun. The
+			// original Q1-Q4 Evidence remains historical and is not rewritten.
+			run.Status = domain.RunStatusFailed
+			run.Error = "Q5 risk evaluation failed"
+			q5Assessment = q5risk.Assessment{Blockers: []q5risk.GateBlocker{{Code: "Q5_EVALUATION_FAILED", Detail: "确定性风险引擎未能完成本次评估。"}}, StageSummaries: []q5risk.StageSummary{}, RefreshRecommendations: []string{}}
+			profile.RunStatus = run.Status
+			profile.FailureReason = run.Error
+			applyQ5RiskProfile(&profile, q5Assessment, false)
+		} else {
+			q5Decision = q5Assessment.Decision
+			if q5Decision != nil {
+				appendOutputRef(&run, domain.ObjectRef{Type: domain.RefTypeRiskDecision, ID: q5Decision.RiskDecisionID})
+			}
+			profile.RunStatus = run.Status
+			applyQ5RiskProfile(&profile, q5Assessment, true)
+		}
+	}
 	finalizeCtx, finalizeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer finalizeCancel()
 
@@ -707,7 +818,12 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 			s.logger.Error("failed to persist workload context", "analysis_run_id", run.AnalysisRunID, "error", err)
 		}
 	}
-	if s.profiles != nil {
+	if s.q5Finalizer != nil {
+		if err := s.q5Finalizer.FinalizeQ5(finalizeCtx, run, profile, q5Decision); err != nil {
+			s.failRun(finalizeCtx, run, errors.New("persist Q5 terminal transaction failed"))
+			return nil
+		}
+	} else if s.profiles != nil {
 		if err := s.profiles.Save(finalizeCtx, run.AnalysisRunID, profile); err != nil {
 			// Profile 保存失败必须让运行失败：否则 GET /analyses/{id} 会显示成功，
 			// 但用户拿不到任何结果。
@@ -716,14 +832,16 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 		}
 	}
 
-	if err := s.runs.Update(finalizeCtx, run); err != nil {
-		// A transient final metadata failure must not leave the claimed Run in
-		// RUNNING until the next process restart. Record a bounded FAILED fact;
-		// Q2 Evidence/Finding remain historical outputs and are never rescanned.
-		s.logger.Error("failed to finalize analysis run", "analysis_run_id", run.AnalysisRunID,
-			"error_class", "terminal_state_persist_failed")
-		s.failRun(finalizeCtx, run, errors.New("analysis terminal state persistence failed"))
-		return nil
+	if s.q5Finalizer == nil {
+		if err := s.runs.Update(finalizeCtx, run); err != nil {
+			// A transient final metadata failure must not leave the claimed Run in
+			// RUNNING until the next process restart. Record a bounded FAILED fact;
+			// Q2 Evidence/Finding remain historical outputs and are never rescanned.
+			s.logger.Error("failed to finalize analysis run", "analysis_run_id", run.AnalysisRunID,
+				"error_class", "terminal_state_persist_failed")
+			s.failRun(finalizeCtx, run, errors.New("analysis terminal state persistence failed"))
+			return nil
+		}
 	}
 
 	s.logger.Info("analysis run finished",
@@ -776,6 +894,169 @@ func appendPersistedQ3Outputs(run *domain.AnalysisRun, analysisRunID string, res
 		}
 	}
 	return outputErr
+}
+
+func appendQ4IncidentOutputRefs(run *domain.AnalysisRun, result q4incident.Analysis) {
+	if run == nil {
+		return
+	}
+	seen := make(map[string]bool, len(run.OutputRefs))
+	for _, ref := range run.OutputRefs {
+		seen[string(ref.Type)+":"+ref.ID] = true
+	}
+	for _, record := range result.Incidents {
+		id := record.Incident.IncidentID
+		incidentKey := string(domain.RefTypeRuntimeIncident) + ":" + id
+		if id != "" && !seen[incidentKey] {
+			run.OutputRefs = append(run.OutputRefs, domain.ObjectRef{Type: domain.RefTypeRuntimeIncident, ID: id})
+			seen[incidentKey] = true
+		}
+		for _, evidence := range record.Incident.EvidenceRefs {
+			if evidence.EvidenceID == "" {
+				continue
+			}
+			evidenceKey := string(domain.RefTypeEvidence) + ":" + evidence.EvidenceID
+			if seen[evidenceKey] {
+				continue
+			}
+			run.OutputRefs = append(run.OutputRefs, domain.ObjectRef{Type: domain.RefTypeEvidence, ID: evidence.EvidenceID})
+			seen[evidenceKey] = true
+		}
+	}
+}
+
+func appendOutputRef(run *domain.AnalysisRun, ref domain.ObjectRef) {
+	if run == nil || ref.ID == "" {
+		return
+	}
+	for _, existing := range run.OutputRefs {
+		if existing.Type == ref.Type && existing.ID == ref.ID {
+			return
+		}
+	}
+	run.OutputRefs = append(run.OutputRefs, ref)
+}
+
+func (s *Service) evaluateQ5(ctx context.Context, run domain.AnalysisRun, q1Result Q1PersistedResult, q2Result Q2PersistedResult, q3Result Q3PersistedResult, q4Result *q4incident.Analysis) (q5risk.Assessment, error) {
+	if ctx == nil || ctx.Err() != nil {
+		return q5risk.Assessment{}, errors.New("Q5 context cancelled")
+	}
+	input := q5risk.Input{Run: run, Evidence: []domain.Evidence{}, Findings: []domain.Finding{}, RuntimeEvidence: []domain.Evidence{}}
+	if q1Result.MetadataPersisted {
+		input.Evidence = append(input.Evidence, q1Result.Evidence)
+		input.Findings = append(input.Findings, q1Result.Findings...)
+		input.Q1 = q5risk.Q1Context{ScanStatus: q1Result.Outcome.Status, CompleteCoverage: q1Result.CompleteCoverage}
+		for _, image := range q1Result.Outcome.Images {
+			input.Q1.Images = append(input.Q1.Images, q5risk.Q1Image{Digest: image.Image.Digest, RuntimeConfirmed: image.RuntimeConfirmed,
+				ScanStatus: image.ScanStatus, SignatureStatus: image.Signature.Status})
+		}
+	}
+	if q2Result.MetadataPersisted {
+		input.Evidence = append(input.Evidence, q2Result.Evidence)
+		input.Findings = append(input.Findings, q2Result.Findings...)
+		input.Q2.ScannerStatus = q2Result.ScannerStatus
+		input.Q2.CompleteCoverage = q2Result.CompleteCoverage
+		if facts, ok := decodeQ2SecurityFacts(q2Result.Evidence.Attributes["pod_security_facts"]); ok {
+			input.Q2.PodSecurity = facts
+		}
+	}
+	if q3Result.MetadataPersisted {
+		input.Evidence = append(input.Evidence, q3Result.Evidence)
+		input.Evidence = append(input.Evidence, q3Result.AdditionalEvidence...)
+		input.Findings = append(input.Findings, q3Result.Findings...)
+		input.Q3 = q3Result.RiskContext
+		if !q3Result.CompleteCoverage {
+			input.Q3.CompleteCoverage = false
+		}
+	}
+	if q4Result != nil {
+		input.Q4 = q4Result
+		ids := make(map[string]bool)
+		for _, record := range q4Result.Incidents {
+			for _, event := range record.Timeline {
+				if event.EvidenceID != "" {
+					ids[event.EvidenceID] = true
+				}
+			}
+		}
+		runtimeIDs := make([]string, 0, len(ids))
+		for id := range ids {
+			runtimeIDs = append(runtimeIDs, id)
+		}
+		sort.Strings(runtimeIDs)
+		if len(runtimeIDs) > 0 {
+			rows, err := s.q5RuntimeEvidence.ListByIDs(ctx, runtimeIDs)
+			if err != nil {
+				if ctx.Err() != nil {
+					return q5risk.Assessment{}, errors.New("Q5 runtime Evidence read cancelled")
+				}
+				input.PreparationErrors = append(input.PreparationErrors, "Q4_RUNTIME_EVIDENCE_READ_FAILED")
+			} else {
+				input.RuntimeEvidence = rows
+			}
+		}
+	}
+	riskID, err := s.ids.NewID(domain.PrefixRisk)
+	if err != nil {
+		return q5risk.Assessment{}, errors.New("Q5 risk decision ID generation failed")
+	}
+	return s.q5Engine.Evaluate(input, q5risk.DecisionMetadata{RiskDecisionID: riskID, CreatedAt: s.clk.Now().UTC()})
+}
+
+func decodeQ2SecurityFacts(value any) (q5risk.PodSecurityFacts, bool) {
+	if value == nil {
+		return q5risk.PodSecurityFacts{}, false
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return q5risk.PodSecurityFacts{}, false
+	}
+	var facts q5risk.PodSecurityFacts
+	if err := json.Unmarshal(data, &facts); err != nil {
+		return q5risk.PodSecurityFacts{}, false
+	}
+	return facts, true
+}
+
+func applyQ5RiskProfile(profile *ProfileSkeleton, assessment q5risk.Assessment, evaluated bool) {
+	if profile == nil {
+		return
+	}
+	profile.Q5Risk = &Q5RiskProfile{
+		Evaluated: evaluated, Authoritative: assessment.Authoritative, RiskDecisionID: assessment.RiskDecisionID,
+		Decision: assessment.Decision, Blockers: append([]q5risk.GateBlocker(nil), assessment.Blockers...),
+		StageSummaries:         append([]q5risk.StageSummary(nil), assessment.StageSummaries...),
+		RefreshRecommendations: append([]string(nil), assessment.RefreshRecommendations...),
+	}
+	for i := range profile.StageAnalysis {
+		if profile.StageAnalysis[i].Stage != "Q5" {
+			continue
+		}
+		profile.StageAnalysis[i].RiskLevel = nil
+		if !evaluated {
+			profile.StageAnalysis[i].State = StageAnalysisFailed
+			profile.StageAnalysis[i].Note = "确定性风险引擎未能完成评估；没有生成 RiskDecision。"
+		} else if assessment.Decision == nil {
+			profile.StageAnalysis[i].State = StageAnalysisSucceeded
+			codes := make([]string, 0, len(assessment.Blockers))
+			for _, blocker := range assessment.Blockers {
+				codes = append(codes, blocker.Code)
+			}
+			profile.StageAnalysis[i].Note = "统一风险决策暂不可判定：" + strings.Join(codes, ", ")
+		} else {
+			profile.StageAnalysis[i].State = StageAnalysisSucceeded
+			profile.StageAnalysis[i].RiskLevel = domain.RiskPtr(assessment.Decision.UnifiedRiskLevel)
+			profile.StageAnalysis[i].Note = "确定性 RiskDecision 已生成；Confidence 表示证据强度，不改变风险等级。"
+			profile.Profile.UnifiedRiskLevel = domain.RiskPtr(assessment.Decision.UnifiedRiskLevel)
+			profile.Profile.PriorityScore = domain.IntPtr(assessment.Decision.PriorityScore)
+			profile.Profile.Confidence = domain.ConfidencePtr(assessment.Decision.Confidence)
+			profile.Profile.DecisionState = domain.DecisionStatePtr(assessment.Decision.DecisionState)
+			profile.Profile.StageRisks = append([]domain.StageRisk(nil), assessment.Decision.StageRisks...)
+			profile.Profile.TopRiskDriverRefs = append([]domain.ObjectRef(nil), assessment.Decision.KeyDriverRefs...)
+		}
+		break
+	}
+	profile.NotAnalyzedStages = NotAnalyzedStageList(profile.StageAnalysis)
 }
 
 func safeExecutionFailure(err error) string {
@@ -882,6 +1163,41 @@ func applyQ3ProfileState(profile *ProfileSkeleton, run domain.AnalysisRun, cover
 	profile.NotAnalyzedStages = NotAnalyzedStageList(profile.StageAnalysis)
 }
 
+func applyQ4ProfileState(profile *ProfileSkeleton, run domain.AnalysisRun, executionErr error) {
+	if profile == nil {
+		return
+	}
+	for i := range profile.StageAnalysis {
+		if profile.StageAnalysis[i].Stage != string(domain.StageQ4) {
+			continue
+		}
+		for _, stage := range run.StageStatuses {
+			if stage.Stage != domain.StageQ4 {
+				continue
+			}
+			switch stage.Status {
+			case domain.StageStatusSucceeded:
+				profile.StageAnalysis[i].State = StageAnalysisSucceeded
+			case domain.StageStatusFailed:
+				profile.StageAnalysis[i].State = StageAnalysisFailed
+			case domain.StageStatusStale:
+				profile.StageAnalysis[i].State = StageAnalysisStale
+			case domain.StageStatusRunning:
+				profile.StageAnalysis[i].State = StageAnalysisRunning
+			default:
+				profile.StageAnalysis[i].State = StageAnalysisNotAnalyzed
+			}
+			profile.StageAnalysis[i].Note = stage.Error
+			break
+		}
+		if executionErr != nil && profile.StageAnalysis[i].Note == "" {
+			profile.StageAnalysis[i].Note = "Q4 incident correlation failed"
+		}
+		break
+	}
+	profile.NotAnalyzedStages = NotAnalyzedStageList(profile.StageAnalysis)
+}
+
 func sameWorkloadIdentity(left, right domain.WorkloadRef) bool {
 	return left.Cluster == right.Cluster && left.Namespace == right.Namespace && left.Kind == right.Kind &&
 		left.Name == right.Name && left.UID == right.UID && left.APIVersion == right.APIVersion
@@ -899,6 +1215,24 @@ func setRunStage(run domain.AnalysisRun, stage domain.FindingStage, status domai
 	run.StageStatuses = append(run.StageStatuses, domain.StageRunStatus{
 		Stage: stage, Status: status, Freshness: freshness, Error: safeError,
 	})
+}
+
+func stageFresh(run domain.AnalysisRun, target domain.FindingStage) bool {
+	for _, status := range run.StageStatuses {
+		if status.Stage == target {
+			return status.Status == domain.StageStatusSucceeded && status.Freshness == domain.FreshnessFresh
+		}
+	}
+	return false
+}
+
+func stageSucceeded(run domain.AnalysisRun, target domain.FindingStage) bool {
+	for _, status := range run.StageStatuses {
+		if status.Stage == target {
+			return status.Status == domain.StageStatusSucceeded
+		}
+	}
+	return false
 }
 
 func liveQ2Failure(outcome Q2ScanOutcome) error {
@@ -1106,6 +1440,16 @@ func applyQ2ProfileState(profile *ProfileSkeleton, run domain.AnalysisRun, scann
 
 // failRun 把运行落为 FAILED，并写入非敏感的失败原因。
 func (s *Service) failRun(_ context.Context, run domain.AnalysisRun, cause error) {
+	// A failed COMMIT may have an uncertain outcome. Re-read before recording a
+	// fallback failure so a terminal SUCCEEDED row (and its RiskDecision) is not
+	// downgraded after an already committed Q5 transaction.
+	writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if persisted, err := s.runs.GetByID(writeCtx, run.AnalysisRunID); err == nil && persisted.Status.IsTerminal() {
+		s.logger.Warn("analysis failure handling observed an already terminal run",
+			"analysis_run_id", run.AnalysisRunID, "status", string(persisted.Status))
+		return
+	}
 	completed := s.clk.Now().UTC()
 	run.Status = domain.RunStatusFailed
 	run.CompletedAt = &completed
@@ -1123,8 +1467,6 @@ func (s *Service) failRun(_ context.Context, run domain.AnalysisRun, cause error
 	// Worker cancellation must stop scanners and readers, but must not prevent
 	// the terminal lifecycle fact from being recorded. Use a short bounded
 	// cleanup context for this final metadata write.
-	writeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	if err := s.runs.Update(writeCtx, run); err != nil {
 		s.logger.Error("failed to record analysis failure", "analysis_run_id", run.AnalysisRunID,
 			"error_class", "terminal_state_persist_failed")

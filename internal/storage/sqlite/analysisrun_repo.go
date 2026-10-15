@@ -172,9 +172,9 @@ func (r *AnalysisRunRepo) ClaimPending(ctx context.Context, analysisRunID string
 
 // Update replaces an existing AnalysisRun and its basis.
 //
-// It is used for status transitions. A run that has already reached a terminal
-// status (SUCCEEDED / PARTIAL / FAILED / INVALIDATED) may not return to RUNNING:
-// that would let a completed run mint a second authoritative RiskDecision.
+// It is used for status transitions. Once terminal (SUCCEEDED / PARTIAL / FAILED /
+// INVALIDATED), a run cannot change status again. This also protects against
+// downgrading a Q5 transaction whose COMMIT response was ambiguous.
 func (r *AnalysisRunRepo) Update(ctx context.Context, run domain.AnalysisRun) error {
 	if err := requireContext(ctx); err != nil {
 		return err
@@ -190,8 +190,8 @@ func (r *AnalysisRunRepo) Update(ctx context.Context, run domain.AnalysisRun) er
 	if err != nil {
 		return err
 	}
-	if isTerminalRunStatus(existing.Status) && run.Status == domain.RunStatusRunning {
-		return fmt.Errorf("%w: analysis run %s cannot return from %s to RUNNING",
+	if isTerminalRunStatus(existing.Status) {
+		return fmt.Errorf("%w: terminal analysis run %s is immutable (status %s)",
 			storage.ErrConflict, run.AnalysisRunID, existing.Status)
 	}
 

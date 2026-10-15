@@ -78,7 +78,18 @@ func (r *controlledQ2Results) Process(_ context.Context, run domain.AnalysisRun,
 	r.calls++
 	r.lastRunID = run.AnalysisRunID
 	r.basisSeen = run.InputBasis != nil && run.InputBasis.WorkloadUID == deploymentUID
-	return r.result, r.err
+	result := r.result
+	result.Evidence.AnalysisRunID = run.AnalysisRunID
+	result.Evidence.SchemaVersion = domain.SchemaVersion
+	result.Evidence.EvidenceType = "SCAN_RESULT"
+	result.Evidence.SubjectRef = domain.Subject{Kind: domain.SubjectKindWorkload, Workload: &run.WorkloadRef}
+	result.Evidence.CollectedAt = run.StartedAt.Add(time.Second)
+	result.Evidence.ProducerVersion = "1"
+	if result.Evidence.Attributes == nil {
+		result.Evidence.Attributes = map[string]any{}
+	}
+	result.Evidence.Attributes["analysis_basis"] = run.InputBasis
+	return result, r.err
 }
 
 func (r *controlledQ2Results) snapshot() (calls int, runID string, basisSeen bool) {

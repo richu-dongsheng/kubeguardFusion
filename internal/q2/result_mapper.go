@@ -163,14 +163,17 @@ func (m *ResultMapper) Map(run domain.AnalysisRun, outcome LiveScanOutcome) (Map
 			"scanner_version":         result.ScannerVersion,
 			"scanner_status":          string(result.Status),
 			"analysis_basis":          safeBasis(*run.InputBasis),
-			"finding_count":           result.FindingCounts.Total,
-			"unknown_finding_count":   result.FindingCounts.Unknown,
-			"skipped_resource_count":  result.ResourceCounts.Skipped,
-			"resource_counts":         safeResourceCounts(result.ResourceCounts),
-			"coverage_complete":       result.Status == kubeguard.StatusCompleted && unknownCount == 0,
-			"skipped_resources":       safeSkippedResources(result.SkippedResources),
-			"scanner_diagnostics":     safeScannerDiagnostics(result.Diagnostics),
-			"mapper_diagnostics":      safeMapperDiagnostics(diagnostics),
+			// A tiny, explicit projection supports the approved Q5 context rules.
+			// The raw Deployment and the normalized manifest are never persisted.
+			"pod_security_facts":     outcome.Source.PodSecurity,
+			"finding_count":          result.FindingCounts.Total,
+			"unknown_finding_count":  result.FindingCounts.Unknown,
+			"skipped_resource_count": result.ResourceCounts.Skipped,
+			"resource_counts":        safeResourceCounts(result.ResourceCounts),
+			"coverage_complete":      result.Status == kubeguard.StatusCompleted && unknownCount == 0,
+			"skipped_resources":      safeSkippedResources(result.SkippedResources),
+			"scanner_diagnostics":    safeScannerDiagnostics(result.Diagnostics),
+			"mapper_diagnostics":     safeMapperDiagnostics(diagnostics),
 		},
 	}
 

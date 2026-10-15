@@ -349,15 +349,23 @@ TASK-M3-Q3-002 Network Exposure / NetworkPolicy / Potential Attack Path —— P
 
 ---
 
+## TASK-M4-Q4-002：Runtime Incident Correlation + AnalysisRun 集成
+
+截至 2026-10-14，已完成基于已持久化 Q4 Runtime Evidence 的确定性 Incident 关联，并接入现有 AnalysisRun Worker、Profile DTO 和只读查询 `GET /api/v1/analyses/{id}/incidents`。不新增 Worker/Queue；Q4 失败单独记录，不删除或覆盖 Q1–Q3 结果。Q4 Stage 表示关联执行情况，来源真实性和采集覆盖仍由独立字段/诊断表达；未覆盖、无事件和未连接来源均不表示安全。
+
+关联采用半开分析窗口 `[AnalysisAt - 24h, AnalysisAt)`。只有 Event Time 精确、归属已解析、Cluster/Namespace/Workload UID 一致、Pod UID 非空且 Event Evidence 匹配的事件可参与。Falco 按同 Pod UID、同 Rule 在最多 5 分钟跨度内去重聚合；Tetragon 仅作为辅助证据，要求同 Cluster/Workload/Pod UID、与 Falco 相差不超过 5 分钟，并至少有可比的 Container ID 或 Process 身份；相互冲突的身份拒绝关联，每条 Tetragon 事件只匹配最近的候选。Falco Priority 原值保留于 Timeline；Q4 Runtime Threat Severity 采用文档化的保守映射并带未知 Priority 诊断，不作为 Q5 Unified Risk。未验证导入保持 POTENTIAL、LOW Confidence、OPEN，不断言入侵。
+
+RuntimeIncident 保留 Workload、Pod UID、时间线、Evidence 引用、Provenance、覆盖摘要、关联理由、断言层级、Basis 与历史版本未知诊断。完整来源哈希/采集窗口放在 Analysis 级 DTO；每个 Incident 只重复有界覆盖摘要，避免放大持久化/API 内容。Q4 不新增 Finding 或 RiskDecision。migration v9 在现有 SQLite 中以事务保存每 Run 的分析快照、Incident、Run/Incident 与事件/Evidence 关系；同一 Run 且 Workload/Basis 相同的重试读取既有快照，身份或 Basis 改变则冲突；跨 Run 按稳定关联键复用 Incident ID，事件不能关联到多个 Incident。v7→v9 增量迁移与旧 Q4 Evidence 保留有测试。
+
+验证：最新 `go test -p 1 -count=1 ./cmd/... ./internal/...`、`go vet ./...`、Q4 Runtime/Incident、SQLite 与 Analysis Worker 的 `go test -race`、`gofmt -l ./cmd ./internal` 和 `git diff --check` 通过。测试覆盖 Falco-only、双源严格匹配、跨 Pod/容器/进程隔离、分析窗口边界、Basis 重试、覆盖不足、SQLite 幂等/事务/重启、Worker 状态和 API。真实 Falco/Tetragon 传感器导出尚未验收；仅有真实格式 Fixture/本地导入测试。人工步骤见 `docs/testing/q4-002-acceptance.md`。
+
 ## 8. Next Task
 
 ```text
-TASK-M2-Q1-001 代码与自动化测试完成，等待 Project Owner 手动运行隔离 Trivy digest 集成测试，并执行真实 K3s → Go → SQLite → React UI 验收。
-隔离 Trivy 测试变量为 `KUBEGUARD_Q1_REAL_SCAN=1`、`KUBEGUARD_TRIVY_EXECUTABLE`、`KUBEGUARD_TRIVY_CACHE_DIR`；运行方式见最终交付报告。Cosign 只有在本地配置明确的可信公钥或精确证书身份/issuer 后才会验签；未配置时如实显示 NOT_CONFIGURED。
-完成真实验收后由 Project Owner 审查 Q1/Q2 结果与数据关系，再确定后续 M2 范围；不从扫描结果推导 RiskDecision，不改动冻结模型。
+TASK-M4-Q5-001：确定性 Risk Engine、Q1–Q4 Freshness/Coverage Gate、AnalysisRun Worker 接线、RiskDecision SQLite 原子持久化及 Profile 读取已实现，等待 Project Owner 审查。
+Golden Fixture 覆盖完整决策路径；当前人工 Q1–Q4 来源尚未全部满足权威 Gate，因此真实数据可能只产生非权威阶段摘要与阻断诊断。
 
-Q1 的隔离 Trivy digest、Cosign 信任策略和真实 K3s/UI 联合验收，以及 Q3-001/Q3-002 的真实 K3s 只读验收仍待 Project Owner 执行。Q3 网络只读实验还需分别验证 services、endpointslices、networkpolicies、pods、namespaces 及 Cilium CRD 的权限；RBAC 读取授权不代表这些资源已授权。
-进入 Q4 前可复用 Q3 的版本化资源快照、AnalysisRun/Evidence 关联与安全诊断；Q4 应另行定义具备时间范围和来源身份的结构化 Hubble/Falco/Tetragon Flow 接口。当前没有运行时 Flow 接入，未观察到流量不得解释为不存在路径。
+Project Owner 的真实验收仍包括：Q1 Trivy digest/Cosign 策略与 UI、Q3 Network 资源只读权限、Q4 Falco/Tetragon JSONL 导出及 API 关系。Q4 验收步骤见 `docs/testing/q4-002-acceptance.md`；Fixture PASS 不代表传感器真实性，未观察到事件不代表没有事件。
 ```
 
 ---
@@ -381,7 +389,9 @@ Q1 的隔离 Trivy digest、Cosign 信任策略和真实 K3s/UI 联合验收，�
   gopkg.in/yaml.v3, k8s.io/api, k8s.io/apimachinery, k8s.io/client-go（均 v0.35.9）, modernc.org/sqlite
 - 数据库迁移版本：v1（canonical metadata）→ v2（workload_contexts / workload_profiles）
   → v3（删除 analysis_state 列、风险列改为 nullable）→ v4（Q2 run uniqueness）
-  → v5（Q1 Trivy run uniqueness）→ v6（Q3 RBAC Evidence run uniqueness）。
+  → v5（Q1 Trivy run uniqueness）→ v6（Q3 RBAC Evidence）→ v7（Q3 Network Analyzer）
+  → v8（Q4 Runtime Events）→ v9（Q4 Runtime Incidents）→ v10（Q4 Attribution Audit）
+  → v11（Q5 RiskDecision per AnalysisRun）→ v12（Read-only Agent audit）。
   迁移必须能在既有库上增量执行，不要要求重建数据库。
 - AnalysisRunStatus 的终态判定统一使用 domain.AnalysisRunStatus.IsTerminal()，
   前端对应 isTerminalRunStatus()；不要在别处硬编码终态列表。
@@ -399,3 +409,35 @@ Q1 的隔离 Trivy digest、Cosign 信任策略和真实 K3s/UI 联合验收，�
 - 任何要写入 SourceHealth 或日志的探测失败原因都必须经 bootstrap.SafeProbeError 分类；
   不要把上游 error 原文透传（sourcehealth 的 sanitizeError 不脱敏，只截断）。
 ```
+
+## TASK-M4-Q4-001：运行时事件导入与 Evidence 闭环
+
+截至 2026-10-14，已实现本地受控 JSONL 导入 MVP：Falco JSON（time/rule/priority/tags/hostname/output_fields）与 Tetragon JSON（process_exec/process_exit）经独立解析器形成白名单 DTO；文件大小、行大小、事件数和解析时间均受限。来源事件 ID 以稳定 SHA-256 指纹保存，命令行仅保留参数数量，凭据样式字段脱敏。导入记录保留来源文件哈希、规范化 artifact 哈希、采集/导入时间、采集窗口、分析窗口及 FIXTURE/MANUAL_IMPORT 来源类型，真实性验证保持 false。
+
+事件优先按 Cluster + Namespace + Pod UID 查找当前 Pod，再复用 OwnerResolver 的 Pod→ReplicaSet→Deployment 链；删除 Pod 可使用按 UID 缓存的历史 owner。无法确定归属的事件留在 Q4 专用事件表并标记诊断；具备 Pod 对象身份时可保存 Pod 级 Evidence，不凭 Pod 名称猜 Deployment。SQLite migration v8 在原 SQLite 连接中新增导入、事件与关联表；每次导入的元数据、事件、Domain Evidence 在单事务提交，EvidenceFS 先写规范化脱敏 artifact，事务失败时清理新文件。事件按 source + 确定性事件键去重，跨 Falco/Tetragon 不合并。
+
+验证：`go test -p 1 -count=1 ./...`、`go vet ./...`、Q4/SQLite `go test -race`、gofmt 与 `git diff --check` 通过。Migration v8 的 v7 升级和已有 Evidence 保留测试通过。当前没有真实 Falco/Tetragon 传感器导出验收；Fixture PASS 不代表传感器真实性。导入事件不生成 Finding、Incident 或 RiskDecision。Q4 独立导入不是 AnalysisRun，因此不会伪造完整的事件时刻 AnalysisBasis；归属时间、Pod UID 和 Workload UID 会记录，Deployment 历史 generation/resourceVersion 仍待后续历史快照能力支持。
+
+## TASK-M4-Q5-001：确定性统一风险引擎
+
+截至 2026-10-15，已按 Owner 批准的 `heuristic-v1.0.0` 实现 Q5 风险引擎及 AnalysisRun 接线。引擎只消费本 Run 内经过 Workload UID、AnalysisBasis、时间、来源及 OutputRef 校验的 Q1–Q4 Evidence/Finding/RuntimeIncident；Gate 不通过时返回 blockers、阶段摘要与 refresh recommendations，不生成 RiskDecision、UnifiedRiskLevel 或 PriorityScore。Worker 先确定 Q1–Q4 和整体 AnalysisRun 终态，再执行 Q5；PARTIAL/FAILED/INVALIDATED 不生成权威结论。SUCCEEDED 仍需独立通过每个阶段 Gate。
+
+评分使用冻结的 Q1–Q3 Posture Max、Q4 Runtime Max、20 分总放大上限及 RISK.AMP.01/.02/.03；无风险驱动完整扫描为 0/LOW/NORMAL，Confidence 使用 Owner 确认的 MEDIUM。Cosign NOT_CONFIGURED、Trivy UNKNOWN Severity、Q3 覆盖不足、Q4 来源/归属不完整均阻断权威决策。Q4 没有来源完整性与事件真实性依据时，不推断运行时无风险。无明确可验证隔离条件时，高危结果保持 INVESTIGATE，不发出 CONTAINMENT_RECOMMENDED。
+
+RiskDecision、终态 AnalysisRun、最终 Profile 在现有 SQLite 上由单事务提交；migration v11 每个 AnalysisRun 仅允许一条决策。Evidence/Finding/Incident 引用仍通过冻结 Domain 关系追溯。Evidence 与扫描器结果不被 Q5 重写。终态 AnalysisRun 不允许状态转移或被后续失败处理降级，避免 SQLite Commit 结果不确定时出现已提交 RiskDecision 与 FAILED Run 并存。重复 finalization 返回受控冲突。
+
+Owner 确认无驱动时 Unified RiskDecision 与无驱动 StageRisk 的 Confidence 为 MEDIUM；该决策仅记录于本任务实现，不修改已批准的 07 校准文档。自动化测试包括完整无风险、Q1/Q2 Max、AMP.01/.02/.03、放大抑制与封顶、UNKNOWN/Cosign/Q3/Q4 Gate、身份与跨 Run 拒绝、Worker PARTIAL 不生成权威决策、SQLite 原子提交/回滚/重启和重复调用。Fixture 覆盖完整评分；真实 K3s 数据未由 Codex 访问，Owner 仍需运行 Q1–Q4 联合验收，并确认真实来源满足 Gate 后再审查 RiskDecision。
+
+Q4 Gate 额外校验 Runtime Evidence 的 `source_file_sha256` 与同一 Incident 的真实性声明、Analysis 来源覆盖文件摘要一致，并拒绝格式错误或重复的来源文件 SHA-256；这保证扫描事件、Incident 与来源证明保持可追溯绑定。Golden 测试覆盖 Evidence 哈希不匹配、Evidence 来源真实性不匹配及非法文件摘要。
+
+## TASK-M5-Q5-002：安全分析 Agent 核心
+
+截至 2026-10-15，已完成只读 Security Agent 的后端 MVP。Agent 只消费指定终态 AnalysisRun 的脱敏 Profile 投影，通过五个白名单只读工具完成有界 Tool Calling 循环；每次请求绑定 AnalysisRun、Workload UID、AnalysisBasis、Request ID，并保留 AI-generated / non-authoritative 审计记录。Agent 不计算、不写入或修改 RiskDecision，也不具备 Shell、kubectl、SQL、任意 URL、Kubernetes Write Plane 或原始 Evidence 读取能力。
+
+新增 OpenAI-compatible Provider Adapter：仅允许配置的精确公网 HTTPS DNS 主机，关闭代理和重定向，DNS 解析结果必须全部为公网地址，限制请求/响应体、超时、重试和错误泄露。Provider API Key 与 Agent API Bearer Token 使用不同环境变量；Agent 默认关闭，Agent 配置或凭据不可用只使 Agent 降级，不影响 Q1-Q5 核心服务。
+
+Agent Context 对 Evidence/Finding/RuntimeIncident 做字段白名单和敏感文本、命令、路径、Token 脱敏；工具结果附带采样时间、SourceHealth 和阶段状态。Q4 Incident 逐条校验 AnalysisRun、Workload UID、Incident/Evidence OutputRef、Timeline EventKey、Provenance 与 EvidenceRefs 一致，拒绝跨 Run、跨 Workload、重复或无支撑的运行时引用。结构化输出拒绝未知字段、重复 JSON key、越权引用、未有可信证据的 OBSERVED/CONFIRMED、缺少人工确认的建议，以及在没有权威 RiskDecision 时的 LOW/SAFE 结论；不完整、历史或未归属事件保持不确定性。
+
+SQLite migration v12 新增 Agent 审计表和成功结果幂等索引；事务保存成功与失败尝试，重启后可读取，当前策略版本为 `readonly-agent-v2`，旧 v1 审计记录仍可读取但不用于新执行结果复用。相关测试覆盖 Mock Provider、工具循环、身份隔离、Prompt Injection/敏感信息防泄露、预算/超时/取消、重复 JSON、Q4 引用校验、Provider 网络策略、SQLite 幂等/回滚/重启和 Agent 配置降级。
+
+本地验证：`gofmt -l ./cmd ./internal` 无输出；`go test -p 1 -count=1 ./...`、`go vet ./...`、Agent/OpenAI/API/Config/SQLite/Bootstrap/Server `go test -race` 与 `git diff --check` 通过。未读取真实 kubeconfig、Docker 凭据或外部 Provider；真实模型调用仍待 Project Owner 手动执行。HTTP 入口为 `POST /api/v1/analyses/{analysis_run_id}/agent`，要求独立 Agent Bearer Token；Provider 使用配置的 `provider_url`、`provider_model`、`provider_allowed_domains` 和两个环境变量注入密钥。
