@@ -80,7 +80,7 @@ func TestAgentRequiresExactPublicHTTPSDomainAndIndependentEnvironmentNames(t *te
 			c.Agent.ProviderAllowedDomains = []string{"127.0.0.1"}
 		}},
 		{"shared secret env name", func(c *config.Config) { c.Agent.APIBearerTokenEnv = c.Agent.ProviderAPIKeyEnv }},
-		{"missing cost ceiling", func(c *config.Config) { c.Agent.InputCostPerMillionMicros = 0; c.Agent.OutputCostPerMillionMicros = 0 }},
+		{"negative input price", func(c *config.Config) { c.Agent.InputCostPerMillionMicros = -1 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -449,6 +449,8 @@ func TestResolvePathsResolvesWriteKubeconfigToo(t *testing.T) {
 	cfg := config.Default()
 	cfg.Cluster.ReadKubeconfigPath = "./read.yaml"
 	cfg.Cluster.WriteKubeconfigPath = "./write.yaml"
+	cfg.Cluster.Context = "read-context"
+	cfg.Cluster.WriteContext = "write-context"
 
 	resolved, err := cfg.ResolvePaths(base)
 	if err != nil {
@@ -460,6 +462,9 @@ func TestResolvePathsResolvesWriteKubeconfigToo(t *testing.T) {
 	}
 	if got, want := resolved.Cluster.WriteKubeconfigPath, filepath.Join(base, "write.yaml"); got != want {
 		t.Errorf("write path = %q, want %q", got, want)
+	}
+	if resolved.Cluster.Context != "read-context" || resolved.Cluster.WriteContext != "write-context" {
+		t.Fatalf("kubeconfig contexts changed during path resolution: read=%q write=%q", resolved.Cluster.Context, resolved.Cluster.WriteContext)
 	}
 }
 
@@ -673,6 +678,32 @@ func TestClusterValidationAcceptsExistingFile(t *testing.T) {
 	}
 	if !cfg.Cluster.ReadPlaneConfigured() {
 		t.Error("ReadPlaneConfigured should be true for a configured path")
+	}
+}
+
+func TestWritePlaneValidationRequiresExactServerAndAllowlist(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "write-kubeconfig")
+	if err := os.WriteFile(path, []byte("apiVersion: v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Cluster.WriteEnabled = true
+	cfg.Cluster.WriteKubeconfigPath = path
+	cfg.Cluster.WriteClusterIdentity = "lab"
+	cfg.Cluster.WriteAllowedNamespace = "kgf"
+	cfg.Cluster.WriteAllowedDeploymentName = "demo"
+	cfg.Cluster.WriteAllowedDeploymentUID = "uid"
+	cfg.Cluster.ReadKubeconfigPath = path
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate accepted the read-plane kubeconfig for the write plane")
+	}
+	cfg.Cluster.ReadKubeconfigPath = ""
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate accepted write plane without exact server")
+	}
+	cfg.Cluster.WriteClusterServer = "https://api.example.test:6443"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate rejected complete write plane: %v", err)
 	}
 }
 

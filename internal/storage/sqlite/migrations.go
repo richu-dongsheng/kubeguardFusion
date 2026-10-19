@@ -483,6 +483,23 @@ var migrations = []migration{
 				WHERE status = 'SUCCEEDED'`,
 		},
 	},
+	{
+		Version: 13,
+		Name:    "response_actions_policy_gateway",
+		Statements: []string{
+			`CREATE TABLE IF NOT EXISTS response_actions (
+				action_id TEXT NOT NULL PRIMARY KEY, action_type TEXT NOT NULL, risk_class TEXT NOT NULL,
+				action_state TEXT NOT NULL, target_key TEXT NOT NULL, policy_version TEXT NOT NULL,
+				doc TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+			)`,
+			`CREATE TABLE IF NOT EXISTS response_action_audit (
+				audit_id INTEGER PRIMARY KEY AUTOINCREMENT, action_id TEXT NOT NULL, event TEXT NOT NULL,
+				operator_id TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', at TEXT NOT NULL,
+				doc TEXT NOT NULL, FOREIGN KEY(action_id) REFERENCES response_actions(action_id) ON DELETE CASCADE
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_response_action_audit_action ON response_action_audit(action_id, audit_id)`,
+		},
+	},
 }
 
 // SchemaVersion is the schema version this build expects after migration.

@@ -391,7 +391,8 @@ Project Owner ÁöÑÁúüÂÆûÈ™åÊî∂‰ªçÂåÖÊã¨ÔºöQ1 Trivy digest/Cosign Á≠ñÁï•‰∏é UI„ÄÅQ
   ‚Üí v3ÔºàÂà†Èô§ analysis_state Âàó„ÄÅÈ£éÈô©ÂàóÊîπ‰∏∫ nullableÔºâ‚Üí v4ÔºàQ2 run uniquenessÔºâ
   ‚Üí v5ÔºàQ1 Trivy run uniquenessÔºâ‚Üí v6ÔºàQ3 RBAC EvidenceÔºâ‚Üí v7ÔºàQ3 Network AnalyzerÔºâ
   ‚Üí v8ÔºàQ4 Runtime EventsÔºâ‚Üí v9ÔºàQ4 Runtime IncidentsÔºâ‚Üí v10ÔºàQ4 Attribution AuditÔºâ
-  ‚Üí v11ÔºàQ5 RiskDecision per AnalysisRunÔºâ‚Üí v12ÔºàRead-only Agent auditÔºâ„ÄÇ
+  ‚Üí v11ÔºàQ5 RiskDecision per AnalysisRunÔºâ‚Üí v12ÔºàRead-only Agent auditÔºâ
+  ‚Üí v13ÔºàResponseAction Policy Gateway ‰∏éËøΩÂä†ÂºèÂÆ°ËÆ°Ôºâ„ÄÇ
   ËøÅÁßªÂøÖÈ°ªËÉΩÂú®Êó¢ÊúâÂ∫ì‰∏äÂ¢ûÈáèÊâßË°åÔºå‰∏çË¶ÅË¶ÅÊ±ÇÈáçÂª∫Êï∞ÊçÆÂ∫ì„ÄÇ
 - AnalysisRunStatus ÁöÑÁªàÊÄÅÂà§ÂÆöÁªü‰∏Ä‰ΩøÁî® domain.AnalysisRunStatus.IsTerminal()Ôºå
   ÂâçÁ´ØÂØπÂ∫î isTerminalRunStatus()Ôºõ‰∏çË¶ÅÂú®Âà´Â§ÑÁ°¨ÁºñÁ†ÅÁªàÊÄÅÂàóË°®„ÄÇ
@@ -432,6 +433,14 @@ Q4 Gate È¢ùÂ§ñÊ†°È™å Runtime Evidence ÁöÑ `source_file_sha256` ‰∏éÂêå‰∏Ä Inciden
 
 ## TASK-M5-Q5-002ÔºöÂÆâÂÖ®ÂàÜÊûê Agent Ê†∏ÂøÉ
 
+## TASK-M5-Q5-003A: Policy Gateway
+
+2026-10-15: Added deterministic server-side action policy evaluation and SQLite response-action/audit persistence (migration v13). Risk classes are recomputed from frozen action types; R2/R3 remain preview/denied and R1 execution remains fail-closed because no independent Write Plane adapter, lab allowlist, or typed Kubernetes patch executor exists. Agent credentials are not accepted as operator authorization. Existing Q1-Q5 and Agent flows are unchanged.
+
+## TASK-M5-Q5-003A-2: R1 Write Plane
+
+2026-10-16: Added an independent typed Kubernetes Write Plane and `ADD_REVIEW_LABEL` executor. It is disabled unless a separate kubeconfig, cluster identity, lab namespace/name/UID allowlist, and explicit policy switches are configured. The executor performs Deployment GET + UID/ResourceVersion checks, fixed top-level label merge patch, independent verification, persisted original-label state, and compare-and-swap rollback. Unknown actions are classified R3 and hard-denied. No real cluster or kubeconfig was accessed; Owner must perform the lab write acceptance manually.
+
 Êà™Ëá≥ 2026-10-15ÔºåÂ∑≤ÂÆåÊàêÂè™ËØª Security Agent ÁöÑÂêéÁ´Ø MVP„ÄÇAgent Âè™Ê∂àË¥πÊåáÂÆöÁªàÊÄÅ AnalysisRun ÁöÑËÑ±Êïè Profile ÊäïÂΩ±ÔºåÈÄöËøá‰∫î‰∏™ÁôΩÂêçÂçïÂè™ËØªÂ∑•ÂÖ∑ÂÆåÊàêÊúâÁïå Tool Calling Âæ™ÁéØÔºõÊØèÊ¨°ËØ∑Ê±ÇÁªëÂÆö AnalysisRun„ÄÅWorkload UID„ÄÅAnalysisBasis„ÄÅRequest IDÔºåÂπ∂‰øùÁïô AI-generated / non-authoritative ÂÆ°ËÆ°ËÆ∞ÂΩï„ÄÇAgent ‰∏çËÆ°ÁÆó„ÄÅ‰∏çÂÜôÂÖ•Êàñ‰øÆÊîπ RiskDecisionÔºå‰πü‰∏çÂÖ∑Â§á Shell„ÄÅkubectl„ÄÅSQL„ÄÅ‰ªªÊÑè URL„ÄÅKubernetes Write Plane ÊàñÂéüÂßã Evidence ËØªÂèñËÉΩÂäõ„ÄÇ
 
 Êñ∞Â¢û OpenAI-compatible Provider AdapterÔºö‰ªÖÂÖÅËÆ∏ÈÖçÁΩÆÁöÑÁ≤æÁ°ÆÂÖ¨ÁΩë HTTPS DNS ‰∏ªÊú∫ÔºåÂÖ≥Èó≠‰ª£ÁêÜÂíåÈáçÂÆöÂêëÔºåDNS Ëß£ÊûêÁªìÊûúÂøÖÈ°ªÂÖ®ÈÉ®‰∏∫ÂÖ¨ÁΩëÂú∞ÂùÄÔºåÈôêÂà∂ËØ∑Ê±Ç/ÂìçÂ∫î‰Ωì„ÄÅË∂ÖÊó∂„ÄÅÈáçËØïÂíåÈîôËØØÊ≥ÑÈú≤„ÄÇProvider API Key ‰∏é Agent API Bearer Token ‰ΩøÁî®‰∏çÂêåÁéØÂ¢ÉÂèòÈáèÔºõAgent ÈªòËÆ§ÂÖ≥Èó≠ÔºåAgent ÈÖçÁΩÆÊàñÂá≠ÊçÆ‰∏çÂèØÁî®Âè™‰Ωø Agent ÈôçÁ∫ßÔºå‰∏çÂΩ±Âìç Q1-Q5 Ê†∏ÂøÉÊúçÂä°„ÄÇ
@@ -441,3 +450,85 @@ Agent Context ÂØπ Evidence/Finding/RuntimeIncident ÂÅöÂ≠óÊÆµÁôΩÂêçÂçïÂíåÊïèÊÑüÊñ
 SQLite migration v12 Êñ∞Â¢û Agent ÂÆ°ËÆ°Ë°®ÂíåÊàêÂäüÁªìÊûúÂπÇÁ≠âÁ¥¢ÂºïÔºõ‰∫ãÂä°‰øùÂ≠òÊàêÂäü‰∏éÂ§±Ë¥•Â∞ùËØïÔºåÈáçÂêØÂêéÂèØËØªÂèñÔºåÂΩìÂâçÁ≠ñÁï•ÁâàÊú¨‰∏∫ `readonly-agent-v2`ÔºåÊóß v1 ÂÆ°ËÆ°ËÆ∞ÂΩï‰ªçÂèØËØªÂèñ‰ΩÜ‰∏çÁî®‰∫éÊñ∞ÊâßË°åÁªìÊûúÂ§çÁî®„ÄÇÁõ∏ÂÖ≥ÊµãËØïË¶ÜÁõñ Mock Provider„ÄÅÂ∑•ÂÖ∑Âæ™ÁéØ„ÄÅË∫´‰ªΩÈöîÁ¶ª„ÄÅPrompt Injection/ÊïèÊÑü‰ø°ÊÅØÈò≤Ê≥ÑÈú≤„ÄÅÈ¢ÑÁÆó/Ë∂ÖÊó∂/ÂèñÊ∂à„ÄÅÈáçÂ§ç JSON„ÄÅQ4 ÂºïÁî®Ê†°È™å„ÄÅProvider ÁΩëÁªúÁ≠ñÁï•„ÄÅSQLite ÂπÇÁ≠â/ÂõûÊªö/ÈáçÂêØÂíå Agent ÈÖçÁΩÆÈôçÁ∫ß„ÄÇ
 
 Êú¨Âú∞È™åËØÅÔºö`gofmt -l ./cmd ./internal` Êó†ËæìÂá∫Ôºõ`go test -p 1 -count=1 ./...`„ÄÅ`go vet ./...`„ÄÅAgent/OpenAI/API/Config/SQLite/Bootstrap/Server `go test -race` ‰∏é `git diff --check` ÈÄöËøá„ÄÇÊú™ËØªÂèñÁúüÂÆû kubeconfig„ÄÅDocker Âá≠ÊçÆÊàñÂ§ñÈÉ® ProviderÔºõÁúüÂÆûÊ®°ÂûãË∞ÉÁî®‰ªçÂæÖ Project Owner ÊâãÂä®ÊâßË°å„ÄÇHTTP ÂÖ•Âè£‰∏∫ `POST /api/v1/analyses/{analysis_run_id}/agent`ÔºåË¶ÅÊ±ÇÁã¨Á´ã Agent Bearer TokenÔºõProvider ‰ΩøÁî®ÈÖçÁΩÆÁöÑ `provider_url`„ÄÅ`provider_model`„ÄÅ`provider_allowed_domains` Âíå‰∏§‰∏™ÁéØÂ¢ÉÂèòÈáèÊ≥®ÂÖ•ÂØÜÈí•„ÄÇ
+
+## TASK-M5-Q5-003A-3ÔºöOperator ÊâßË°åÂÖ•Âè£‰∏é Lab È™åÊî∂ÂáÜÂ§á
+
+Ë°•ÂÖÖÔºöWrite Plane ‰ΩøÁî®Áã¨Á´ãÁöÑ `cluster.write_context`ÔºàÁïôÁ©∫Êó∂‰ªÖ‰ΩøÁî® Write kubeconfig Ëá™Ë∫´ current-contextÔºâÔºå‰∏ç‰ºöÂ§çÁî® Read Plane ÁöÑ `cluster.context`„ÄÇÊú¨ËΩÆÈ™åËØÅ‰ΩøÁî®Â∑•‰ΩúÂå∫‰∏¥Êó∂ GOCACHE/GOTMPDIRÔºõÂÖ®Èáè Go ÊµãËØï„ÄÅgo vet„ÄÅÂìçÂ∫î/HTTP/SQLite/Bootstrap ÂÆöÂêë race„ÄÅgofmt ‰∏é `git diff --check` Â∑≤ÈÄöËøá„ÄÇÁúüÂÆû K3s ÂÜôÂÖ•‰ªçÊú™Áî±Êú¨Âú∞ÊâßË°åÔºåÁ≠âÂæÖ Owner Âú®ÈöîÁ¶ª Lab ÊâãÂä®È™åÊî∂„ÄÇ
+
+Êà™Ëá≥ 2026-10-16ÔºåÂ∑≤Â∞ÜÁé∞Êúâ ResponseAction Policy Gateway„ÄÅSQLite v13 ÂÆ°ËÆ°ÂíåÁã¨Á´ã Write Plane Êé•ÂÖ•Âèó‰øùÊä§ÁöÑ Operator HTTP ÂÖ•Âè£„ÄÇÊñ∞Â¢û `POST /api/v1/response-actions/preview`„ÄÅ`GET /api/v1/response-actions/{id}`„ÄÅ`GET .../{id}/audit`„ÄÅ`POST .../{id}/approve`ÔºàÂêåÊó∂ÂÖºÂÆπ `authorize`Ôºâ„ÄÅ`reject`„ÄÅ`execute`„ÄÅ`verify` ‰∏é `rollback`„ÄÇÊâÄÊúâÂÖ•Âè£Ë¶ÅÊ±ÇÁã¨Á´ã Operator Bearer Token„ÄÅloopback Êù•Ê∫êÂíåÊúçÂä°Á´ØÂõ∫ÂÆöË∫´‰ªΩÔºõAgent Token ‰∏çË¢´Êé•ÂèóÔºåÁº∫Â∞ëÈÖçÁΩÆÊó∂ËøîÂõû‰∏çÂèØÁî®Âπ∂‰øùÊåÅÂÜôÂÖ•ÂÖ≥Èó≠„ÄÇËØ∑Ê±ÇÂè™Êé•ÂèóÂõ∫ÂÆö Action/Deployment/UID/Scope/SourceRefs Â≠óÊÆµÔºå‰∏çÊé•Âèó Patch„ÄÅÂëΩ‰ª§„ÄÅURL Êàñ‰ªªÊÑèËµÑÊ∫êÂèÇÊï∞„ÄÇ
+
+R1 `ADD_REVIEW_LABEL` ‰ªçÁî± Policy Gateway ÈáçÁÆóÈ£éÈô©Á≠âÁ∫ßÔºåÂπ∂Ë¶ÅÊ±ÇÊòæÂºè Response/Delegated/Write ÂºÄÂÖ≥„ÄÅÁ≤æÁ°Æ Cluster/Namespace/Deployment/UID allowlist„ÄÅÁü≠ÁßüÁ∫¶Âíå Operator ÁªëÂÆö„ÄÇPreview ÈÄöËøáÁã¨Á´ã Write Plane GET Âõ∫ÂåñÁõÆÊ†á UID„ÄÅResourceVersion ‰∏éÂéüÂßãÂõ∫ÂÆöÊ†áÁ≠æÁä∂ÊÄÅÔºõÊâßË°åÂâçÂÜçÊ¨°Ê†°È™åÔºåÂÜôÂÖ•Âêé GET È™åËØÅ„ÄÇ`EXECUTING`/`SUCCEEDED` ÂèØÁî±Âè™ËØª Verify ÊÅ¢Â§çÔºåÊú™Áü•ÁªìÊûú‰∏çÈáçÂ§ç PatchÔºõRollback ‰ΩøÁî® ResourceVersion ‰∏éÂéüÊ†áÁ≠æÂÄº CAS„ÄÇR2 Âè™ÂÖÅËÆ∏ Preview/Approval Áä∂ÊÄÅ‰∏îÊó†ÊâßË°åÂô®ÔºåR3 Ê∞∏‰πÖÊãíÁªùÊéàÊùÉÂíåÊâßË°å„ÄÇÊñ∞Â¢û `write_cluster_server` Á≤æÁ°Æ HTTPS ÁªëÂÆöÔºåÈò≤Ê≠¢Âè™‰æùËµñ kubeconfig Context Âà´ÂêçÈÄâÊã©ÈîôËØØ API Server„ÄÇAgent ÂΩìÂâç‰ªçÂè™ÊúâÈùûÊùÉÂ®ÅÂè™ËØª RecommendationÔºåÊú™Ëé∑Âæó ResponseAction ÊâßË°åËÉΩÂäõ„ÄÇ
+
+Êú¨Âú∞È™åËØÅË¶ÜÁõñ Operator Token/loopback ÈöîÁ¶ª„ÄÅAgent Token ÊãíÁªù„ÄÅÂõ∫ÂÆöËØ∑Ê±ÇÂ≠óÊÆµ„ÄÅR2/R3 ÊãíÁªù„ÄÅR1 Preview TOCTOU„ÄÅÊâßË°åÊÅ¢Â§ç„ÄÅÂõûÊªö CAS„ÄÅSQLite Action payload ÂÜ≤Á™Å/ÂÆ°ËÆ°„ÄÅÁ≤æÁ°Æ Write Plane API Server ÁªëÂÆöÔºõÁõ∏ÂÖ≥ Go ÊµãËØïÈÄöËøá„ÄÇÊú™ËÆøÈóÆÁúüÂÆû K3s„ÄÅÁúüÂÆû kubeconfig ÊàñÊâßË°å Kubernetes ÂÜôÊìç‰Ωú„ÄÇProject Owner ÈúÄÂú®ÈöîÁ¶ª Lab ÊâãÂä®ÈÖçÁΩÆÁã¨Á´ã Write kubeconfig„ÄÅÊúÄÂ∞è Role/RoleBinding„ÄÅ`cluster.write_cluster_server`„ÄÅDeployment UID ÁôΩÂêçÂçï„ÄÅ`KGF_OPERATOR_TOKEN` Âíå‰∏§‰∏™ÂºÄÂÖ≥ÂêéÈ™åÊî∂„ÄÇ
+
+## BUGFIX: Q5-002 Agent ≥ı ºªØ’Ô∂œ£®2026-10-16£©
+
+±æ¬÷∂®Œª£∫Agent ∆Ù”√ ± `AgentConfig.Validate` “™«Û÷¡…Ÿ“ª∏ˆ token ≥…±æ◊÷∂Œ∑«¡„£¨Õ¨ ± Provider ”Ú√˚±ÿ–Îæ´»∑¡–»Î `provider_allowed_domains`£ªµ±«∞ `configs/local/app.yaml`  µº »±…Ÿ’‚–©”––ß÷µ£¨“Ú¥À≥ı ºªØ‘⁄≈‰÷√–£—ÈΩ◊∂Œ ß∞‹°£Bootstrap ‘≠œ»Ω´À˘”– ß∞‹—π≥…Õ®”√¥ÌŒÛ≤¢∂™∆˙£¨»’÷æŒﬁ∑®«¯∑÷≈‰÷√°¢∆ææ›°¢Provider ªÚ“¿¿µŒ Ã‚°£
+
+–ﬁ∏¥£∫‘ˆº”πÃ∂®«“≤ª∫¨√Ù∏––≈œ¢µƒ Agent ≥ı ºªØ’Ô∂œ¬Î£¨Bootstrap Ω·ππªØº«¬º `AGENT_CONFIG_INVALID`°¢`AGENT_CREDENTIAL_MISSING`°¢`AGENT_CREDENTIALS_NOT_INDEPENDENT`°¢`AGENT_PROVIDER_INVALID`°¢`AGENT_DEPENDENCY_UNAVAILABLE`°¢`AGENT_INIT_FAILED`£ª`/health` ‘ˆº” Agent ø…”√◊¥Ã¨∫Õ’Ô∂œ¬Î°£≥…π¶µƒ Mock Provider ≈‰÷√≥ı ºªØ≤‚ ‘Õ®π˝£ª∆ææ›»± ß”Î’Ô∂œÕ—√Ù≤‚ ‘Õ®π˝°£Read Plane/Analysis »‘”…∂¿¡¢ Kubernetes ÃΩ’Î∫Õ◊∞≈‰◊¥Ã¨±Ì¥Ô£¨≤ª ‹ Agent ’Ô∂œÃÊ¥˙°£
+
+Œ¥∑√Œ ’Ê µ API°¢K3s°¢kubeconfig ªÚ∆ææ›£ªOwner –Ë‘⁄±æµÿ≈‰÷√÷–≤π∆Î `provider_allowed_domains`°¢`input_cost_per_million_micros`°¢`output_cost_per_million_micros` ∫Û ÷∂Ø∏¥—È°£
+
+## TASK-Q5-002-PATCH: Token Budget ”Îø…—° Cost Estimation£®2026-10-16£©
+
+±£¡Ù«ø÷∆µƒµ•¥Œ ‰»Î/ ‰≥ˆ°¢Run ¿€º∆ Token°¢≤Ω÷Ë°¢π§æﬂµ˜”√°¢Context°¢≥¨ ±”Î»°œ˚√≈Ω˚£ªProvider ∑µªÿÕÍ’˚ usage  ± π”√ µº º∆¡ø°£Provider usage »± ß ± π”√±£ ÿπ¿À„£¨≤¢‘⁄ Agent …Ûº∆ Usage ÷–±Íº« `TokenSource=UNKNOWN`£¨≤ª∞¥¡„”√¡ø¥¶¿Ì°£
+
+Cost Estimation ∏ƒŒ™ø…—°£∫`input_cost_per_million_micros` ”Î `output_cost_per_million_micros` ø…Õ¨ ±Œ™ 0£ª¥À ±≥…±æŒ™ 0 µ´◊¥Ã¨Œ™ `NOT_CONFIGURED`£¨≤ª÷¥––ªı±“‘§À„√≈Ω˚°£≈‰÷√»Œ“ªµ•º€∫Û π”√Œ¢ªı±“/∞ŸÕÚ Token µƒ»∑∂®–‘π¿À„£¨≤¢±Íº« `CostStatus=ESTIMATED`°£Œ¥–ﬁ∏ƒ SQLite schema£¨–¬‘ˆ◊÷∂ŒÀÊœ÷”– JSON …Ûº∆º«¬º≥÷æ√ªØ°£
+
+∂®œÚ”Î»´¡ø Go ≤‚ ‘°¢∂®œÚ race°¢go vet°¢gofmt°¢git diff --check “—Õ®π˝£ªŒ¥∑√Œ ’Ê µ Provider°¢K3s ªÚ∆ææ›°£
+
+## BUGFIX-Q5-AGENT-REAL-001: DeepSeek Tool Calling –≠“ÈºÊ»›£®2026-10-16£©
+
+Agent ÷’÷π’Ô∂œ“—œ∏∑÷Œ™ `PROVIDER_OUTPUT_TRUNCATED`°¢`PROVIDER_EMPTY_FINAL_CONTENT`°¢`PROVIDER_UNEXPECTED_FINISH_REASON`°¢`PROVIDER_PROTOCOL_ERROR`£¨±£¡Ù Token/Step/Tool √≈Ω˚°£`ProviderMessage` œ÷÷ß≥÷ DeepSeek/OpenAI-compatible µƒ `reasoning_content` ”Î assistant `content:null`£¨∂‡¬÷ assistant ¿˙ ∑ª·‘⁄ ‹œﬁƒ⁄¥Ê…œœ¬Œƒ÷–ªÿ¥´ reasoning ◊÷∂Œ£ª∏√◊÷∂Œ≤ªΩ¯»Î Agent Record°¢SQLite …Ûº∆ªÚ”√ªßœÏ”¶°£
+
+Adapter ∂‘»± ßªÚ≤ªÕÍ’˚ usage ±£¡Ù UNKNOWN usage ”Ô“Â°£–¬‘ˆ Mock ∏≤∏« length°¢ø’ final°¢“Ï≥£ finish°¢reasoning ∂‡¬÷°¢content=null°¢Õ®”√Œﬁ reasoning Provider ”Î√Ù∏––≈œ¢≤ª≥÷æ√ªØ°£»´¡ø Go tests°¢∂®œÚ race°¢go vet°¢gofmt°¢git diff --check Õ®π˝°£’Ê µ DeepSeek µƒæﬂÃÂ÷’÷π‘≠“Ú…–Œ¥”…±æµÿª∑æ≥∏¥œ÷£¨Owner –Ë ÷∂ØªÿπÈ»∑»œ°£
+
+
+## BUGFIX-Q5-AGENT-REAL-002: Structured output diagnostics (2026-10-16)
+
+The agent now exposes only stable, non-sensitive validation diagnostics for rejected provider output: `OUTPUT_VALIDATION_SIZE`, `OUTPUT_VALIDATION_JSON`, `OUTPUT_VALIDATION_TRAILING_DATA`, `OUTPUT_VALIDATION_DUPLICATE_KEYS`, `OUTPUT_VALIDATION_SCHEMA`, `OUTPUT_VALIDATION_CITATION`, `OUTPUT_VALIDATION_SEMANTICS`, and `OUTPUT_VALIDATION_SAFETY`. Provider text, citation values, decoder details, reasoning content, and secrets are not included in errors or audit records. JSON framing is checked before duplicate-key scanning so malformed JSON is not misreported as an ambiguity; whitespace-only final content is classified as empty.
+
+The final-output prompt now requires one plain JSON object, the six documented top-level fields, exact authorized citation IDs/kinds, explicit empty arrays, schema version `1.0`, and human confirmation on recommendations. Strict citation, assertion-level, coverage, and no-authoritative-risk safety gates remain unchanged. Local agent/OpenAI/API tests pass; real DeepSeek output has not been replayed locally, so the concrete cause of the Owner's historical `OUTPUT_VALIDATION_FAILED` remains unconfirmed until a manual regression captures the new code.
+
+## BUGFIX-Q5-AGENT-REAL-003: Citation Contract audit and repair (2026-10-17)
+
+Trusted Citation Catalog is now generated from authorized Q1-Q5 projections and scoped to the current AnalysisRun and Workload UID. Q3 NetworkFindings are explicitly projected with their real Finding IDs. Citation kinds are typed (ANALYSIS_RUN, EVIDENCE, FINDING, INCIDENT, ATTACK_PATH); Rule IDs, CVEs, package names, service names, and severity labels cannot be used as Finding IDs. Validator diagnostics distinguish required, count, type, not-found, unexposed, scope, unsupported, and assertion-support failures without recording model output or secrets. Incomplete EXPLAIN_POSTURE results may cite stage evidence and gate diagnostics without fabricating a RiskDecision. Golden fixture tests cover tool projection, catalog consistency, incomplete Q5 gate, cross-run/workload rejection, type confusion, and unsupported citations. Full local tests, vet, race, gofmt, and diff checks pass; no real DeepSeek/K3s replay was performed.
+
+## BUGFIX-Q5-AGENT-REAL-004: Summary citation assertion contract (2026-10-17)
+
+Summary assertion classification now handles negated observed/confirmed phrases as uncertainty, supports DERIVED static findings, and keeps AnalysisRun citations limited to scope/coverage claims. Authentic OBSERVED/CONFIRMED Evidence or Incident citations remain required for stronger assertions. The prompt now exposes citation level/authenticity and permits additional supporting catalog references while retaining the authorized AnalysisRun scope reference. Added Golden Fixture coverage for analysis-state summaries, derived findings, authentic runtime evidence, unsupported stronger claims, negated language, and unknown citation kinds. Token semantics unchanged: MaxInputTokens and MaxOutputTokens are per provider call guards; MaxTotalTokens covers the Agent run. Full tests, race, vet, gofmt, and diff checks pass; no real provider or cluster was accessed.
+
+## BUGFIX-Q5-AGENT-REAL-004: Summary citation assertion contract (2026-10-17)
+
+Summary validation now distinguishes scope/coverage summaries from derived static findings and runtime observations. Negated observed/confirmed wording is treated as uncertainty. DERIVED summaries require a DERIVED Finding; OBSERVED/CONFIRMED summaries require authentic OBSERVED/CONFIRMED Evidence or Incident. AnalysisRun references remain mandatory for summary scope and cannot support runtime facts alone. The trusted catalog exposes citation level and authenticity. Golden tests cover analysis state, derived finding, authentic Falco evidence, unsupported stronger claims, negated Chinese/English phrases, no runtime incident, and unsupported citation kinds. Token budget semantics are unchanged: MaxInputTokens and MaxOutputTokens guard each Provider call, MaxTotalTokens guards the Agent run. Full tests, race, vet, gofmt, and diff checks pass; no real provider or cluster was accessed.
+
+## BUGFIX-Q5-AGENT-REAL-005£∫Claim Assertion ”Î Citation Contract  ’¡≤£®2026-10-17£©
+
+…Ûº∆»∑»œ Q2/Q3 ∑Áœ’ Finding ‘⁄∂≥Ω· Domain ÷–Œ™ POTENTIAL£¨∂¯∂‘”¶…®√Ë/∑÷Œˆ Evidence Œ™ DERIVED£ª¥À«∞ Agent Validator ∂‘ DERIVED ÷ªΩ” ‹ Finding£¨µº÷¬ƒ£–Õ“˝”√∫œ∑®∑÷Œˆ Evidence  ±±ªæ‹æ¯°£œ÷Õ≥“ª”…∑˛ŒÒ∂À Citation Catalog …˙≥… supports ƒ‹¡¶£¨DERIVED Finding/Evidence ø…÷ß≥÷ DERIVED æ≤Ã¨ ¬ µ£¨POTENTIAL Q3 Finding ≤ªª·±ªÃ·…˝°£Q4 ‘À–– ± Incident µƒ OBSERVED/CORROBORATED/CONFIRMED ÷ß≥÷»‘“™«Ûø…–≈¿¥‘¥£ªAnalysisRun Ωˆ÷ß≥÷∑∂Œß”Î∏≤∏«Àµ√˜°£
+
+Claim  ‰≥ˆ“—∞¥ Owner ≈˙◊º¿©’πŒ™∂≥Ω· AssertionLevel µƒ CORROBORATED£¨≤¢“™«Û’Ê µø…–≈ CORROBORATED Incident/Evidence£ª∆’Õ® OBSERVED ≤ªø……˝∏Ò°£Validator ’Ô∂œ‘ˆº” validation_stage°¢field_path°¢claim_index°¢claimed_assertion_level°¢citation_kinds°¢required_evidence_level°¢actual_supported_levels°¢failure_rule_id£¨æ˘Œ™πÃ∂®÷µ/Œª÷√/Õ≥º∆£¨≤ªº«¬ºƒ£–Õ‘≠Œƒ°¢Citation ID°¢Õ∆¿Ìƒ⁄»›ªÚ√‹‘ø°£–¬‘ˆÕÍ’˚ Agent Service Golden Fixture ”Îµ⁄∂˛ Claim  ß∞‹∂®Œª≤‚ ‘°£
+
+±æµÿ—È÷§£∫`go test -count=1 ./internal/agent`°¢`go vet ./internal/agent`°¢`gofmt`°¢`git diff --check` Õ®π˝°£»´¡ø `go test ./...` Ωˆº»”– `internal/adapters/cosign` µƒ `TestVerifierDistinguishesVerificationAndExecutionResults` ‘⁄ª∑æ≥≥¨ ± ß∞‹£¨∆‰”‡∞¸Õ®π˝£ªŒ¥∑√Œ ’Ê µ DeepSeek°¢K3s ªÚ∆ææ›°£
+
+Êú¨ËΩÆÊî∂ÊïõË°•ÂÖÖÔºöQ4 Timeline Evidence ‰øùÁïôÂØºÂÖ•Âô®ÁöÑ POTENTIAL/Êú™ËÆ§ËØÅËØ≠‰πâÔºå‰∏çÂÜçÁªßÊâø Incident ÁöÑÈ´òÁ≠âÁ∫ßÊàñÁúüÂÆûÊÄßÔºõOBSERVED/CORROBORATED/CONFIRMED Âè™ÂèØÁî±ÂØπÂ∫îÂèØ‰ø° Incident/Evidence ÊäïÂΩ±ÊîØÊåÅ„ÄÇÈáçÂ§ç Citation ÊäïÂΩ±Ëã•Á≠âÁ∫ß„ÄÅÁúüÂÆûÊÄßÊàñ‰ΩúÁî®Âüü‰∏ç‰∏ÄËá¥ÔºåÂ∞ÜËØ•ÂºïÁî®‰ªéÂèØÁî® Catalog Êí§ÈîÄÔºå‰∏çÊåâÊúÄÂº∫Á≠âÁ∫ßÂêàÂπ∂„ÄÇClaim ÁöÑ CORROBORATED Â∑≤Ëé∑ Owner ÊâπÂáÜÂπ∂Ë¶ÅÊ±ÇÂèØ‰ø° CORROBORATED Incident/EvidenceÔºõDERIVED Evidence ÂèØÊîØÊåÅ DERIVED ÈùôÊÄÅËØ¥Êòé„ÄÇÁº∫Â§±/Ë∂ÖÈáè Citation ÂíåËØ≠‰πâËØäÊñ≠Áªü‰∏ÄÂ∏¶Âõ∫ÂÆöÈò∂ÊÆµ„ÄÅÂ≠óÊÆµË∑ØÂæÑ„ÄÅClaim Â∫èÂè∑ÂèäÊîØÊåÅÁ≠âÁ∫ßÂÖÉÊï∞ÊçÆ„ÄÇGolden Fixture Â∑≤Ë¶ÜÁõñÊó†ÊúâÊïà Runtime Incident„ÄÅQ2/Q3 DERIVED Evidence„ÄÅÂèØ‰ø°ÂèåÊ∫ê CORROBORATED Incident„ÄÅË∑®Á±ªÂûã/Ë∑®ËåÉÂõ¥/ÈîôËØØ Claim„ÄÇ`go test -p 1 -count=1 ./...` Êú¨ËΩÆÈÄöËøáÔºõÊú™ËÆøÈóÆÁúüÂÆû DeepSeek„ÄÅK3s ÊàñÂá≠ÊçÆ„ÄÇ
+## BUGFIX-Q5-AGENT-REAL-006ÔºöClaim Ëá™ÁÑ∂ËØ≠Ë®Ä‰∏éËØÅÊçÆÁ≠âÁ∫ß‰∏ÄËá¥ÊÄßÔºà2026-10-17Ôºâ
+
+‰øÆÂ§ç Agent Claim ËØ≠‰πâÂàÜÁ±ªÔºöÊåâÂè•Â≠ê/ÂàÜÂè•ËØÜÂà´ÈùôÊÄÅÂàÜÊûê„ÄÅËøêË°åÊó∂Ë°å‰∏∫„ÄÅÊù°‰ª∂/‰∏çÁ°ÆÂÆöÂèä‰∏≠Ëã±ÊñáÂê¶ÂÆöË°®ËææÔºåÈùôÊÄÅÊâ´ÊèèÁöÑ‚ÄúÂèëÁé∞/Ê£ÄÊµã/Á°ÆËÆ§‚Äù‰øùÊåÅ DERIVEDÔºåÂÖ∑‰ΩìËøêË°åÊó∂Ë°å‰∏∫‰∏çËÉΩÂÄüÈùôÊÄÅÂâçÁºÄÈôçÁ∫ßÔºõÊú™ËßÇÊµã/Â∞öÊú™Á°ÆËÆ§‰∏çÂÜçË¢´ÂÖ≥ÈîÆËØçÊèêÂçá„ÄÇ‰øùÁïô OBSERVED„ÄÅCORROBORATED„ÄÅCONFIRMED ÁöÑÂèØ‰ø° Evidence/Incident Èó®ÊßõÔºåÊú™‰øÆÊîπ Token Budget„ÄÅRisk Engine„ÄÅÊùÉÈôêËæπÁïåÊàñÂÜªÁªì Domain„ÄÇPrompt Ë°•ÂÖÖ‰∏≠Ëã±ÊñáÂÆâÂÖ®Ë°®Ëø∞Á§∫‰æã„ÄÇ
+
+Êñ∞Â¢ûÂÆåÊï¥ Agent Service ËØ≠‰πâ Golden Áî®‰æãÔºöQ1/Q2/Q3 ÈùôÊÄÅ‰∫ãÂÆû„ÄÅNetworkPolicy ÊΩúÂú®Ë∑ØÂæÑ„ÄÅÂèØ‰ø° Falco OBSERVED„ÄÅÂèØ‰ø°ÂèåÊ∫ê CORROBORATED„ÄÅCONFIRMED„ÄÅÂê¶ÂÆö/Êù°‰ª∂/Â§öËØ≠Âè•„ÄÅËÉΩÂäõÊèèËø∞‰∏éËøáÂ∫¶Êñ≠Ë®Ä„ÄÇ`go test -p 1 -count=1 ./...`„ÄÅAgent/OpenAI ÂÆöÂêë race„ÄÅ`go vet ./...`„ÄÅgofmt„ÄÅ`git diff --check` ÈÄöËøáÔºõÊú™ËÆøÈóÆÁúüÂÆû DeepSeek„ÄÅK3s ÊàñÂá≠ÊçÆ„ÄÇÊú¨Ê¨°ÁúüÂÆûÂ§±Ë¥•ÂéüÂßã Claim Êú™ÊåÅ‰πÖÂåñÔºåÊó†Ê≥ïÁ°ÆËÆ§ÂÖ∑‰ΩìÂéüÂè•ÔºõÂêåÁ±ªËØØÂà§Ë∑ØÂæÑÂ∑≤Á¶ªÁ∫øÂ§çÁé∞Âπ∂‰øÆÂ§ç„ÄÇ
+
+ # #   T A S K - Q 5 - A G E N T - S T A B I L I Z A T I O N ˇ2 0 2 6 - 1 0 - 1 7 	ˇ
+ 
+ E X P L A I N _ P O S T U R E   Ñv  T r u s t e d   F a c t s   1uTÔzŒNàcCg  A n a l y s i s R u n 0Q 1 - Q 4   P r o f i l e 0E v i d e n c e 0F i n d i n g 0R u n t i m e I n c i d e n t   åT  G a t e   ïbq_ubˇF a c t   Ñv  C i t a t i o n 0A s s e r t i o n L e v e l 0A u t h e n t i c i t y 0ÉÙV S  s u p p o r t s   ˝ÄõR1ug°RÔz≥Qö[ˇ!jãWN˝Ä9eÿS  C l a i m s   bub  R i s k D e c i s i o n 0!jãWÁ~Ì~ç#ç  S u m m a r y 0R e c o m m e n d a t i o n s 0C a v e a t s   åTNnxö['`Ùãfˇ@b	gìè˙Qœ~«èOea·Oo`0C i t a t i o n 0ÉÙV Sâ[hQÌãIN!håö0
+ 
+ C i t a t i o n   C a t a l o g   Ú]¥f2ó{|ãW0B\ß~0wû['`åT/ecI{ß~0Q 2 / Q 3   D E R I V E D   E v i d e n c e   ÔS/ec  D E R I V E D   Yó`ãNû[ˇ*gåö¡ã  Q 4   T i m e l i n e   E v i d e n c e   ›Oc  P O T E N T I A L ˇÔS·O  I n c i d e n t   Mb/ec  O B S E R V E D / C O R R O B O R A T E D / C O N F I R M E D 0Ëç  R u n / W o r k l o a d 0ïÔã{|ãW S*g¥f2ó_(u  f a i l - c l o s e d 0A g e n t   ìè˙Q1Y%çÕN∞ãU_  F A I L E D ˇnxö['`  F a c t s   N*O≈àbbüR  A I   ”~úg0
+ 
+ åö¡ãˇ` g o   t e s t   - p   1   - c o u n t = 1   . / . . . `   ê«èˇA g e n t   G o l d e n / C i t a t i o n / â[hQKm’ãê«èˇ*gøãÓïwû[  P r o v i d e r 0A P I   K e y 0K 3 s   b  k u b e c o n f i g 0ØsÉX-NÑv  G o   t e l e m e t r y   
+N O‡V,g0WCgPñ–c:yfãJTFONq_ÕTKm’ã0wû[  D e e p S e e k   ÕN ó  O w n e r   Kb®Rnx§ã g»~„â ëáe,gNÑòó{Là:N0 
+ 
+ # #   B U G F I X - Q 5 - A G E N T - R E A L - 0 0 7 ˇT r u s t e d   F a c t s   gbLà˛îÔç6e[eˇ2 0 2 6 - 1 0 - 1 7 	ˇ
+ 
+ nx§ãdkMRwû[1Y%çüS‡VˇE X P L A I N _ P O S T U R E   (W  ` s e r v i c e . g o `   -NHQå(u  ` d e c o d e R e s u l t ` ˇÄ  ` d e c o d e R e s u l t `   O˘[  P r o v i d e r   üSÀY  C l a i m s   gbLàå[te  A s s e r t i o n / C i t a t i o n   !håöˇKNTMbÜâ÷v  ` s n a p s h o t . t r u s t e d F a c t s ` ˇ‡Vdk´à"N_Ñv!jãW  C l a i m   ÕNÔSOte*N  A g e n t   R u n   1Y%ç0∞sûX†RÖQËê  A I   D r a f t   Ytˇ(WqQ´N  V a l i d a t o r   MRˇ≈N˘[  C l a i m s   ZP”~ÑgS/ ÉÙV/ C i t a t i o n   X[(W'`¿hÂgˇÌãINI{ß~«è¶^Ñv!jãW  C l a i m   ´à"N_ˇvQ÷N!jãW  C l a i m   ÕNNó_’~«è  C i t a t i o n   â[hQ¿hÂgˇ g»~lQ _  R e s u l t   Ñv  C l a i m s   1uTÔz  T r u s t e d   F a c t s   ubˇv^çQ!kåö¡ã  T r u s t e d   F a c t   Ñv”~ÑgSI{ß~N_(u0
+ 
+ ∞eûX  S e r v i c e   G o l d e n   Km’ãÜâ÷vˇ!jãW  D E R I V E D   áe,gtSXf  P O T E N T I A L   Ñv  C l a i m   NçQ;ñ≠e˚N°RNN€èeQ g»~”~úgˇTÔz”~ÑgS  P O T E N T I A L   F a c t   N1uáe,gsQ.ïÕãÕë∞eRß~0‚e	g*O êeQµO0Ú]gbLàte9e0äçCg  C i t a t i o n 0*gåö¡ã  R u n t i m e   C O N F I R M E D   çãOÁ~Ì~◊Sâ[hQ!håö›O§b0` g o   t e s t   . / i n t e r n a l / a g e n t ` 0A g e n t / O p e n A I   r a c e 0` g o   v e t `   ê«èˇ*gøãÓïwû[  D e e p S e e k 0K 3 s   bÌQnc0` g i t   d i f f   - - c h e c k `   ÕN•bJTÂ]\O:SÜSÚS  P R O J E C T _ S T A T E   x/ >\èñzz}v0 
+ 

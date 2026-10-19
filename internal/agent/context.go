@@ -27,13 +27,13 @@ var (
 	// Environment variable names can be sensitive even when the value is not
 	// present. Limit this to conventional all-caps names containing an explicit
 	// credential marker; ordinary prose such as "secret" is left intact.
-	sensitiveEnvName    = regexp.MustCompile(`(?i)\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:API[_-]?KEY|ACCESS[_-]?(?:KEY|TOKEN)|AUTH(?:ORIZATION)?|BEARER|TOKEN|PASSWORD|PASSWD|SECRET|PRIVATE[_-]?KEY|KUBECONFIG)(?:_[A-Z0-9]+)*\b|\bKUBECONFIG\b`)
-	absoluteLocalPath   = regexp.MustCompile(`(?i)\b[A-Z]:\\[^\s"'<>|]+|/(?:home|Users|private|secrets|etc|var)/[^\s"'<>|]+`)
-	pemBlock            = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
-	confirmedWords      = regexp.MustCompile(`(?i)\b(?:compromised|breached|exfiltrated|confirmed)\b|(?:已|已经)?(?:证实|确认)(?:入侵|攻陷|读取|窃取|成功)?|已(?:经)?(?:入侵|攻陷|读取|窃取)`)
-	observedWords       = regexp.MustCompile(`(?i)\b(?:observed|witnessed|captured)\b|观察到|已观测|捕获到`)
-	lowRiskWords        = regexp.MustCompile(`(?i)\b(?:risk is low|low risk|risk level\s*[:=]?\s*low)\b|低风险|风险(?:等级)?(?:为|是|：|:)?低`)
-	safeConclusionWords = regexp.MustCompile(`(?i)\b(?:safe|no risk|no security issues)\b|安全结论|判定为安全|(?:未发现|没有|暂无|不存在)(?:任何)?(?:风险|安全问题)|无风险`)
+	sensitiveEnvName      = regexp.MustCompile(`(?i)\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:API[_-]?KEY|ACCESS[_-]?(?:KEY|TOKEN)|AUTH(?:ORIZATION)?|BEARER|TOKEN|PASSWORD|PASSWD|SECRET|PRIVATE[_-]?KEY|KUBECONFIG)(?:_[A-Z0-9]+)*\b|\bKUBECONFIG\b`)
+	absoluteLocalPath     = regexp.MustCompile(`(?i)\b[A-Z]:\\[^\s"'<>|]+|/(?:home|Users|private|secrets|etc|var)/[^\s"'<>|]+`)
+	pemBlock              = regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`)
+	contextConfirmedWords = regexp.MustCompile(`(?i)\b(?:compromised|breached|exfiltrated|confirmed)\b|(?:已|已经)?(?:证实|确认)(?:入侵|攻陷|读取|窃取|成功)?|已(?:经)?(?:入侵|攻陷|读取|窃取)`)
+	contextObservedWords  = regexp.MustCompile(`(?i)\b(?:observed|witnessed|captured)\b|观察到|已观测|捕获到`)
+	lowRiskWords          = regexp.MustCompile(`(?i)\b(?:risk is low|low risk|risk level\s*[:=]?\s*low)\b|低风险|风险(?:等级)?(?:为|是|：|:)?低`)
+	safeConclusionWords   = regexp.MustCompile(`(?i)\b(?:safe|no risk|no security issues)\b|安全结论|判定为安全|(?:未发现|没有|暂无|不存在)(?:任何)?(?:风险|安全问题)|无风险`)
 )
 
 type workloadView = WorkloadIdentity
@@ -257,16 +257,19 @@ type stageRiskView struct {
 }
 
 type safeSnapshot struct {
-	Run          runView           `json:"run"`
-	Workload     workloadView      `json:"workload"`
-	Basis        basisView         `json:"basis"`
-	SourceHealth map[string]string `json:"source_health"`
-	Q1           *q1View           `json:"q1,omitempty"`
-	Q2           *q2View           `json:"q2,omitempty"`
-	Q3           *q3View           `json:"q3,omitempty"`
-	Q4           *q4View           `json:"q4,omitempty"`
-	Q5           *q5View           `json:"q5,omitempty"`
-	citations    map[string]citationFact
+	Run             runView           `json:"run"`
+	Workload        workloadView      `json:"workload"`
+	Basis           basisView         `json:"basis"`
+	SourceHealth    map[string]string `json:"source_health"`
+	Q1              *q1View           `json:"q1,omitempty"`
+	Q2              *q2View           `json:"q2,omitempty"`
+	Q3              *q3View           `json:"q3,omitempty"`
+	Q4              *q4View           `json:"q4,omitempty"`
+	Q5              *q5View           `json:"q5,omitempty"`
+	citations       map[string]citationFact
+	citationAliases map[string]string
+	trustedFacts    []Claim
+	outputRefs      map[string]struct{}
 }
 
 type toolScope struct {
@@ -278,6 +281,28 @@ type citationFact struct {
 	Kind      string
 	Level     string
 	Authentic bool
+	Exposed   bool
+	Stage     string
+	Supports  []string
+}
+
+type citationCatalogEntry struct {
+	Kind      string   `json:"kind"`
+	ID        string   `json:"id"`
+	Stage     string   `json:"stage,omitempty"`
+	Level     string   `json:"level"`
+	Authentic bool     `json:"authentic"`
+	Supports  []string `json:"supports"`
+}
+
+func citationKey(kind, id string) string { return kind + "\x00" + id }
+func hasCitation(c []Citation, kind, id string) bool {
+	for _, x := range c {
+		if x.Kind == kind && x.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func buildSnapshot(run domain.AnalysisRun, profile analysis.ProfileSkeleton) (safeSnapshot, error) {
@@ -345,9 +370,12 @@ func buildSnapshot(run domain.AnalysisRun, profile analysis.ProfileSkeleton) (sa
 		Workload:     workloadView{Cluster: safeText(run.WorkloadRef.Cluster, 120), Namespace: safeText(run.WorkloadRef.Namespace, 120), Kind: safeText(run.WorkloadRef.Kind, 60), Name: safeText(run.WorkloadRef.Name, 120), UID: run.WorkloadRef.UID},
 		Basis:        basisView{WorkloadUID: basis.WorkloadUID, Generation: basis.WorkloadGeneration, ResourceVersion: basis.WorkloadResourceVersion, CollectedAt: basis.CollectedAt.UTC().Format("2006-01-02T15:04:05Z07:00")},
 		SourceHealth: projectSourceHealth(profile.SourceHealth),
-		citations:    map[string]citationFact{},
+		citations:    map[string]citationFact{}, citationAliases: map[string]string{}, outputRefs: map[string]struct{}{},
 	}
-	s.citations[run.AnalysisRunID] = citationFact{Kind: "ANALYSIS_RUN", Level: "POTENTIAL"}
+	for _, ref := range run.OutputRefs {
+		s.outputRefs[string(ref.Type)+"\x00"+ref.ID] = struct{}{}
+	}
+	s.citations[citationKey("ANALYSIS_RUN", run.AnalysisRunID)] = citationFact{Kind: "ANALYSIS_RUN", Level: "POTENTIAL", Exposed: true, Supports: []string{"POTENTIAL", "DERIVED"}}
 	if run.CompletedAt != nil {
 		s.Run.CompletedAt = run.CompletedAt.UTC().Format("2006-01-02T15:04:05Z07:00")
 	}
@@ -379,6 +407,41 @@ func buildSnapshot(run domain.AnalysisRun, profile analysis.ProfileSkeleton) (sa
 	if profile.Q5Risk != nil {
 		s.Q5 = projectQ5(profile.Q5Risk)
 	}
+	for _, ref := range run.OutputRefs {
+		kind := string(ref.Type)
+		if kind == string(domain.RefTypeFinding) || kind == string(domain.RefTypeEvidence) || kind == string(domain.RefTypeRuntimeIncident) || kind == string(domain.RefTypeAttackPath) {
+			ck := kind
+			if kind == string(domain.RefTypeRuntimeIncident) {
+				ck = "INCIDENT"
+			}
+			if kind == string(domain.RefTypeAttackPath) {
+				ck = "PATH"
+			}
+			if _, ok := s.citations[citationKey(ck, ref.ID)]; !ok {
+				s.citations[citationKey(ck, ref.ID)] = citationFact{Kind: ck, Level: "POTENTIAL", Exposed: true, Supports: []string{"POTENTIAL"}}
+			}
+		}
+	}
+	for key, fact := range s.citations {
+		if strings.Contains(key, "\x00") && fact.Kind != "ANALYSIS_RUN" && fact.Exposed {
+			parts := strings.SplitN(key, "\x00", 2)
+			if len(parts) == 2 {
+				if fact.Kind == "FINDING" || fact.Kind == "INCIDENT" || fact.Kind == "PATH" {
+					text := "A " + strings.ToLower(fact.Kind) + " is recorded in the authorized analysis snapshot."
+					if fact.Level == "DERIVED" {
+						text = "Static analysis derived a security fact for this workload."
+					}
+					if fact.Level == "OBSERVED" || fact.Level == "CORROBORATED" || fact.Level == "CONFIRMED" {
+						text = "A trusted runtime observation is recorded for this workload."
+					}
+					s.trustedFacts = append(s.trustedFacts, Claim{Text: text, AssertionLevel: fact.Level, Citations: []Citation{{Kind: parts[0], ID: parts[1]}}})
+				}
+			}
+		}
+	}
+	sort.Slice(s.trustedFacts, func(i, j int) bool {
+		return s.trustedFacts[i].Citations[0].Kind+"\x00"+s.trustedFacts[i].Citations[0].ID < s.trustedFacts[j].Citations[0].Kind+"\x00"+s.trustedFacts[j].Citations[0].ID
+	})
 	return s, nil
 }
 
@@ -517,6 +580,7 @@ func (s safeSnapshot) stageSummary(name string) stageView {
 func projectQ1(in *analysis.Q1ScanProfile, s *safeSnapshot) *q1View {
 	out := &q1View{ScanStatus: safeText(in.ScanStatus, 40), ScannerVersion: safeText(in.ScannerVersion, 80), DatabaseVersion: safeText(in.DatabaseVersion, 80), CompleteCoverage: in.CompleteCoverage, UnknownSeverityCount: in.UnknownSeverityCount, EvidenceID: in.EvidenceID, Diagnostics: safeStrings(q1DiagnosticTexts(in.Diagnostics), 32, 240), Images: []q1ImageView{}, Findings: []q1FindingView{}}
 	addEvidence(s, in.EvidenceID, "POTENTIAL", false)
+	setCitationStage(s, "EVIDENCE", in.EvidenceID, "Q1")
 	for _, image := range in.Images[:boundedLen(len(in.Images), 24)] {
 		out.Images = append(out.Images, q1ImageView{Digest: safeText(image.Digest, 100), RuntimeConfirmed: image.RuntimeConfirmed, ScanStatus: safeText(image.ScanStatus, 40), SignatureStatus: safeText(image.SignatureStatus, 40), SignatureReason: safeText(image.SignatureReason, 160)})
 	}
@@ -524,28 +588,33 @@ func projectQ1(in *analysis.Q1ScanProfile, s *safeSnapshot) *q1View {
 		out.Findings = append(out.Findings, q1FindingView{FindingID: f.FindingID, EvidenceID: f.EvidenceID, CVE: safeText(f.CVE, 80), Severity: string(f.Severity), Package: safeText(f.Package, 160), InstalledVersion: safeText(f.InstalledVersion, 100), FixedVersion: safeText(f.FixedVersion, 100), Title: safeText(f.Title, 300)})
 		addFinding(s, f.FindingID, "POTENTIAL")
 		addEvidence(s, f.EvidenceID, "POTENTIAL", false)
+		setCitationStage(s, "EVIDENCE", f.EvidenceID, "Q1")
 	}
 	return out
 }
 
 func projectQ2(in *analysis.Q2ScanProfile, s *safeSnapshot) *q2View {
 	out := &q2View{ScannerStatus: safeText(in.ScannerStatus, 40), ScannerVersion: safeText(in.ScannerVersion, 80), CompleteCoverage: in.CompleteCoverage, FindingCount: in.FindingCount, SkippedResourceCount: in.SkippedResourceCount, EvidenceID: in.EvidenceID, Diagnostics: safeStrings(q2DiagnosticTexts(in.Diagnostics), 32, 240), Findings: []q2FindingView{}}
-	addEvidence(s, in.EvidenceID, "POTENTIAL", false)
+	addEvidence(s, in.EvidenceID, "DERIVED", false)
+	setCitationStage(s, "EVIDENCE", in.EvidenceID, "Q2")
 	for _, f := range in.Findings[:boundedLen(len(in.Findings), 100)] {
 		container := ""
 		if f.Container != nil {
 			container = safeText(f.Container.Type+"/"+f.Container.Name, 160)
 		}
 		out.Findings = append(out.Findings, q2FindingView{FindingID: f.FindingID, EvidenceID: f.EvidenceID, RuleID: safeText(f.RuleID, 120), Severity: string(f.Severity), Message: safeText(f.Message, 800), Reason: safeText(f.Reason, 500), Suggestion: safeText(f.Suggestion, 500), Resource: safeText(f.ResourceKind+"/"+f.ResourceName, 200), Namespace: safeText(f.Namespace, 120), Container: container})
-		addFinding(s, f.FindingID, "POTENTIAL")
-		addEvidence(s, f.EvidenceID, "POTENTIAL", false)
+		addFinding(s, f.FindingID, "DERIVED")
+		addRuleAlias(s, f.RuleID, f.FindingID)
+		addEvidence(s, f.EvidenceID, "DERIVED", false)
+		setCitationStage(s, "EVIDENCE", f.EvidenceID, "Q2")
 	}
 	return out
 }
 
 func projectQ3(in *analysis.Q3ScanProfile, s *safeSnapshot) *q3View {
 	out := &q3View{CompleteCoverage: in.CompleteCoverage, RBACCompleteCoverage: in.RBACCompleteCoverage, ServiceAccount: safeText(in.ServiceAccountNamespace+"/"+in.ServiceAccountName, 200), EffectivePermissionCount: in.EffectivePermissionCount, EvidenceID: in.EvidenceID, Diagnostics: safeStrings(in.Diagnostics, 48, 240), Permissions: []permissionView{}, Findings: []q3FindingView{}}
-	addEvidence(s, in.EvidenceID, "POTENTIAL", false)
+	addEvidence(s, in.EvidenceID, "DERIVED", false)
+	setCitationStage(s, "EVIDENCE", in.EvidenceID, "Q3")
 	for _, p := range in.Permissions[:boundedLen(len(in.Permissions), 100)] {
 		out.Permissions = append(out.Permissions, permissionView{APIGroups: safeStrings(p.APIGroups, 32, 120), Resources: safeStrings(p.Resources, 32, 120), Verbs: safeStrings(p.Verbs, 32, 80), ResourceNames: safeStrings(p.ResourceNames, 32, 120), BindingKind: safeText(p.BindingKind, 80), Binding: safeText(p.Binding, 160), Role: safeText(p.Role, 160), Namespace: safeText(p.Namespace, 120)})
 	}
@@ -553,7 +622,9 @@ func projectQ3(in *analysis.Q3ScanProfile, s *safeSnapshot) *q3View {
 		permission, _ := json.Marshal(permissionView{APIGroups: safeStrings(f.Permission.APIGroups, 20, 100), Resources: safeStrings(f.Permission.Resources, 20, 100), Verbs: safeStrings(f.Permission.Verbs, 20, 80), BindingKind: safeText(f.Permission.BindingKind, 80), Binding: safeText(f.Permission.Binding, 160), Role: safeText(f.Permission.Role, 160), Namespace: safeText(f.Permission.Namespace, 120)})
 		out.Findings = append(out.Findings, q3FindingView{FindingID: f.FindingID, EvidenceID: f.EvidenceID, RuleID: safeText(f.RuleID, 120), Severity: string(f.Severity), Title: safeText(f.Title, 300), Message: safeText(f.Message, 800), AssertionLevel: string(f.AssertionLevel), Permission: string(permission)})
 		addFinding(s, f.FindingID, string(f.AssertionLevel))
-		addEvidence(s, f.EvidenceID, string(f.AssertionLevel), false)
+		addRuleAlias(s, f.RuleID, f.FindingID)
+		addEvidence(s, f.EvidenceID, "DERIVED", false)
+		setCitationStage(s, "EVIDENCE", f.EvidenceID, "Q3")
 	}
 	if in.Network != nil {
 		n := in.Network
@@ -572,7 +643,12 @@ func projectQ3(in *analysis.Q3ScanProfile, s *safeSnapshot) *q3View {
 				addEvidence(s, evidenceID, safeText(p.AssertionLevel, 40), false)
 			}
 		}
-		addEvidence(s, n.EvidenceID, "POTENTIAL", false)
+		for _, f := range in.NetworkFindings[:boundedLen(len(in.NetworkFindings), 100)] {
+			addFinding(s, f.FindingID, string(f.AssertionLevel))
+			addRuleAlias(s, f.RuleID, f.FindingID)
+			addEvidence(s, f.EvidenceID, "DERIVED", false)
+		}
+		addEvidence(s, n.EvidenceID, "DERIVED", false)
 		out.Network = view
 	}
 	return out
@@ -594,12 +670,17 @@ func projectQ4(in *q4incident.Analysis, s *safeSnapshot) *q4View {
 		}
 		for _, entry := range record.Timeline[:boundedLen(len(record.Timeline), 100)] {
 			iv.Timeline = append(iv.Timeline, timelineView{Source: safeText(entry.Source, 40), EventKey: entry.EventKey, EventType: safeText(entry.EventType, 60), ObservedAt: entry.ObservedAt.UTC().Format("2006-01-02T15:04:05Z07:00"), AttributionResolution: safeText(entry.AttributionResolution, 60), AttributionDiagnostics: safeStrings(entry.AttributionDiagnostics, 16, 120), RuleName: safeText(entry.RuleName, 160), Priority: safeText(entry.Priority, 40), ProcessName: safeText(filepath.Base(entry.Process.Binary), 80), EvidenceID: entry.EvidenceID})
-			addEvidence(s, entry.EvidenceID, string(record.AssertionLevel), authentic)
+			addEvidence(s, entry.EvidenceID, "POTENTIAL", false)
+			setCitationStage(s, "EVIDENCE", entry.EvidenceID, "Q4")
 		}
 		out.Incidents = append(out.Incidents, iv)
 		addIncident(s, record.Incident.IncidentID, string(record.AssertionLevel), authentic)
+		setCitationStage(s, "INCIDENT", record.Incident.IncidentID, "Q4")
 		for _, ref := range record.Incident.EvidenceRefs {
-			addEvidence(s, ref.EvidenceID, string(record.AssertionLevel), authentic)
+			if _, exists := s.citations[citationKey("EVIDENCE", ref.EvidenceID)]; !exists {
+				addEvidence(s, ref.EvidenceID, "POTENTIAL", false)
+			}
+			setCitationStage(s, "EVIDENCE", ref.EvidenceID, "Q4")
 		}
 	}
 	return out
@@ -623,23 +704,92 @@ func projectQ5(in *analysis.Q5RiskProfile) *q5View {
 
 func addEvidence(s *safeSnapshot, id, level string, authentic bool) {
 	if id != "" {
-		s.citations[id] = citationFact{Kind: "EVIDENCE", Level: level, Authentic: authentic}
+		key := citationKey("EVIDENCE", id)
+		if !s.allowedOutput("EVIDENCE", id) {
+			return
+		}
+		if old, ok := s.citations[key]; ok {
+			if old.Kind != "EVIDENCE" || old.Level != level || old.Authentic != authentic {
+				s.citations[key] = citationFact{Kind: "EVIDENCE", Exposed: false}
+				s.citations[id] = citationFact{Kind: "EVIDENCE", Exposed: false}
+			}
+			return
+		}
+		fact := citationFact{Kind: "EVIDENCE", Level: level, Authentic: authentic, Exposed: true, Supports: supportedLevels("EVIDENCE", level, authentic)}
+		s.citations[key] = fact
+		s.citations[id] = fact
 	}
 }
 func addFinding(s *safeSnapshot, id, level string) {
 	if id != "" {
-		s.citations[id] = citationFact{Kind: "FINDING", Level: level}
+		if !s.allowedOutput("FINDING", id) {
+			return
+		}
+		key := citationKey("FINDING", id)
+		s.citations[key] = citationFact{Kind: "FINDING", Level: level, Exposed: true, Supports: supportedLevels("FINDING", level, false)}
 	}
 }
 func addIncident(s *safeSnapshot, id, level string, authentic bool) {
 	if id != "" {
-		s.citations[id] = citationFact{Kind: "INCIDENT", Level: level, Authentic: authentic}
+		if !s.allowedOutput("RUNTIME_INCIDENT", id) {
+			return
+		}
+		key := citationKey("INCIDENT", id)
+		s.citations[key] = citationFact{Kind: "INCIDENT", Level: level, Authentic: authentic, Exposed: true, Supports: supportedLevels("INCIDENT", level, authentic)}
 	}
 }
 func addPath(s *safeSnapshot, id string) {
 	if id != "" {
-		s.citations[id] = citationFact{Kind: "PATH", Level: "POTENTIAL"}
+		if !s.allowedOutput("FINDING", id) && !s.allowedOutput("ATTACK_PATH", id) {
+			return
+		}
+		s.citations[citationKey("PATH", id)] = citationFact{Kind: "PATH", Level: "POTENTIAL", Exposed: true, Supports: []string{"POTENTIAL"}}
 	}
+}
+
+func (s *safeSnapshot) allowedOutput(kind, id string) bool {
+	if kind == "RUNTIME_INCIDENT" {
+		kind = string(domain.RefTypeRuntimeIncident)
+	}
+	if kind == "FINDING" {
+		return hasOutputRefKey(s.outputRefs, domain.RefTypeFinding, id) || hasOutputRefKey(s.outputRefs, domain.RefTypeAttackPath, id)
+	}
+	if kind == "EVIDENCE" {
+		return hasOutputRefKey(s.outputRefs, domain.RefTypeEvidence, id)
+	}
+	return hasOutputRefKey(s.outputRefs, domain.ObjectRefType(kind), id)
+}
+func hasOutputRefKey(refs map[string]struct{}, kind domain.ObjectRefType, id string) bool {
+	_, ok := refs[string(kind)+"\x00"+id]
+	return ok
+}
+func addRuleAlias(s *safeSnapshot, ruleID, findingID string) {
+	if ruleID != "" && findingID != "" {
+		s.citationAliases[ruleID] = findingID
+	}
+}
+func setCitationStage(s *safeSnapshot, kind, id, stage string) {
+	if f, ok := s.citations[citationKey(kind, id)]; ok {
+		f.Stage = stage
+		s.citations[citationKey(kind, id)] = f
+	}
+}
+
+func supportedLevels(kind, level string, authentic bool) []string {
+	if kind == "INCIDENT" && authentic {
+		switch level {
+		case "CONFIRMED":
+			return []string{"POTENTIAL", "OBSERVED", "CORROBORATED", "CONFIRMED"}
+		case "CORROBORATED":
+			return []string{"POTENTIAL", "OBSERVED", "CORROBORATED"}
+		case "OBSERVED":
+			return []string{"POTENTIAL", "OBSERVED"}
+		}
+	}
+	if level == "DERIVED" {
+		return []string{"POTENTIAL", "DERIVED"}
+	}
+	return []string{"POTENTIAL"}
 }
 
 func safeText(value string, max int) string {
@@ -704,6 +854,35 @@ func (s safeSnapshot) fingerprint(task Task) (string, error) {
 }
 
 func (s safeSnapshot) toolData(name string, args []byte) (any, error) {
+	data, err := s.toolDataRaw(name, args)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"data": data, "citation_catalog": s.citationCatalog()}, nil
+}
+
+func (s safeSnapshot) citationCatalog() []citationCatalogEntry {
+	out := []citationCatalogEntry{}
+	keys := make([]string, 0, len(s.citations))
+	for k := range s.citations {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		f := s.citations[k]
+		if !f.Exposed {
+			continue
+		}
+		p := strings.SplitN(k, "\x00", 2)
+		if len(p) != 2 {
+			continue
+		}
+		out = append(out, citationCatalogEntry{Kind: p[0], ID: p[1], Stage: f.Stage, Level: f.Level, Authentic: f.Authentic, Supports: f.Supports})
+	}
+	return out
+}
+
+func (s safeSnapshot) toolDataRaw(name string, args []byte) (any, error) {
 	switch name {
 	case "get_analysis_run_summary":
 		if !emptyObject(args) {

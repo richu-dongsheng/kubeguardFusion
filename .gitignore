@@ -35,3 +35,15 @@ web/dist/
 # OS
 .DS_Store
 Thumbs.db
+
+# Temporary Go build and test caches
+.tmp-gocache-*/
+
+# Delve debugger temporary binaries
+__debug_bin*
+
+# Local VS Code debugging configuration
+.vscode/launch.json
+
+# Local Go build cache
+.gocache/

@@ -51,6 +51,9 @@ import (
 	q3module "github.com/richu-dongsheng/kubeguard-fusion/internal/q3"
 	q4incident "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/incident"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/q5/risk"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/response"
+	responseexecutor "github.com/richu-dongsheng/kubeguard-fusion/internal/response/executor"
+	responsepolicy "github.com/richu-dongsheng/kubeguard-fusion/internal/response/policy"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage/sqlite"
 )
@@ -150,6 +153,11 @@ type App struct {
 	Analysis         *analysis.Service
 	Agent            *agent.Service
 	AgentBearerToken string
+	// AgentDiagnostic is a fixed, non-sensitive startup diagnosis. It never
+	// contains provider URLs, credentials, or underlying error text.
+	AgentDiagnostic     string
+	Response            *response.Gateway
+	OperatorBearerToken string
 
 	// healthState 是**当前**Read Plane 的运行健康，来自缓存的 SourceHealth。
 	//
@@ -428,6 +436,12 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		Logger: logger,
 		Clock:  clk,
 		IDs:    idgen.New(clk),
+		AgentDiagnostic: func() string {
+			if opts.Config.Agent.Enabled {
+				return "INITIALIZING"
+			}
+			return "AGENT_DISABLED"
+		}(),
 		// 允许调用方注入已构造的 Read Plane（测试用 fake reader）。
 		Cluster: opts.ClusterReader,
 	}
@@ -496,6 +510,12 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	if err := app.initPersistence(ctx, opts); err != nil {
 		return nil, err
 	}
+	if err := app.initResponse(); err != nil {
+		if opts.Strict {
+			return nil, err
+		}
+		logger.Warn("operator response plane unavailable; write actions remain fail-closed")
+	}
 
 	// ---------------------------------------------------------------------
 	// Kubernetes read plane
@@ -526,7 +546,12 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	}
 	if err := app.initAgent(); err != nil {
 		// Agent provider failure is isolated from deterministic analysis.
-		logger.Warn("read-only Agent unavailable; analysis services remain enabled")
+		diagnostic := agentInitDiagnostic(err)
+		app.AgentDiagnostic = diagnostic.Code
+		logger.Warn("read-only Agent unavailable; analysis services remain enabled",
+			"component", "agent", "code", diagnostic.Code, "reason", diagnostic.Reason)
+	} else if app.Config.Agent.Enabled {
+		app.AgentDiagnostic = "AVAILABLE"
 	}
 
 	ok = true
@@ -539,15 +564,18 @@ func (a *App) initAgent() error {
 		return nil
 	}
 	if err := a.Config.Agent.Validate(); err != nil {
-		return errors.New("agent configuration is invalid")
+		return &agentInitError{code: "AGENT_CONFIG_INVALID", reason: "agent configuration failed validation"}
 	}
 	if a.Analysis == nil || a.SQLite == nil {
-		return errors.New("agent dependencies are unavailable")
+		return &agentInitError{code: "AGENT_DEPENDENCY_UNAVAILABLE", reason: "analysis or persistence dependency is unavailable"}
 	}
 	providerKey := os.Getenv(a.Config.Agent.ProviderAPIKeyEnv)
 	apiToken := os.Getenv(a.Config.Agent.APIBearerTokenEnv)
-	if strings.TrimSpace(providerKey) == "" || strings.TrimSpace(apiToken) == "" || len(apiToken) < 32 || providerKey == apiToken {
-		return errors.New("agent credentials are unavailable or not independent")
+	if strings.TrimSpace(providerKey) == "" || strings.TrimSpace(apiToken) == "" || len(apiToken) < 32 {
+		return &agentInitError{code: "AGENT_CREDENTIAL_MISSING", reason: "provider and Agent credentials must be configured independently"}
+	}
+	if providerKey == apiToken {
+		return &agentInitError{code: "AGENT_CREDENTIALS_NOT_INDEPENDENT", reason: "provider and Agent credentials must be different"}
 	}
 	provider, err := llmadapter.New(llmadapter.Config{
 		BaseURL:        a.Config.Agent.ProviderURL,
@@ -557,7 +585,7 @@ func (a *App) initAgent() error {
 		Timeout:        time.Duration(a.Config.Agent.RequestTimeoutSeconds) * time.Second,
 	})
 	if err != nil {
-		return errors.New("agent provider configuration is unavailable")
+		return &agentInitError{code: "AGENT_PROVIDER_INVALID", reason: "provider configuration failed validation"}
 	}
 	service, err := agent.NewService(a.Analysis, provider, a.SQLite.AgentRuns(), agent.Limits{
 		Timeout:              time.Duration(a.Config.Agent.RequestTimeoutSeconds) * time.Second,
@@ -572,10 +600,86 @@ func (a *App) initAgent() error {
 		OutputCostPerMillion: a.Config.Agent.OutputCostPerMillionMicros,
 	})
 	if err != nil {
-		return errors.New("agent service configuration is unavailable")
+		return &agentInitError{code: "AGENT_INIT_FAILED", reason: "read-only Agent service could not be initialized"}
 	}
 	a.Agent = service
 	a.AgentBearerToken = apiToken
+	return nil
+}
+
+type agentInitError struct {
+	code   string
+	reason string
+}
+
+func (e *agentInitError) Error() string { return e.code + ": " + e.reason }
+
+type agentDiagnostic struct {
+	Code   string
+	Reason string
+}
+
+func agentInitDiagnostic(err error) agentDiagnostic {
+	var initErr *agentInitError
+	if errors.As(err, &initErr) && initErr != nil {
+		return agentDiagnostic{Code: initErr.code, Reason: initErr.reason}
+	}
+	return agentDiagnostic{Code: "AGENT_INIT_FAILED", Reason: "read-only Agent service could not be initialized"}
+}
+
+// initResponse wires the operator-controlled response gateway. The gateway is
+// deliberately created even when mutation is disabled so preview/status
+// queries can remain explicit; the Executor and operator token are only
+// installed after every independent Write Plane prerequisite is present.
+func (a *App) initResponse() error {
+	if a == nil || a.SQLite == nil {
+		return errors.New("response dependencies are unavailable")
+	}
+	lease := time.Duration(a.Config.Response.LeaseDurationSeconds) * time.Second
+	if lease <= 0 {
+		lease = 5 * time.Minute
+	}
+	gateway := &response.Gateway{
+		Repo: a.SQLite.ResponseActions(),
+		Now:  a.now,
+		Policy: responsepolicy.Options{
+			WriteEnabled:     a.Config.Response.Enabled && a.Config.Cluster.WriteEnabled,
+			DelegatedEnabled: a.Config.Response.DelegatedEnabled,
+			AllowedCluster:   a.Config.Cluster.WriteClusterIdentity,
+			AllowedNamespace: a.Config.Cluster.WriteAllowedNamespace,
+			AllowedName:      a.Config.Cluster.WriteAllowedDeploymentName,
+			AllowedUID:       a.Config.Cluster.WriteAllowedDeploymentUID,
+			LeaseDuration:    lease,
+		},
+	}
+	a.Response = gateway
+	if !a.Config.Response.Enabled || !a.Config.Cluster.WriteEnabled {
+		return nil
+	}
+	token := strings.TrimSpace(os.Getenv(a.Config.Response.OperatorTokenEnv))
+	if len(token) < 32 {
+		return errors.New("operator credentials are unavailable")
+	}
+	if a.Config.Agent.Enabled && strings.TrimSpace(os.Getenv(a.Config.Agent.APIBearerTokenEnv)) == token {
+		return errors.New("operator and Agent credentials are not independent")
+	}
+	writer, err := responseexecutor.New(responseexecutor.Options{
+		KubeconfigPath: a.Config.Cluster.WriteKubeconfigPath,
+		// The Write Plane is independently credentialed and may select a
+		// different kubeconfig context from the read-only analysis plane.
+		Context:         a.Config.Cluster.WriteContext,
+		ClusterIdentity: a.Config.Cluster.WriteClusterIdentity,
+		ClusterServer:   a.Config.Cluster.WriteClusterServer,
+		Timeout:         10 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	ex := &responseexecutor.Executor{Repo: gateway.Repo, Writer: writer, Now: a.now}
+	gateway.Executor = ex
+	gateway.Verifier = ex
+	gateway.Previewer = ex
+	a.OperatorBearerToken = token
 	return nil
 }
 
@@ -1100,6 +1204,8 @@ func (a *App) Close() error {
 		a.Contexts = nil
 		a.Profiles = nil
 	}
+	a.Response = nil
+	a.OperatorBearerToken = ""
 	return errors.Join(errs...)
 }
 

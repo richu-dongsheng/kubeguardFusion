@@ -80,7 +80,9 @@ type healthResponse struct {
 	// 它存在的唯一目的是让调用方看清：configured=true 且
 	// read_plane != AVAILABLE 意味着凭据/RBAC/网络出了问题，
 	// 而不是没有配置集群。
-	ReadPlaneConfigured bool `json:"read_plane_configured"`
+	ReadPlaneConfigured bool   `json:"read_plane_configured"`
+	Agent               string `json:"agent"`
+	AgentDiagnostic     string `json:"agent_diagnostic"`
 }
 
 func main() {
@@ -217,6 +219,8 @@ func newRouter(app *bootstrap.App) http.Handler {
 			ReadPlane:           readPlaneState(k8s),
 			Analysis:            analysisState(app, k8s),
 			ReadPlaneConfigured: k8s.Configured,
+			Agent:               agentState(app),
+			AgentDiagnostic:     agentDiagnostic(app),
 			// 注意：响应体绝不包含底层 error、kubeconfig 路径或凭据信息。
 		}); err != nil {
 			log.Printf("encode health response: %v", err)
@@ -236,11 +240,15 @@ func newRouter(app *bootstrap.App) http.Handler {
 	}
 	var agentAPI httpapi.AgentAPI
 	agentToken := ""
+	var responseAPI httpapi.ResponseGateway
+	operatorToken := ""
 	if app != nil {
 		agentAPI = app.Agent
 		agentToken = app.AgentBearerToken
+		responseAPI = app.Response
+		operatorToken = app.OperatorBearerToken
 	}
-	api := httpapi.New(httpapi.Options{API: analysisAPI, Agent: agentAPI, AgentBearerToken: agentToken, Logger: logger})
+	api := httpapi.New(httpapi.Options{API: analysisAPI, Agent: agentAPI, AgentBearerToken: agentToken, Response: responseAPI, OperatorBearerToken: operatorToken, Logger: logger})
 	mux.Handle("/api/v1/", api.Routes())
 
 	return mux
@@ -252,6 +260,23 @@ func availability(available bool) string {
 		return "AVAILABLE"
 	}
 	return "UNAVAILABLE"
+}
+
+func agentState(app *bootstrap.App) string {
+	if app == nil || !app.Config.Agent.Enabled {
+		return "DISABLED"
+	}
+	if app.Agent != nil {
+		return "AVAILABLE"
+	}
+	return "UNAVAILABLE"
+}
+
+func agentDiagnostic(app *bootstrap.App) string {
+	if app == nil || app.AgentDiagnostic == "" {
+		return "AGENT_UNAVAILABLE"
+	}
+	return app.AgentDiagnostic
 }
 
 // readPlaneState 把 Kubernetes 运行健康渲染为 /health 的状态字符串。

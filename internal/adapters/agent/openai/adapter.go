@@ -162,22 +162,29 @@ func (a *Adapter) completeOnce(ctx context.Context, body []byte) (agent.Provider
 			Message      agent.ProviderMessage `json:"message"`
 			FinishReason string                `json:"finish_reason"`
 		} `json:"choices"`
-		Usage struct {
-			PromptTokens     int `json:"prompt_tokens"`
-			CompletionTokens int `json:"completion_tokens"`
+		Usage *struct {
+			PromptTokens     *int `json:"prompt_tokens"`
+			CompletionTokens *int `json:"completion_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil || len(envelope.Choices) != 1 {
 		return agent.ProviderResponse{}, errProvider
 	}
 	choice := envelope.Choices[0]
-	if envelope.Usage.PromptTokens < 0 || envelope.Usage.CompletionTokens < 0 {
-		return agent.ProviderResponse{}, errProvider
+	usage := agent.Usage{}
+	usageAvailable := envelope.Usage != nil && envelope.Usage.PromptTokens != nil && envelope.Usage.CompletionTokens != nil
+	if usageAvailable {
+		if *envelope.Usage.PromptTokens < 0 || *envelope.Usage.CompletionTokens < 0 {
+			return agent.ProviderResponse{}, errProvider
+		}
+		usage.InputTokens = *envelope.Usage.PromptTokens
+		usage.OutputTokens = *envelope.Usage.CompletionTokens
 	}
 	return agent.ProviderResponse{
-		Message:      choice.Message,
-		FinishReason: choice.FinishReason,
-		Usage:        agent.Usage{InputTokens: envelope.Usage.PromptTokens, OutputTokens: envelope.Usage.CompletionTokens},
+		Message:        choice.Message,
+		FinishReason:   choice.FinishReason,
+		Usage:          usage,
+		UsageAvailable: usageAvailable,
 	}, nil
 }
 

@@ -39,7 +39,7 @@ func TestAdapterUsesFixedHTTPSHostAndParsesToolCalls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
-	if requests != 1 || response.FinishReason != "tool_calls" || len(response.Message.ToolCalls) != 1 || response.Usage.InputTokens != 23 || response.Usage.OutputTokens != 7 {
+	if requests != 1 || response.FinishReason != "tool_calls" || len(response.Message.ToolCalls) != 1 || response.Usage.InputTokens != 23 || response.Usage.OutputTokens != 7 || !response.UsageAvailable {
 		t.Fatalf("unexpected response: requests=%d response=%+v", requests, response)
 	}
 }
@@ -68,6 +68,24 @@ func TestProviderConfigurationAndPublicAddressPolicy(t *testing.T) {
 		if !isPublicIP(netip.MustParseAddr(raw)) {
 			t.Errorf("public IP rejected: %s", raw)
 		}
+	}
+}
+
+func TestAdapterPreservesReasoningContentAndNullAssistantContent(t *testing.T) {
+	adapter, err := New(Config{BaseURL: "https://api.example.com/v1", Model: "mock-model", APIKey: "mock-secret-key", AllowedDomains: []string{"api.example.com"}, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter.client.Transport = roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		body := `{"choices":[{"message":{"role":"assistant","content":null,"reasoning_content":"transient","tool_calls":[]},"finish_reason":"stop"}]}`
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	response, err := adapter.Complete(context.Background(), agent.ProviderRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Message.Content != "" || !response.Message.ContentNull || response.Message.ReasoningContent != "transient" || response.UsageAvailable {
+		t.Fatalf("unexpected transient protocol message: %+v", response.Message)
 	}
 }
 

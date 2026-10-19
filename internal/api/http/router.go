@@ -50,6 +50,12 @@ type Options struct {
 	Agent AgentAPI
 	// AgentBearerToken is independent from any Provider API key.
 	AgentBearerToken string
+	// Response is the trusted, operator-controlled response gateway. It is
+	// independent from the read-only Agent service.
+	Response ResponseGateway
+	// OperatorBearerToken is never logged or persisted. Empty disables the
+	// Operator entry point (fail-closed).
+	OperatorBearerToken string
 
 	// Logger 结构化日志。
 	Logger *slog.Logger
@@ -61,10 +67,12 @@ type AgentAPI interface {
 
 // Handlers 持有 HTTP 层依赖。
 type Handlers struct {
-	api              AnalysisAPI
-	agent            AgentAPI
-	agentBearerToken string
-	logger           *slog.Logger
+	api                 AnalysisAPI
+	agent               AgentAPI
+	agentBearerToken    string
+	response            ResponseGateway
+	operatorBearerToken string
+	logger              *slog.Logger
 }
 
 // New 构造 Handlers。
@@ -73,7 +81,7 @@ func New(opts Options) *Handlers {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Handlers{api: opts.API, agent: opts.Agent, agentBearerToken: opts.AgentBearerToken, logger: logger}
+	return &Handlers{api: opts.API, agent: opts.Agent, agentBearerToken: opts.AgentBearerToken, response: opts.Response, operatorBearerToken: opts.OperatorBearerToken, logger: logger}
 }
 
 // Routes 返回挂载了 API 路径的 mux。
@@ -99,6 +107,8 @@ func (h *Handlers) Routes() *http.ServeMux {
 
 	mux.HandleFunc("/api/v1/analyses", h.handleAnalyses)
 	mux.HandleFunc("/api/v1/analyses/", h.handleAnalysisByID)
+	mux.HandleFunc("/api/v1/response-actions", h.handleResponseActions)
+	mux.HandleFunc("/api/v1/response-actions/", h.handleResponseActions)
 
 	return mux
 }

@@ -1,0 +1,73 @@
+package bootstrap
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/config"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage/sqlite"
+)
+
+func TestInitAgentWithValidMockProviderConfiguration(t *testing.T) {
+	base := t.TempDir()
+	store, err := sqlite.Open(context.Background(), sqlite.Options{Path: filepath.Join(base, "agent.db")})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer store.Close()
+
+	cfg := config.Default()
+	cfg.Agent.Enabled = true
+	cfg.Agent.ProviderURL = "https://mock.example.test"
+	cfg.Agent.ProviderModel = "mock-model"
+	cfg.Agent.ProviderAllowedDomains = []string{"mock.example.test"}
+	// Token budgets remain mandatory; cost estimation is intentionally omitted.
+	cfg.Agent.InputCostPerMillionMicros = 0
+	cfg.Agent.OutputCostPerMillionMicros = 0
+	providerEnv := "KGF_TEST_PROVIDER_KEY"
+	tokenEnv := "KGF_TEST_AGENT_TOKEN"
+	t.Setenv(providerEnv, "provider-secret-value")
+	t.Setenv(tokenEnv, "01234567890123456789012345678901")
+	cfg.Agent.ProviderAPIKeyEnv = providerEnv
+	cfg.Agent.APIBearerTokenEnv = tokenEnv
+
+	app := &App{Config: cfg, Analysis: &analysis.Service{}, SQLite: store}
+	if err := app.initAgent(); err != nil {
+		t.Fatalf("initAgent: %v", err)
+	}
+	if app.Agent == nil {
+		t.Fatal("valid provider configuration did not initialize Agent")
+	}
+}
+
+func TestInitAgentDiagnosticsDoNotContainSecrets(t *testing.T) {
+	store, err := sqlite.Open(context.Background(), sqlite.Options{Path: filepath.Join(t.TempDir(), "agent.db")})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer store.Close()
+	cfg := config.Default()
+	cfg.Agent.Enabled = true
+	cfg.Agent.ProviderURL = "https://mock.example.test"
+	cfg.Agent.ProviderModel = "mock-model"
+	cfg.Agent.ProviderAllowedDomains = []string{"mock.example.test"}
+	cfg.Agent.InputCostPerMillionMicros = 1
+	cfg.Agent.OutputCostPerMillionMicros = 1
+	cfg.Agent.ProviderAPIKeyEnv = "KGF_TEST_PROVIDER_KEY_MISSING"
+	cfg.Agent.APIBearerTokenEnv = "KGF_TEST_AGENT_TOKEN_MISSING"
+	app := &App{Config: cfg, Analysis: &analysis.Service{}, SQLite: store}
+	err = app.initAgent()
+	if err == nil {
+		t.Fatal("missing credentials must fail")
+	}
+	d := agentInitDiagnostic(err)
+	if d.Code != "AGENT_CREDENTIAL_MISSING" {
+		t.Fatalf("diagnostic code = %q, want AGENT_CREDENTIAL_MISSING", d.Code)
+	}
+	if got := d.Code + " " + d.Reason; got == "" || strings.Contains(got, "provider-secret-value") {
+		t.Fatalf("diagnostic contains secret material: %q", got)
+	}
+}

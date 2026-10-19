@@ -83,6 +83,9 @@ func TestNewWiresInfrastructureWithoutACluster(t *testing.T) {
 	if app.SourceHealth == nil {
 		t.Error("source health registry must be wired")
 	}
+	if app.AgentDiagnostic != "AGENT_DISABLED" {
+		t.Errorf("AgentDiagnostic = %q, want AGENT_DISABLED", app.AgentDiagnostic)
+	}
 
 	// The database file and evidence directory must exist on disk.
 	if _, err := os.Stat(filepath.Join(filepath.Dir(app.Config.Storage.SQLitePath), "kubeguard-fusion.db")); err != nil {
@@ -111,6 +114,9 @@ func TestInvalidOptionalAgentConfigurationDoesNotBlockCoreBootstrap(t *testing.T
 	}
 	if app.Agent != nil {
 		t.Fatal("invalid optional Agent configuration must leave Agent unavailable")
+	}
+	if app.AgentDiagnostic != "AGENT_CONFIG_INVALID" {
+		t.Fatalf("AgentDiagnostic = %q, want AGENT_CONFIG_INVALID", app.AgentDiagnostic)
 	}
 }
 

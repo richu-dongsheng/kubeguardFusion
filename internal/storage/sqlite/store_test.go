@@ -153,8 +153,8 @@ func TestMigrationUpgradeFromV3PreservesExistingData(t *testing.T) {
 	if err := store.DB().QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("read migration version: %v", err)
 	}
-	if version != 12 {
-		t.Fatalf("schema migration version = %d, want 12", version)
+	if version != sqlite.SchemaVersion() {
+		t.Fatalf("schema migration version = %d, want %d", version, sqlite.SchemaVersion())
 	}
 	var agentTable int
 	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='agent_runs'`).Scan(&agentTable); err != nil || agentTable != 1 {

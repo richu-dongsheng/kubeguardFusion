@@ -39,8 +39,7 @@ func NewService(snapshots SnapshotReader, provider Provider, repository Reposito
 		limits.MaxContextBytes < 4096 || limits.MaxContextBytes > 262144 || limits.MaxInputTokens < 256 || limits.MaxInputTokens > 100000 ||
 		limits.MaxOutputTokens < 64 || limits.MaxOutputTokens > 16000 || limits.MaxTotalTokens < limits.MaxOutputTokens || limits.MaxTotalTokens > 100000 ||
 		limits.MaxCostMicros <= 0 || limits.MaxCostMicros > 1000000000000 || limits.InputCostPerMillion < 0 || limits.InputCostPerMillion > 1000000000000 ||
-		limits.OutputCostPerMillion < 0 || limits.OutputCostPerMillion > 1000000000000 ||
-		(limits.InputCostPerMillion == 0 && limits.OutputCostPerMillion == 0) {
+		limits.OutputCostPerMillion < 0 || limits.OutputCostPerMillion > 1000000000000 {
 		return nil, errors.New("agent: execution limits are invalid")
 	}
 	return &Service{snapshots: snapshots, provider: provider, repository: repository, limits: limits, now: func() time.Time { return time.Now().UTC() }}, nil
@@ -127,7 +126,10 @@ func (s *Service) execute(ctx context.Context, snapshot safeSnapshot, task Task,
 	toolOrder := []string{}
 	seenCalls := map[string]struct{}{}
 	seenIDs := map[string]struct{}{}
-	var usage Usage
+	usage := Usage{TokenSource: "UNKNOWN", CostStatus: "NOT_CONFIGURED"}
+	if s.limits.InputCostPerMillion > 0 || s.limits.OutputCostPerMillion > 0 {
+		usage.CostStatus = "ESTIMATED"
+	}
 	toolCount := 0
 	calledTool := false
 	for step := 0; step < s.limits.MaxSteps; step++ {
@@ -152,6 +154,9 @@ func (s *Service) execute(ctx context.Context, snapshot safeSnapshot, task Task,
 				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "CANCELLED_OR_TIMEOUT"
 			}
 			return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_FAILED"
+		}
+		if response.UsageAvailable {
+			usage.TokenSource = "PROVIDER"
 		}
 		inputTokens, outputTokens := response.Usage.InputTokens, response.Usage.OutputTokens
 		if inputTokens < 0 || outputTokens < 0 {
@@ -181,12 +186,41 @@ func (s *Service) execute(ctx context.Context, snapshot safeSnapshot, task Task,
 		}
 
 		if len(response.Message.ToolCalls) == 0 {
-			if !calledTool || (response.FinishReason != "stop" && response.FinishReason != "") || response.Message.Content == "" {
-				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "INCOMPLETE_PROVIDER_RESPONSE"
+			if !calledTool {
+				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_PROTOCOL_ERROR"
 			}
-			result, err := decodeResult(response.Message.Content, snapshot)
+			if response.FinishReason == "length" {
+				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_OUTPUT_TRUNCATED"
+			}
+			if response.FinishReason != "stop" && response.FinishReason != "" {
+				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_UNEXPECTED_FINISH_REASON"
+			}
+			if strings.TrimSpace(response.Message.Content) == "" {
+				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_EMPTY_FINAL_CONTENT"
+			}
+			content := response.Message.Content
+			if task == TaskExplainPosture {
+				var draftErr error
+				content, draftErr = aiDraftWithoutClaims(content, snapshot)
+				if draftErr != nil {
+					return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, ValidationDiagnostic(draftErr)
+				}
+			}
+			var result Result
+			var err error
+			if task == TaskExplainPosture {
+				result, err = decodeTrustedPostureResult(content, snapshot)
+			} else {
+				result, err = decodeResult(content, snapshot)
+			}
 			if err != nil {
-				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "OUTPUT_VALIDATION_FAILED"
+				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, ValidationDiagnostic(err)
+			}
+			if task == TaskExplainPosture {
+				if err := validateTrustedFacts(snapshot); err != nil {
+					return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, ValidationDiagnostic(err)
+				}
+				result.Claims = append([]Claim(nil), snapshot.trustedFacts...)
 			}
 			return result, summaries(callCounts, toolOrder, requestID, snapshot), usage, ""
 		}
@@ -233,6 +267,172 @@ func estimateTokens(value []byte) int {
 		return 0
 	}
 	return (len(value) + 3) / 4
+}
+
+// aiDraftWithoutClaims validates the model-owned safety-fact section only as an
+// untrusted draft, then removes it before the shared result validator runs.
+// EXPLAIN_POSTURE claims are supplied only by the trusted snapshot projection;
+// model assertion wording must therefore never participate in the final fact
+// validation. Reference scope, citation kind, exposure, shape and sensitive
+// text are still checked before the draft is discarded.
+func aiDraftWithoutClaims(raw string, snapshot safeSnapshot) (string, error) {
+	if len(raw) == 0 || len(raw) > 24*1024 {
+		return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA"}
+	}
+	rawBytes := []byte(raw)
+	if !json.Valid(rawBytes) {
+		// Let decodeResult report the normal JSON diagnostic for malformed model
+		// output; this helper only owns the draft Claims boundary.
+		return raw, nil
+	}
+	if err := rejectDuplicateJSONKeys(rawBytes); err != nil {
+		return raw, &validationErr{code: "OUTPUT_VALIDATION_DUPLICATE_KEYS"}
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(rawBytes, &object); err != nil {
+		return raw, nil
+	}
+	if object == nil {
+		return raw, nil
+	}
+	if err := validateAIDraftSummary(object, snapshot); err != nil {
+		return raw, err
+	}
+	var claims []Claim
+	if rawClaims, ok := object["claims"]; ok {
+		// Decode the discarded section strictly so model supplied fields cannot
+		// smuggle unknown data through the trusted-facts replacement path.
+		if err := decodeStrict(rawClaims, &claims); err != nil {
+			return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=claims"}
+		}
+	}
+	if len(claims) > 16 {
+		return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=claims"}
+	}
+	for i, claim := range claims {
+		if strings.TrimSpace(claim.Text) == "" || len(claim.Text) > 1200 || len(claim.Citations) == 0 || len(claim.Citations) > 12 || hasSensitiveText(claim.Text) {
+			return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=claims=claim_index=" + itoa(i)}
+		}
+		if !validAssertionLevel(claim.AssertionLevel) {
+			return raw, &validationErr{code: "OUTPUT_VALIDATION_SEMANTICS", detail: "field_path=claims.assertion_level=claim_index=" + itoa(i) + "=claimed_assertion_level=UNSUPPORTED"}
+		}
+		// Validate references at the weakest level solely to enforce existence,
+		// kind, exposure and run/workload scope. Do not infer a level from the
+		// model's wording: this entire section is discarded below.
+		if err := validateCitationsDetailed(claim.Citations, snapshot, "POTENTIAL", "claims.citations", i); err != nil {
+			return raw, err
+		}
+	}
+	// Keep the public result shape stable while ensuring no model claim reaches
+	// decodeResult. Trusted facts are installed only after that validation
+	// succeeds in execute(). Summary is also a backend-owned posture statement:
+	// a model's mixed natural-language summary cannot safely be assigned one
+	// assertion level by the generic validator.
+	object["claims"] = json.RawMessage("[]")
+	trustedSummary, trustedSummaryCitations := trustedPostureSummary(snapshot)
+	encodedSummary, err := json.Marshal(trustedSummary)
+	if err != nil {
+		return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=summary"}
+	}
+	encodedSummaryCitations, err := json.Marshal(trustedSummaryCitations)
+	if err != nil {
+		return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=summary_citations"}
+	}
+	object["summary"] = encodedSummary
+	object["summary_citations"] = encodedSummaryCitations
+	encoded, err := json.Marshal(object)
+	if err != nil {
+		return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=claims"}
+	}
+	return string(encoded), nil
+}
+
+func validateAIDraftSummary(object map[string]json.RawMessage, snapshot safeSnapshot) error {
+	rawSummary, ok := object["summary"]
+	if !ok {
+		return &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=summary"}
+	}
+	var summary string
+	if err := decodeStrict(rawSummary, &summary); err != nil {
+		return &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=summary"}
+	}
+	if strings.TrimSpace(summary) == "" || len(summary) > 1600 || hasSensitiveText(summary) {
+		return &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=summary"}
+	}
+	if safeConclusionWords.MatchString(summary) || containsUnsupportedConfirmedAssertion(summary) {
+		return &validationErr{code: "OUTPUT_VALIDATION_SAFETY", detail: "field_path=summary"}
+	}
+	if (snapshot.Q5 == nil || !snapshot.Q5.Authoritative) && lowRiskWords.MatchString(summary) {
+		return &validationErr{code: "OUTPUT_VALIDATION_SAFETY", detail: "field_path=summary"}
+	}
+	rawCitations, ok := object["summary_citations"]
+	if !ok {
+		return &validationErr{code: "OUTPUT_VALIDATION_CITATION_REQUIRED", detail: "field_path=summary_citations"}
+	}
+	var citations []Citation
+	if err := decodeStrict(rawCitations, &citations); err != nil {
+		return &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=summary_citations"}
+	}
+	if len(citations) == 0 || !hasCitation(citations, "ANALYSIS_RUN", snapshot.Run.AnalysisRunID) {
+		return &validationErr{code: "OUTPUT_VALIDATION_CITATION_REQUIRED", detail: "field_path=summary_citations"}
+	}
+	// The model summary is an untrusted draft. Validate only citation scope,
+	// kind and exposure here; its words are never assigned an assertion level.
+	return validateCitationsDetailed(citations, snapshot, "POTENTIAL", "summary_citations")
+}
+
+// trustedPostureSummary is intentionally a small, deterministic projection of
+// the authorized snapshot. It describes state and coverage only; it does not
+// infer runtime compromise or a risk level from prose. The AnalysisRun
+// citation is the canonical reference for these run-scoped facts.
+func trustedPostureSummary(snapshot safeSnapshot) (string, []Citation) {
+	parts := []string{"Authorized AnalysisRun status is " + snapshot.Run.Status + "."}
+	if snapshot.Q5 == nil || !snapshot.Q5.Authoritative {
+		parts = append(parts, "No authoritative RiskDecision is available.")
+	}
+	if snapshot.Q1 == nil || !snapshot.Q1.CompleteCoverage || snapshot.Q1.ScanStatus == "FAILED" {
+		parts = append(parts, "Q1 coverage is incomplete or unavailable.")
+	}
+	if snapshot.Q2 == nil || !snapshot.Q2.CompleteCoverage || snapshot.Q2.ScannerStatus == "FAILED" {
+		parts = append(parts, "Q2 coverage is incomplete or unavailable.")
+	}
+	if snapshot.Q3 == nil || !snapshot.Q3.CompleteCoverage || !snapshot.Q3.RBACCompleteCoverage || (snapshot.Q3.Network != nil && !snapshot.Q3.Network.CompleteCoverage) {
+		parts = append(parts, "Q3 coverage is incomplete or unavailable.")
+	}
+	if !hasTrustedRuntimeIncident(snapshot) {
+		parts = append(parts, "No verified current runtime incident is available in this snapshot.")
+	} else {
+		parts = append(parts, "The authorized snapshot includes verified current runtime incident records.")
+	}
+	return strings.Join(parts, " "), []Citation{{Kind: "ANALYSIS_RUN", ID: snapshot.Run.AnalysisRunID}}
+}
+
+func hasTrustedRuntimeIncident(snapshot safeSnapshot) bool {
+	if snapshot.Q4 == nil || !snapshot.Q4.CompleteCoverage {
+		return false
+	}
+	for _, incident := range snapshot.Q4.Incidents {
+		if incident.ProvenanceVerified && (incident.AssertionLevel == "OBSERVED" || incident.AssertionLevel == "CORROBORATED" || incident.AssertionLevel == "CONFIRMED") {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeTrustedPostureResult(raw string, snapshot safeSnapshot) (Result, error) {
+	return validateResult([]byte(strings.TrimSpace(raw)), snapshot, true)
+}
+
+func validateTrustedFacts(snapshot safeSnapshot) error {
+	for _, fact := range snapshot.trustedFacts {
+		if len(fact.Citations) != 1 || fact.Text == "" || assertionRank(fact.AssertionLevel) < 0 {
+			return &validationErr{code: "OUTPUT_VALIDATION_TRUSTED_FACT", detail: "field_path=trusted_facts"}
+		}
+		if err := validateCitations(fact.Citations, snapshot, fact.AssertionLevel); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func estimateCost(inputTokens, outputTokens int, limits Limits) int64 {

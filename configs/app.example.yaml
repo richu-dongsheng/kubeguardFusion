@@ -20,10 +20,23 @@ cluster:
   #   read_kubeconfig_path: "./kubeconfig-readonly.yaml"
   # 解析为 configs/local/kubeconfig-readonly.yaml。
   read_kubeconfig_path: ""
-  # write_kubeconfig_path 保留给未来的 Write Plane，本阶段不启用。
+  # Independent Write Plane kubeconfig. Leave empty while lab writes are off.
   write_kubeconfig_path: ""
+  # R1 is disabled unless all fields below are explicitly configured in a
+  # local lab config. The write kubeconfig must use a separate ServiceAccount.
+  write_enabled: false
+  # Exact HTTPS API server URL from the approved write kubeconfig. This binds
+  # the credential to the intended cluster instead of trusting a context name.
+  write_cluster_server: ""
+  write_cluster_identity: ""
+  write_allowed_namespace: ""
+  write_allowed_deployment_name: ""
+  write_allowed_deployment_uid: ""
   # context 选择 kubeconfig 中的 context；留空表示使用当前 context。
   context: ""
+  # Independent write-plane kubeconfig context. Empty means that file's
+  # current context; it must never silently reuse the read-plane context.
+  write_context: ""
 
 evidence_store:
   # 单个原始证据文件的大小上限（字节），默认 67108864 = 64 MiB。
@@ -71,5 +84,16 @@ agent:
   max_output_tokens: 1500
   max_total_tokens: 16000
   max_cost_micros: 1000000
+  # Optional cost estimation. Token budgets above remain mandatory.
+  # Zero means cost estimation is disabled and is safe.
   input_cost_per_million_micros: 0
   output_cost_per_million_micros: 0
+
+# Operator response APIs are disabled by default. If enabled for an isolated
+# lab, set KGF_OPERATOR_TOKEN in the server process; it is independent from
+# the read-only Agent token and from the Kubernetes Write Plane credential.
+response:
+  enabled: false
+  operator_token_env: "KGF_OPERATOR_TOKEN"
+  delegated_enabled: false
+  lease_duration_seconds: 300

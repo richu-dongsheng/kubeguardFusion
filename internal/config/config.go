@@ -52,6 +52,7 @@ type Config struct {
 	Q1            Q1Config            `yaml:"q1"`
 	Q4            Q4Config            `yaml:"q4"`
 	Agent         AgentConfig         `yaml:"agent"`
+	Response      ResponseConfig      `yaml:"response"`
 
 	// sourcePath is the file this configuration was loaded from, if any. It is
 	// unexported so it is never serialized back out.
@@ -92,11 +93,25 @@ type StorageConfig struct {
 type ClusterConfig struct {
 	// ReadKubeconfigPath is the kubeconfig used for all read-only analysis.
 	ReadKubeconfigPath string `yaml:"read_kubeconfig_path"`
-	// WriteKubeconfigPath is reserved for the future write plane. It is parsed
-	// so the configuration contract stays stable, but nothing in M1-001 uses it.
+	// WriteKubeconfigPath belongs to the independent, opt-in Write Plane. It is
+	// never used by the read-only analysis adapter.
 	WriteKubeconfigPath string `yaml:"write_kubeconfig_path"`
+	// WriteClusterServer is the exact API server endpoint approved for the
+	// independent Write Plane. It prevents a kubeconfig context alias from
+	// silently redirecting a write credential to another cluster.
+	WriteClusterServer string `yaml:"write_cluster_server"`
 	// Context selects the kubeconfig context. Empty means "current context".
 	Context string `yaml:"context"`
+	// WriteContext is optional and is resolved only inside the independent
+	// Write Plane kubeconfig. It must not silently reuse the read context.
+	WriteContext string `yaml:"write_context"`
+	// Write Plane is opt-in and independently credentialed. It is never used by
+	// the read-plane adapter.
+	WriteEnabled               bool   `yaml:"write_enabled"`
+	WriteClusterIdentity       string `yaml:"write_cluster_identity"`
+	WriteAllowedNamespace      string `yaml:"write_allowed_namespace"`
+	WriteAllowedDeploymentName string `yaml:"write_allowed_deployment_name"`
+	WriteAllowedDeploymentUID  string `yaml:"write_allowed_deployment_uid"`
 }
 
 // ReadPlaneConfigured reports whether read-plane access is configured at all.
@@ -140,22 +155,34 @@ type Q4Config struct {
 // AgentConfig enables the explicitly opt-in, read-only LLM assistant. Secret
 // values are read only from the named environment variables at bootstrap.
 type AgentConfig struct {
-	Enabled                    bool     `yaml:"enabled"`
-	ProviderURL                string   `yaml:"provider_url"`
-	ProviderModel              string   `yaml:"provider_model"`
-	ProviderAllowedDomains     []string `yaml:"provider_allowed_domains"`
-	ProviderAPIKeyEnv          string   `yaml:"provider_api_key_env"`
-	APIBearerTokenEnv          string   `yaml:"api_bearer_token_env"`
-	RequestTimeoutSeconds      int      `yaml:"request_timeout_seconds"`
-	MaxSteps                   int      `yaml:"max_steps"`
-	MaxToolCalls               int      `yaml:"max_tool_calls"`
-	MaxContextBytes            int      `yaml:"max_context_bytes"`
-	MaxInputTokens             int      `yaml:"max_input_tokens"`
-	MaxOutputTokens            int      `yaml:"max_output_tokens"`
-	MaxTotalTokens             int      `yaml:"max_total_tokens"`
-	MaxCostMicros              int64    `yaml:"max_cost_micros"`
-	InputCostPerMillionMicros  int64    `yaml:"input_cost_per_million_micros"`
-	OutputCostPerMillionMicros int64    `yaml:"output_cost_per_million_micros"`
+	Enabled                bool     `yaml:"enabled"`
+	ProviderURL            string   `yaml:"provider_url"`
+	ProviderModel          string   `yaml:"provider_model"`
+	ProviderAllowedDomains []string `yaml:"provider_allowed_domains"`
+	ProviderAPIKeyEnv      string   `yaml:"provider_api_key_env"`
+	APIBearerTokenEnv      string   `yaml:"api_bearer_token_env"`
+	RequestTimeoutSeconds  int      `yaml:"request_timeout_seconds"`
+	MaxSteps               int      `yaml:"max_steps"`
+	MaxToolCalls           int      `yaml:"max_tool_calls"`
+	MaxContextBytes        int      `yaml:"max_context_bytes"`
+	MaxInputTokens         int      `yaml:"max_input_tokens"`
+	MaxOutputTokens        int      `yaml:"max_output_tokens"`
+	MaxTotalTokens         int      `yaml:"max_total_tokens"`
+	// MaxCostMicros is enforced only when at least one unit price is configured.
+	MaxCostMicros int64 `yaml:"max_cost_micros"`
+	// Unit prices are optional estimates in micro currency units per million
+	// tokens; zero disables cost estimation without disabling token budgets.
+	InputCostPerMillionMicros  int64 `yaml:"input_cost_per_million_micros"`
+	OutputCostPerMillionMicros int64 `yaml:"output_cost_per_million_micros"`
+}
+
+// ResponseConfig controls the protected Operator entry point. It is separate
+// from AgentConfig so an Agent bearer token can never authorize a write.
+type ResponseConfig struct {
+	Enabled              bool   `yaml:"enabled"`
+	OperatorTokenEnv     string `yaml:"operator_token_env"`
+	DelegatedEnabled     bool   `yaml:"delegated_enabled"`
+	LeaseDurationSeconds int    `yaml:"lease_duration_seconds"`
 }
 
 func (c Q1Config) Configured() bool { return strings.TrimSpace(c.TrivyExecutable) != "" }
@@ -215,6 +242,10 @@ func Default() Config {
 			MaxOutputTokens:       1500,
 			MaxTotalTokens:        16000,
 			MaxCostMicros:         1000000,
+		},
+		Response: ResponseConfig{
+			OperatorTokenEnv:     "KGF_OPERATOR_TOKEN",
+			LeaseDurationSeconds: 300,
 		},
 	}
 }
@@ -345,6 +376,12 @@ func (c Config) Validate() error {
 	if err := c.Cluster.validate(); err != nil {
 		return err
 	}
+	if strings.TrimSpace(c.Response.OperatorTokenEnv) == "" || !validEnvName(c.Response.OperatorTokenEnv) {
+		return errors.New("config: response.operator_token_env is invalid")
+	}
+	if c.Response.LeaseDurationSeconds < 1 || c.Response.LeaseDurationSeconds > 900 {
+		return errors.New("config: response.lease_duration_seconds must be between 1 and 900")
+	}
 	return nil
 }
 
@@ -369,8 +406,7 @@ func (c AgentConfig) Validate() error {
 	if c.RequestTimeoutSeconds < 1 || c.RequestTimeoutSeconds > 120 || c.MaxSteps < 1 || c.MaxSteps > 12 ||
 		c.MaxToolCalls < 1 || c.MaxToolCalls > 16 || c.MaxContextBytes < 4096 || c.MaxContextBytes > 262144 ||
 		c.MaxInputTokens < 256 || c.MaxInputTokens > 100000 || c.MaxOutputTokens < 64 || c.MaxOutputTokens > 16000 || c.MaxTotalTokens < c.MaxOutputTokens || c.MaxTotalTokens > 100000 ||
-		c.MaxCostMicros <= 0 || c.MaxCostMicros > 1000000000000 || c.InputCostPerMillionMicros < 0 || c.InputCostPerMillionMicros > 1000000000000 || c.OutputCostPerMillionMicros < 0 || c.OutputCostPerMillionMicros > 1000000000000 ||
-		(c.InputCostPerMillionMicros == 0 && c.OutputCostPerMillionMicros == 0) {
+		c.MaxCostMicros <= 0 || c.MaxCostMicros > 1000000000000 || c.InputCostPerMillionMicros < 0 || c.InputCostPerMillionMicros > 1000000000000 || c.OutputCostPerMillionMicros < 0 || c.OutputCostPerMillionMicros > 1000000000000 {
 		return errors.New("config: agent execution budgets are invalid")
 	}
 	u, err := url.Parse(c.ProviderURL)
@@ -439,19 +475,43 @@ func validDNSName(value string) bool {
 // included in the error message, because kubeconfig locations are treated as
 // sensitive (agent.md §14).
 func (c ClusterConfig) validate() error {
-	p := strings.TrimSpace(c.ReadKubeconfigPath)
-	if p == "" {
-		return nil
-	}
-	info, err := os.Stat(p)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return errors.New("config: cluster.read_kubeconfig_path does not exist")
+	if p := strings.TrimSpace(c.ReadKubeconfigPath); p != "" {
+		info, err := os.Stat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return errors.New("config: cluster.read_kubeconfig_path does not exist")
+			}
+			return fmt.Errorf("config: cluster.read_kubeconfig_path is not readable: %w", err)
 		}
-		return fmt.Errorf("config: cluster.read_kubeconfig_path is not readable: %w", err)
+		if info.IsDir() {
+			return errors.New("config: cluster.read_kubeconfig_path must be a file, not a directory")
+		}
 	}
-	if info.IsDir() {
-		return errors.New("config: cluster.read_kubeconfig_path must be a file, not a directory")
+	if c.WriteEnabled {
+		p := strings.TrimSpace(c.WriteKubeconfigPath)
+		if p == "" {
+			return errors.New("config: write plane requires cluster.write_kubeconfig_path")
+		}
+		if readPath := strings.TrimSpace(c.ReadKubeconfigPath); readPath != "" && filepath.Clean(readPath) == filepath.Clean(p) {
+			return errors.New("config: write plane requires a kubeconfig separate from the read plane")
+		}
+		info, err := os.Stat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return errors.New("config: cluster.write_kubeconfig_path does not exist")
+			}
+			return fmt.Errorf("config: cluster.write_kubeconfig_path is not readable: %w", err)
+		}
+		if info.IsDir() {
+			return errors.New("config: cluster.write_kubeconfig_path must be a file, not a directory")
+		}
+		if strings.TrimSpace(c.WriteClusterIdentity) == "" || strings.TrimSpace(c.WriteAllowedNamespace) == "" || strings.TrimSpace(c.WriteAllowedDeploymentName) == "" || strings.TrimSpace(c.WriteAllowedDeploymentUID) == "" {
+			return errors.New("config: write plane requires cluster identity and deployment allowlist")
+		}
+		u, err := url.Parse(strings.TrimSpace(c.WriteClusterServer))
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+			return errors.New("config: write plane requires an exact HTTPS cluster server")
+		}
 	}
 	return nil
 }
@@ -572,6 +632,7 @@ func (c Config) Redacted() Config {
 	out.Storage.EvidenceDir = redactIfSet(c.Storage.EvidenceDir)
 	out.Cluster.ReadKubeconfigPath = redactIfSet(c.Cluster.ReadKubeconfigPath)
 	out.Cluster.WriteKubeconfigPath = redactIfSet(c.Cluster.WriteKubeconfigPath)
+	out.Cluster.WriteClusterServer = redactIfSet(c.Cluster.WriteClusterServer)
 	out.Q2.PythonExecutable = redactIfSet(c.Q2.PythonExecutable)
 	out.Q2.EngineDir = redactIfSet(c.Q2.EngineDir)
 	out.Q2.SnapshotDir = redactIfSet(c.Q2.SnapshotDir)

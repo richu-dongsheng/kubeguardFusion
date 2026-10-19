@@ -4,6 +4,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
@@ -35,6 +36,9 @@ type Citation struct {
 	ID   string `json:"id"`
 }
 
+// Agent claims preserve the frozen Domain AssertionLevel vocabulary. A
+// CORROBORATED claim is stronger than a single-source observation and requires
+// trusted multi-source support in the validator.
 type Claim struct {
 	Text           string     `json:"text"`
 	AssertionLevel string     `json:"assertion_level"`
@@ -72,9 +76,11 @@ type ToolCallSummary struct {
 }
 
 type Usage struct {
-	InputTokens  int   `json:"input_tokens"`
-	OutputTokens int   `json:"output_tokens"`
-	CostMicros   int64 `json:"cost_micros"`
+	InputTokens  int    `json:"input_tokens"`
+	OutputTokens int    `json:"output_tokens"`
+	CostMicros   int64  `json:"cost_micros"`
+	TokenSource  string `json:"token_source"` // PROVIDER, ESTIMATED, or UNKNOWN
+	CostStatus   string `json:"cost_status"`  // ESTIMATED or NOT_CONFIGURED
 }
 
 type WorkloadIdentity struct {
@@ -113,11 +119,57 @@ type SnapshotReader interface {
 }
 
 type ProviderMessage struct {
-	Role       string             `json:"role"`
-	Content    string             `json:"content,omitempty"`
-	Name       string             `json:"name,omitempty"`
-	ToolCallID string             `json:"tool_call_id,omitempty"`
-	ToolCalls  []ProviderToolCall `json:"tool_calls,omitempty"`
+	Role             string             `json:"role"`
+	Content          string             `json:"content,omitempty"`
+	ReasoningContent string             `json:"reasoning_content,omitempty"`
+	Name             string             `json:"name,omitempty"`
+	ToolCallID       string             `json:"tool_call_id,omitempty"`
+	ToolCalls        []ProviderToolCall `json:"tool_calls,omitempty"`
+	// ContentNull preserves DeepSeek/OpenAI responses where assistant content is
+	// explicitly null while reasoning_content or tool calls are present.
+	ContentNull bool `json:"-"`
+}
+
+// MarshalJSON keeps the provider protocol's explicit null content when it is
+// required for an assistant tool-call turn. Reasoning content is transient and
+// is never copied into Agent records or audit storage.
+func (m ProviderMessage) MarshalJSON() ([]byte, error) {
+	type alias ProviderMessage
+	b, err := json.Marshal(alias(m))
+	if err != nil {
+		return nil, err
+	}
+	if !m.ContentNull && !(m.Role == "assistant" && m.Content == "" && (m.ReasoningContent != "" || len(m.ToolCalls) > 0)) {
+		return b, nil
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(b, &fields); err != nil {
+		return nil, err
+	}
+	fields["content"] = nil
+	return json.Marshal(fields)
+}
+
+func (m *ProviderMessage) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		Role             string             `json:"role"`
+		Content          *string            `json:"content"`
+		ReasoningContent string             `json:"reasoning_content"`
+		Name             string             `json:"name"`
+		ToolCallID       string             `json:"tool_call_id"`
+		ToolCalls        []ProviderToolCall `json:"tool_calls"`
+	}
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	m.Role, m.ReasoningContent, m.Name, m.ToolCallID, m.ToolCalls = w.Role, w.ReasoningContent, w.Name, w.ToolCallID, w.ToolCalls
+	m.ContentNull = w.Content == nil
+	m.Content = ""
+	if w.Content != nil {
+		m.Content = *w.Content
+	}
+	return nil
 }
 
 type ProviderToolCall struct {
@@ -151,6 +203,9 @@ type ProviderResponse struct {
 	Message      ProviderMessage `json:"message"`
 	FinishReason string          `json:"finish_reason"`
 	Usage        Usage           `json:"usage"`
+	// UsageAvailable is set only when the provider supplied complete, valid
+	// usage counters. It is intentionally separate from zero-valued counters.
+	UsageAvailable bool `json:"-"`
 }
 
 type Provider interface {
