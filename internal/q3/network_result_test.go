@@ -199,60 +199,40 @@ func TestQ3NetworkPersistenceRejectsMissingRBACEvidenceLink(t *testing.T) {
 	}
 }
 
-func TestQ3HubbleEvidenceAndNetworkEvidenceRollbackTogether(t *testing.T) {
-	ctx := context.Background()
-	db := openQ3Store(t, ctx)
-	ref, run, _, _ := q3PersistenceFixture(t, db)
+func TestQ3NetworkMapperRejectsUnverifiedWorkloadScopedHubbleIdentity(t *testing.T) {
+	ref, snapshot, owners := hubbleFixture(time.Now().UTC().Truncate(time.Microsecond))
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	snapshot := networkSnapshotFor(ref, 4, "workload-rv")
 	snapshot.Pods[0].CreatedAt = now.Add(-10 * time.Minute)
-	flow := fakeFlow("hubble-rollback-flow", now.Add(-time.Second), HubbleVerdictDropped)
+	flow := fakeFlow("mapper-forged-identity", now.Add(-time.Second), HubbleVerdictDropped)
 	flow.Destination.Namespace = ref.Namespace
 	flow.Destination.PodName = snapshot.Pods[0].Name
 	flow.Destination.IP = snapshot.Pods[0].PodIP
 	source := &fakeHubbleSource{collection: HubbleCollection{Flows: []HubbleFlow{flow}, Nodes: []HubbleNodeStatus{{NodeName: "node-1", Status: "AVAILABLE"}}}}
-	owners := &fakeHubbleOwners{ref: ref}
 	analyzer := NetworkAnalyzer{Reader: fixedNetworkReader{snapshot: snapshot}, HubbleSource: source, HubbleOwners: owners,
 		Hubble: HubbleOptions{Enabled: true, Window: time.Minute, Timeout: time.Second, MaxFlows: 10, Clock: fixedHubbleClock(now)}}
-	outcome, err := analyzer.Analyze(ctx, NetworkRequest{Ref: ref, Basis: *run.InputBasis, CollectHubble: true})
-	if err != nil || !outcome.HubbleObserved {
-		t.Fatalf("prepare observed fake Hubble result: outcome=%+v err=%v", outcome, err)
+	outcome, err := analyzer.Analyze(context.Background(), NetworkRequest{Ref: ref, Basis: domain.AnalysisBasis{WorkloadUID: ref.UID, WorkloadGeneration: 1, WorkloadResourceVersion: "d-rv"}, CollectHubble: true})
+	if err != nil || outcome.HubbleObserved || outcome.Hubble == nil || outcome.Hubble.FlowCount != 1 {
+		t.Fatalf("prepare unresolved Hubble capture: outcome=%+v err=%v", outcome.Hubble, err)
 	}
-	basis := *run.InputBasis
-	basis.NetworkPolicies, basis.Services = outcome.NetworkPolicies, outcome.Services
-	basis.EndpointSlices, basis.Namespaces = outcome.EndpointSlices, outcome.Namespaces
-	run.InputBasis = &basis
-	if err := db.Repositories().AnalysisRuns.Update(ctx, run); err != nil {
-		t.Fatal(err)
+	basis := domain.AnalysisBasis{WorkloadUID: ref.UID, WorkloadGeneration: 1, WorkloadResourceVersion: "d-rv",
+		NetworkPolicies: outcome.NetworkPolicies, Services: outcome.Services, EndpointSlices: outcome.EndpointSlices, Namespaces: outcome.Namespaces}
+	run := domain.AnalysisRun{AnalysisRunID: "run-hubble-forged", WorkloadRef: ref, InputBasis: &basis}
+	mapper := NetworkResultMapper{IDs: idgen.New(clock.System{}), Clock: clock.System{}}
+
+	observedClaim := outcome
+	observedClaim.HubbleObserved = true
+	if _, err := mapper.Map(run, observedClaim); !errors.Is(err, ErrInvalidNetworkResult) {
+		t.Fatalf("mapper accepted workload-scoped Hubble observation without source UID proof: %v", err)
 	}
-	if _, err := db.DB().ExecContext(ctx, `CREATE TRIGGER fail_hubble_insert BEFORE INSERT ON evidence WHEN NEW.source='HUBBLE' BEGIN SELECT RAISE(ABORT, 'injected Hubble insert failure'); END`); err != nil {
-		t.Fatalf("install rollback trigger: %v", err)
-	}
-	raw, err := evidence.New(evidence.Options{Root: filepath.Join(t.TempDir(), "hubble-rollback-evidence"), MaxBytes: 1 << 20})
-	if err != nil {
-		t.Fatal(err)
-	}
-	service := NetworkResultService{Mapper: NetworkResultMapper{IDs: idgen.New(clock.System{}), Clock: clock.System{}}, Raw: raw, Writer: db}
-	if _, err := service.Process(ctx, run, outcome); !errors.Is(err, ErrPersistence) {
-		t.Fatalf("Process error=%v, want persistence failure", err)
-	}
-	rows, err := db.Repositories().Evidence.ListByAnalysisRun(ctx, run.AnalysisRunID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	findings, err := db.Repositories().Findings.ListByAnalysisRun(ctx, run.AnalysisRunID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	files := 0
-	_ = filepath.Walk(raw.Root(), func(_ string, info os.FileInfo, walkErr error) error {
-		if walkErr == nil && !info.IsDir() {
-			files++
-		}
-		return nil
-	})
-	if len(rows) != 0 || len(findings) != 0 || files != 0 {
-		t.Fatalf("Hubble subresult failure left partial transaction or artifact: evidence=%d findings=%d files=%d", len(rows), len(findings), files)
+
+	resolvedClaim := outcome
+	resolvedCapture := cloneHubbleCapture(*outcome.Hubble)
+	resolvedClaim.Hubble = &resolvedCapture
+	resolvedClaim.Hubble.Flows[0].TargetPodUIDs = []string{snapshot.Pods[0].UID}
+	resolvedClaim.Hubble.Flows[0].Destination.Assignment = HubbleAssignmentResolved
+	resolvedClaim.Hubble.Flows[0].Destination.WorkloadUID = ref.UID
+	if _, err := mapper.Map(run, resolvedClaim); !errors.Is(err, ErrInvalidNetworkResult) {
+		t.Fatalf("mapper accepted a caller-supplied Pod UID attribution: %v", err)
 	}
 }
 

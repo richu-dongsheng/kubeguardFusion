@@ -118,7 +118,7 @@ func TestQ3FakeHubbleSourceFlowsThroughSQLiteAndProfile(t *testing.T) {
 		ReadStatus: []cluster.NetworkResourceReadStatus{{Resource: "deployment", Complete: true}, {Resource: "namespace", Complete: true}, {Resource: "namespaces", Complete: true}, {Resource: "pods", Complete: true}, {Resource: "replicasets", Complete: true}, {Resource: "services", Complete: true}, {Resource: "endpointslices", Complete: true}, {Resource: "networkpolicies", Complete: true}, {Resource: "cilium_policies", Complete: true}},
 	}
 	port := uint32(8080)
-	flow := q3module.HubbleFlow{UUID: "hubble-flow-1", ObservedAt: now.Add(-time.Second), NodeName: "node-a", Protocol: "TCP", Verdict: q3module.HubbleVerdictForwarded,
+	flow := q3module.HubbleFlow{UUID: "hubble-flow-1", ObservedAt: now.Add(-time.Second), NodeName: "node-a", Protocol: "TCP", Verdict: q3module.HubbleVerdictDropped, DropReason: "POLICY_DENIED",
 		Source:      q3module.HubbleEndpoint{IP: "10.2.0.4", Namespace: "client", PodName: "client-0", Port: &port},
 		Destination: q3module.HubbleEndpoint{IP: "10.1.0.9", Namespace: ref.Namespace, PodName: "api-0", Port: &port}}
 	hubbleSource := &profileFakeHubbleSource{result: q3module.HubbleCollection{Flows: []q3module.HubbleFlow{flow}, Nodes: []q3module.HubbleNodeStatus{{NodeName: "node-a", Status: "AVAILABLE"}}}}
@@ -129,8 +129,8 @@ func TestQ3FakeHubbleSourceFlowsThroughSQLiteAndProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("analyze fake Hubble Source: %v", err)
 	}
-	if !outcome.Complete || !outcome.HubbleObserved || outcome.Hubble == nil || outcome.Hubble.FlowCount != 1 || outcome.Hubble.Flows[0].TargetPodUIDs[0] != "pod-uid" {
-		t.Fatalf("fake Source result did not carry an observed, UID-bound Flow: %+v", outcome)
+	if !outcome.Complete || outcome.HubbleObserved || outcome.Hubble == nil || outcome.Hubble.FlowCount != 1 || outcome.Hubble.Flows[0].Verdict != q3module.HubbleVerdictDropped || len(outcome.Hubble.Flows[0].TargetPodUIDs) != 0 || outcome.Hubble.Flows[0].Destination.Assignment != q3module.HubbleAssignmentUnresolved {
+		t.Fatalf("fake Source result did not preserve a dropped, unresolved Flow without workload observation: %+v", outcome)
 	}
 	basis.NetworkPolicies, basis.Services = outcome.NetworkPolicies, outcome.Services
 	basis.EndpointSlices, basis.Namespaces = outcome.EndpointSlices, outcome.Namespaces
@@ -147,12 +147,20 @@ func TestQ3FakeHubbleSourceFlowsThroughSQLiteAndProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("persist fake Hubble result: %v", err)
 	}
-	if persisted.HubbleEvidence == nil || persisted.HubbleEvidence.Source != "HUBBLE" || persisted.HubbleEvidence.AssertionLevel != domain.AssertionObserved {
-		t.Fatalf("expected workload-scoped Hubble Evidence: %+v", persisted.HubbleEvidence)
+	if persisted.HubbleEvidence != nil {
+		t.Fatalf("unresolved Flow must not create workload-scoped Hubble Evidence: %+v", persisted.HubbleEvidence)
 	}
 	rows, err := db.Repositories().Evidence.ListByAnalysisRun(ctx, run.AnalysisRunID)
-	if err != nil || len(rows) != 2 {
-		t.Fatalf("network/Hubble Evidence transaction incomplete: rows=%d err=%v", len(rows), err)
+	if err != nil || len(rows) != 1 || rows[0].Source != "NETWORK_ANALYZER" {
+		t.Fatalf("only the network configuration Evidence should be persisted: rows=%+v err=%v", rows, err)
+	}
+	artifactBytes, err := raw.Get(persisted.Evidence.RawRef)
+	if err != nil {
+		t.Fatalf("read persisted network Artifact: %v", err)
+	}
+	artifact, err := q3module.DecodeNetworkArtifact(artifactBytes)
+	if err != nil || artifact.HubbleObserved || artifact.Hubble == nil || artifact.Hubble.EvidenceID != "" || artifact.Hubble.FlowCount != 1 || artifact.Hubble.Flows[0].Verdict != q3module.HubbleVerdictDropped || artifact.Hubble.Flows[0].Destination.Assignment != q3module.HubbleAssignmentUnresolved {
+		t.Fatalf("persisted Artifact falsely attributed the dropped Flow: artifact=%+v err=%v", artifact.Hubble, err)
 	}
 	profile := analysis.ProfileSkeleton{AnalysisRunID: run.AnalysisRunID, Profile: domain.WorkloadSecurityProfile{WorkloadRef: ref}, AnalysisBasis: &basis}
 	reader := q3ProfileReaderAdapter{evidence: db.Repositories().Evidence, findings: db.Repositories().Findings, raw: raw}
@@ -160,41 +168,24 @@ func TestQ3FakeHubbleSourceFlowsThroughSQLiteAndProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read Q3 Profile: %v", err)
 	}
-	if projection == nil || projection.Network == nil || !projection.Network.HubbleObserved || projection.Network.Hubble == nil || projection.Network.Hubble.FlowCount != 1 || projection.Network.Hubble.EvidenceID != persisted.HubbleEvidence.EvidenceID || projection.Network.Hubble.Flows[0].TargetPodUIDs[0] != "pod-uid" {
-		t.Fatalf("Profile did not project the verified Hubble capture: %+v", projection)
+	if projection == nil || projection.Network == nil || projection.Network.HubbleObserved || projection.Network.Hubble == nil || projection.Network.Hubble.FlowCount != 1 || projection.Network.Hubble.EvidenceID != "" || len(projection.Network.Hubble.Flows[0].TargetPodUIDs) != 0 || projection.Network.Hubble.Flows[0].Verdict != string(q3module.HubbleVerdictDropped) || projection.Network.Hubble.Flows[0].Destination.Assignment != string(q3module.HubbleAssignmentUnresolved) {
+		t.Fatalf("Profile projected an unresolved Flow as workload-level observed evidence: %+v", projection)
 	}
+}
 
-	// A same-name Flow with a stale/different Pod IP remains visible as
-	// UNRESOLVED inside the signed Network Artifact, without workload-scoped
-	// OBSERVED Evidence.
-	runUnresolved := run
-	runUnresolved.AnalysisRunID = "run_q3_hubble_unresolved"
-	runUnresolved.OutputRefs = []domain.ObjectRef{}
-	if err := db.Repositories().AnalysisRuns.Save(ctx, runUnresolved); err != nil {
-		t.Fatalf("save unresolved-flow run: %v", err)
+func TestQ3ProfileSuppressesLegacyUnverifiedHubbleAttribution(t *testing.T) {
+	legacy := q3module.NetworkArtifact{SchemaVersion: "1.1", HubbleObserved: true, Hubble: &q3module.HubbleCapture{
+		Status: q3module.HubbleStatusObserved, FlowCount: 1, Flows: []q3module.HubbleFlow{{
+			TargetPodUIDs: []string{"pod-uid"},
+			Destination:   q3module.HubbleEndpoint{Namespace: "payments", PodName: "api-0", WorkloadUID: "deployment-uid", Assignment: q3module.HubbleAssignmentResolved},
+		}},
+	}}
+	profileArtifact := q3NetworkArtifactForProfile(legacy)
+	if !legacy.HubbleObserved || legacy.Hubble == nil || len(legacy.Hubble.Flows[0].TargetPodUIDs) != 1 {
+		t.Fatal("legacy suppression must not mutate the persisted historical artifact")
 	}
-	unresolvedFlow := flow
-	unresolvedFlow.UUID = "hubble-flow-old-pod"
-	unresolvedFlow.Destination.IP = "10.1.0.99"
-	unresolvedSource := &profileFakeHubbleSource{result: q3module.HubbleCollection{Flows: []q3module.HubbleFlow{unresolvedFlow}, Nodes: []q3module.HubbleNodeStatus{{NodeName: "node-a", Status: "AVAILABLE"}}}}
-	unresolvedAnalyzer := q3module.NetworkAnalyzer{Reader: profileNetworkReader{snapshot: snapshot}, HubbleSource: unresolvedSource, HubbleOwners: owners,
-		Hubble: q3module.HubbleOptions{Enabled: true, Window: time.Minute, Timeout: time.Second, MaxFlows: 50, Clock: profileHubbleClock(now)}}
-	unresolvedOutcome, err := unresolvedAnalyzer.Analyze(ctx, q3module.NetworkRequest{Ref: ref, Basis: basis, CollectHubble: true})
-	if err != nil || unresolvedOutcome.HubbleObserved || unresolvedOutcome.Hubble.Flows[0].Destination.Assignment != q3module.HubbleAssignmentUnresolved {
-		t.Fatalf("stale Pod Flow was not kept explicitly unresolved: outcome=%+v err=%v", unresolvedOutcome.Hubble, err)
-	}
-	unresolvedProcessor := q3module.NetworkResultService{Mapper: q3module.NetworkResultMapper{IDs: idgen.New(clock.System{}), Clock: clock.System{}}, Raw: raw, Writer: db}
-	unresolvedPersisted, err := unresolvedProcessor.Process(ctx, runUnresolved, unresolvedOutcome)
-	if err != nil || unresolvedPersisted.HubbleEvidence != nil {
-		t.Fatalf("unresolved Flow must not produce workload-scoped Evidence: persisted=%+v err=%v", unresolvedPersisted, err)
-	}
-	unresolvedProfile := analysis.ProfileSkeleton{AnalysisRunID: runUnresolved.AnalysisRunID, Profile: domain.WorkloadSecurityProfile{WorkloadRef: ref}, AnalysisBasis: &basis}
-	unresolvedProjection, err := reader.ReadQ3Profile(ctx, unresolvedProfile)
-	if err != nil {
-		t.Fatalf("read unresolved Flow Profile: %v", err)
-	}
-	if unresolvedProjection == nil || unresolvedProjection.Network == nil || unresolvedProjection.Network.HubbleObserved || unresolvedProjection.Network.Hubble == nil || unresolvedProjection.Network.Hubble.EvidenceID != "" || unresolvedProjection.Network.Hubble.Flows[0].Destination.Assignment != string(q3module.HubbleAssignmentUnresolved) {
-		t.Fatalf("Profile lost unresolved source evidence or attributed it to the workload: %+v", unresolvedProjection)
+	if profileArtifact.HubbleObserved || profileArtifact.Hubble != nil {
+		t.Fatalf("Profile would expose legacy attribution without source UID proof: %+v", profileArtifact)
 	}
 }
 

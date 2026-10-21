@@ -44,8 +44,9 @@ const (
 	HubbleAssignmentOutOfScope HubbleAssignment = "OUTSIDE_ANALYSIS_SCOPE"
 )
 
-// HubbleEndpoint is a bounded projection of a Hubble flow endpoint. WorkloadUID
-// is set only after a current Pod UID and its OwnerReference chain were checked.
+// HubbleEndpoint is a bounded projection of a Hubble flow endpoint. The current
+// Hubble Flow contract does not provide a trustworthy Kubernetes Pod UID, so
+// current-snapshot context is never enough to set WorkloadUID.
 type HubbleEndpoint struct {
 	IP          string           `json:"ip,omitempty"`
 	Namespace   string           `json:"namespace,omitempty"`
@@ -218,7 +219,7 @@ func (a NetworkAnalyzer) collectHubble(ctx context.Context, request NetworkReque
 		capture.DiagnosticCodes = []string{"HUBBLE_QUERY_WINDOW_INVALID"}
 		return capture, false, capture.DiagnosticCodes
 	}
-	filterPods, resolvedUIDs, refreshFailed := resolveHubbleTargetPods(ctx, request.Ref, snapshot, targetPods, a.HubbleOwners)
+	filterPods, refreshFailed := resolveHubbleTargetPods(ctx, request.Ref, snapshot, targetPods, a.HubbleOwners)
 	if len(filterPods) == 0 {
 		capture := newHubbleCapture(HubbleStatusPartial)
 		capture.WindowStart, capture.WindowEnd, capture.CollectedAt = query.Since, query.Until, now
@@ -302,31 +303,19 @@ func (a NetworkAnalyzer) collectHubble(ctx context.Context, request NetworkReque
 			diagnostics = append(diagnostics, "HUBBLE_FLOW_OUTSIDE_WINDOW")
 			continue
 		}
-		relevant, targetUIDs, assignmentIncomplete := assignHubbleTarget(normalized, request.Ref, filterPods, resolvedUIDs, snapshot.Pods)
-		if !relevant {
+		if !hubbleFlowTouchesTargetContext(normalized, filterPods) {
 			capture.OutOfScopeCount++
 			partial = true
 			diagnostics = append(diagnostics, "HUBBLE_SCOPE_FILTER_MISMATCH")
 			continue
 		}
-		normalized.TargetPodUIDs = targetUIDs
-		if len(targetUIDs) > 0 {
-			assignTargetEndpoint(&normalized.Source, request.Ref.UID, targetUIDs, normalized.Source.Namespace, normalized.Source.PodName, filterPods)
-			assignTargetEndpoint(&normalized.Destination, request.Ref.UID, targetUIDs, normalized.Destination.Namespace, normalized.Destination.PodName, filterPods)
-			if assignmentIncomplete {
-				markPotentialTargetEndpointUnresolved(&normalized.Source, filterPods)
-				markPotentialTargetEndpointUnresolved(&normalized.Destination, filterPods)
-			}
-		} else {
-			markPotentialTargetEndpointUnresolved(&normalized.Source, filterPods)
-			markPotentialTargetEndpointUnresolved(&normalized.Destination, filterPods)
-			partial = true
-			diagnostics = append(diagnostics, "HUBBLE_FLOW_ATTRIBUTION_UNRESOLVED")
-		}
-		if assignmentIncomplete {
-			partial = true
-			diagnostics = append(diagnostics, "HUBBLE_FLOW_ATTRIBUTION_UNRESOLVED")
-		}
+		// Namespace/name/IP are useful query context, not proof of the identity
+		// that emitted a historical Flow. Cilium Flow endpoints do not carry a
+		// verified Kubernetes Pod UID, so keep candidate endpoints unresolved.
+		markPotentialTargetEndpointUnresolved(&normalized.Source, filterPods)
+		markPotentialTargetEndpointUnresolved(&normalized.Destination, filterPods)
+		partial = true
+		diagnostics = append(diagnostics, "HUBBLE_FLOW_ATTRIBUTION_UNRESOLVED")
 		if normalized.ObservedAt.IsZero() {
 			partial = true
 			diagnostics = append(diagnostics, "HUBBLE_FLOW_TIME_MISSING")
@@ -363,14 +352,6 @@ func (a NetworkAnalyzer) collectHubble(ctx context.Context, request NetworkReque
 	if len(flows) > 0 {
 		capture.Status = HubbleStatusObserved
 	}
-	observedForTarget := false
-	for _, flow := range flows {
-		if len(flow.TargetPodUIDs) > 0 && !flow.ObservedAt.IsZero() && flowEndpointsComplete(flow) &&
-			(flow.Verdict == HubbleVerdictForwarded || flow.Verdict == HubbleVerdictDropped) {
-			observedForTarget = true
-			break
-		}
-	}
 	if refreshFailed || partial {
 		capture.Status = HubbleStatusPartial
 	}
@@ -378,29 +359,31 @@ func (a NetworkAnalyzer) collectHubble(ctx context.Context, request NetworkReque
 		capture.Status = HubbleStatusPartial
 	}
 	capture.DiagnosticCodes = uniqueSorted(diagnostics)
-	return capture, observedForTarget, capture.DiagnosticCodes
+	// No current source can bind the historical Flow to a Kubernetes Pod UID.
+	// The capture remains auditable, but this release never emits workload-scoped
+	// Hubble OBSERVED Evidence.
+	return capture, false, capture.DiagnosticCodes
 }
 
-func resolveHubbleTargetPods(ctx context.Context, ref domain.WorkloadRef, snapshot cluster.NetworkSnapshot, pods []cluster.NetworkPodSnapshot, resolver HubbleWorkloadResolver) ([]HubblePodFilter, map[string]bool, bool) {
+func resolveHubbleTargetPods(ctx context.Context, ref domain.WorkloadRef, snapshot cluster.NetworkSnapshot, pods []cluster.NetworkPodSnapshot, resolver HubbleWorkloadResolver) ([]HubblePodFilter, bool) {
 	filterPods := make([]HubblePodFilter, 0, len(pods))
-	resolvedUIDs := make(map[string]bool, len(pods))
 	if err := resolver.Refresh(ctx, ref.Namespace); err != nil {
-		return filterPods, resolvedUIDs, true
+		return filterPods, true
 	}
-	byUID := make(map[string]cluster.NetworkPodSnapshot, len(snapshot.Pods))
+	byIdentity := make(map[string]cluster.NetworkPodSnapshot, len(snapshot.Pods))
 	for _, pod := range snapshot.Pods {
 		if pod.UID != "" {
-			byUID[pod.UID] = pod
+			byIdentity[pod.Cluster+"\x00"+pod.UID] = pod
 		}
 	}
 	refreshFailed := false
 	for _, pod := range pods {
-		if pod.UID == "" || pod.Namespace != ref.Namespace || pod.Name == "" || pod.PodIP == "" || pod.CreatedAt.IsZero() {
+		if pod.Cluster != ref.Cluster || pod.UID == "" || pod.Namespace != ref.Namespace || pod.Name == "" || pod.PodIP == "" || pod.CreatedAt.IsZero() {
 			refreshFailed = true
 			continue
 		}
-		current, exists := byUID[pod.UID]
-		if !exists || current.Namespace != pod.Namespace || current.Name != pod.Name || current.PodIP != pod.PodIP {
+		current, exists := byIdentity[ref.Cluster+"\x00"+pod.UID]
+		if !exists || current.Cluster != ref.Cluster || current.Namespace != pod.Namespace || current.Name != pod.Name || current.PodIP != pod.PodIP {
 			refreshFailed = true
 			continue
 		}
@@ -409,64 +392,21 @@ func resolveHubbleTargetPods(ctx context.Context, ref domain.WorkloadRef, snapsh
 			refreshFailed = true
 			continue
 		}
-		resolvedUIDs[current.UID] = true
 		filterPods = append(filterPods, HubblePodFilter{Namespace: current.Namespace, PodName: current.Name, PodUID: current.UID, PodIP: current.PodIP, CreatedAt: current.CreatedAt.UTC()})
 	}
 	sort.Slice(filterPods, func(i, j int) bool { return filterPods[i].PodName < filterPods[j].PodName })
-	return filterPods, resolvedUIDs, refreshFailed
+	return filterPods, refreshFailed
 }
 
-func assignHubbleTarget(flow HubbleFlow, ref domain.WorkloadRef, filters []HubblePodFilter, resolvedUIDs map[string]bool, pods []cluster.NetworkPodSnapshot) (bool, []string, bool) {
-	matchedUIDs := map[string]bool{}
-	relevant, incomplete := false, false
+func hubbleFlowTouchesTargetContext(flow HubbleFlow, filters []HubblePodFilter) bool {
 	for _, endpoint := range []HubbleEndpoint{flow.Source, flow.Destination} {
 		for _, filter := range filters {
-			if endpoint.Namespace != filter.Namespace || (endpoint.PodName != filter.PodName && !sameIP(endpoint.IP, filter.PodIP)) {
-				continue
-			}
-			relevant = true
-			pod, found := findPodByUID(pods, filter.PodUID)
-			if !found || endpoint.PodName != filter.PodName || !sameIP(endpoint.IP, filter.PodIP) || flow.ObservedAt.IsZero() || flow.ObservedAt.Before(filter.CreatedAt) || !resolvedUIDs[filter.PodUID] {
-				incomplete = true
-				continue
-			}
-			if pod.UID != filter.PodUID || pod.Namespace != ref.Namespace || pod.Name != filter.PodName {
-				incomplete = true
-				continue
-			}
-			matchedUIDs[pod.UID] = true
-		}
-	}
-	if !relevant {
-		return false, nil, false
-	}
-	if len(matchedUIDs) == 0 {
-		return true, nil, true
-	}
-	uids := make([]string, 0, len(matchedUIDs))
-	for uid := range matchedUIDs {
-		uids = append(uids, uid)
-	}
-	sort.Strings(uids)
-	return true, uids, incomplete
-}
-
-func assignTargetEndpoint(endpoint *HubbleEndpoint, workloadUID string, targetUIDs []string, namespace, podName string, filters []HubblePodFilter) {
-	if endpoint == nil {
-		return
-	}
-	for _, uid := range targetUIDs {
-		for _, filter := range filters {
-			if filter.PodUID == uid && endpoint.Namespace == namespace && endpoint.PodName == podName && sameIP(endpoint.IP, filter.PodIP) {
-				endpoint.WorkloadUID = workloadUID
-				endpoint.Assignment = HubbleAssignmentResolved
-				return
+			if endpoint.Namespace == filter.Namespace && ((endpoint.PodName != "" && endpoint.PodName == filter.PodName) || sameIP(endpoint.IP, filter.PodIP)) {
+				return true
 			}
 		}
 	}
-	if endpoint.Assignment == "" {
-		endpoint.Assignment = HubbleAssignmentOutOfScope
-	}
+	return false
 }
 
 func markPotentialTargetEndpointUnresolved(endpoint *HubbleEndpoint, filters []HubblePodFilter) {
@@ -649,15 +589,6 @@ func sameIP(a, b string) bool {
 	return errA == nil && errB == nil && aa.Unmap() == bb.Unmap()
 }
 
-func findPodByUID(pods []cluster.NetworkPodSnapshot, uid string) (cluster.NetworkPodSnapshot, bool) {
-	for _, pod := range pods {
-		if pod.UID == uid {
-			return pod, true
-		}
-	}
-	return cluster.NetworkPodSnapshot{}, false
-}
-
 func safeHubbleText(value string, max int) string {
 	value = strings.TrimSpace(value)
 	if len(value) > max || strings.ContainsAny(value, "\x00\r\n") {
@@ -715,13 +646,4 @@ func uniqueSorted(values []string) []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-func hasResolvedHubbleFlow(capture HubbleCapture) bool {
-	for _, flow := range capture.Flows {
-		if len(flow.TargetPodUIDs) > 0 {
-			return true
-		}
-	}
-	return false
 }

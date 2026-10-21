@@ -163,9 +163,10 @@ func (r q3ProfileReaderAdapter) ReadQ3Profile(ctx context.Context, profile analy
 			if hubbleEvidence == nil || artifact.Hubble.EvidenceID == "" || artifact.Hubble.EvidenceID != hubbleEvidence.EvidenceID || q3StringAttribute(e.Attributes, "hubble_evidence_id") != hubbleEvidence.EvidenceID {
 				return nil, errors.New("Q3 Hubble capture and Evidence are not linked")
 			}
-			if err := r.validateQ3HubbleProfileEvidence(*hubbleEvidence, e, profile, workload, *artifact.Hubble, artifact.HubbleObserved); err != nil {
-				return nil, err
-			}
+			// Artifact 1.1 may contain historical attribution produced before the
+			// source contract proved the Flow's original Pod UID. Keep decoding the
+			// stored artifact for compatibility, but never expose that claim through
+			// the current Workload Profile.
 		}
 		for _, path := range artifact.Paths {
 			if path.AssertionLevel != string(domain.AssertionPotential) || path.Reachability != q3module.NetworkUnknown || !containsString(path.EvidenceIDs, e.EvidenceID) || (artifact.RBACEvidenceID != "" && !containsString(path.EvidenceIDs, artifact.RBACEvidenceID)) {
@@ -182,8 +183,9 @@ func (r q3ProfileReaderAdapter) ReadQ3Profile(ctx context.Context, profile analy
 				}
 			}
 		}
-		networkArtifact = &artifact
-		projection.Network = q3NetworkProfile(e, artifact)
+		profileArtifact := q3NetworkArtifactForProfile(artifact)
+		networkArtifact = &profileArtifact
+		projection.Network = q3NetworkProfile(e, profileArtifact)
 		networkRiskByKey := map[string]q3module.NetworkRisk{}
 		for _, risk := range artifact.Risks {
 			key := risk.ID + "|" + risk.ServiceName
@@ -222,34 +224,17 @@ func (r q3ProfileReaderAdapter) ReadQ3Profile(ctx context.Context, profile analy
 	return projection, nil
 }
 
+func q3NetworkArtifactForProfile(artifact q3module.NetworkArtifact) q3module.NetworkArtifact {
+	if artifact.HubbleObserved {
+		artifact.HubbleObserved = false
+		artifact.Hubble = nil
+	}
+	return artifact
+}
+
 func validateQ3ProfileEvidence(e domain.Evidence, profile analysis.ProfileSkeleton, workload domain.WorkloadRef, source string) error {
 	if e.AnalysisRunID != profile.AnalysisRunID || e.Source != source || e.SubjectRef.Kind != domain.SubjectKindWorkload || !sameQ3Workload(e.SubjectRef.Workload, &workload) {
 		return errors.New("q3 profile Evidence identity mismatch")
-	}
-	return nil
-}
-
-func (r q3ProfileReaderAdapter) validateQ3HubbleProfileEvidence(e, networkEvidence domain.Evidence, profile analysis.ProfileSkeleton, workload domain.WorkloadRef, embedded q3module.HubbleCapture, observed bool) error {
-	if e.AnalysisRunID != profile.AnalysisRunID || e.Source != "HUBBLE" || e.EvidenceType != "NETWORK_FLOW" || e.SubjectRef.Kind != domain.SubjectKindWorkload || !sameQ3Workload(e.SubjectRef.Workload, &workload) || e.AssertionLevel != domain.AssertionObserved || e.Sensitive || !e.Redacted || e.CollectedAt.IsZero() || e.Producer != "KUBEGUARD_FUSION_Q3_HUBBLE" || e.ProducerVersion != "1" || e.RawRef != "q3-hubble/"+e.AnalysisRunID+"/"+e.EvidenceID+".json" {
-		return errors.New("q3 profile Hubble Evidence identity mismatch")
-	}
-	raw, err := r.raw.Get(e.RawRef)
-	if err != nil || q3module.VerifyNetworkArtifact(e, raw) != nil {
-		return errors.New("q3 profile Hubble evidence integrity verification failed")
-	}
-	capture, err := q3module.DecodeHubbleArtifact(raw, workload, observed)
-	if err != nil || !q3module.SameHubbleCapture(capture, embedded) {
-		return errors.New("q3 profile Hubble capture does not match its network artifact")
-	}
-	if q3StringAttribute(e.Attributes, "network_evidence_id") != networkEvidence.EvidenceID || q3StringAttribute(e.Attributes, "hubble_evidence_id") != e.EvidenceID {
-		return errors.New("q3 profile Hubble Evidence references unrelated network Evidence")
-	}
-	if profile.AnalysisBasis == nil {
-		return errors.New("q3 profile Hubble AnalysisBasis is missing")
-	}
-	basis, ok := q3BasisAttribute(e.Attributes)
-	if !ok || !sameProfileQ3FullBasis(basis, *profile.AnalysisBasis) {
-		return errors.New("q3 profile Hubble Evidence does not match AnalysisBasis")
 	}
 	return nil
 }
@@ -366,22 +351,6 @@ func q3StringSliceAttribute(attributes map[string]any, key string) []string {
 	default:
 		return nil
 	}
-}
-
-func q3BasisAttribute(attributes map[string]any) (domain.AnalysisBasis, bool) {
-	value, ok := attributes["analysis_basis"]
-	if !ok {
-		return domain.AnalysisBasis{}, false
-	}
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return domain.AnalysisBasis{}, false
-	}
-	var basis domain.AnalysisBasis
-	if err := json.Unmarshal(encoded, &basis); err != nil {
-		return domain.AnalysisBasis{}, false
-	}
-	return basis, basis.WorkloadUID != "" && basis.WorkloadGeneration > 0 && basis.WorkloadResourceVersion != ""
 }
 
 func q3PermissionFromAttributes(attributes map[string]any) q3module.Permission {

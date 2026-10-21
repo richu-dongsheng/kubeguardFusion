@@ -50,7 +50,7 @@ func (r *fakeHubbleOwners) Resolve(_ context.Context, pod cluster.PodSnapshot) (
 	if r.resolveErr != nil {
 		return domain.WorkloadRef{}, r.resolveErr
 	}
-	if pod.UID != "pod-1" || len(pod.OwnerRefs) != 1 || pod.OwnerRefs[0].Kind != "ReplicaSet" || pod.OwnerRefs[0].UID != "rs-1" || !pod.OwnerRefs[0].Controller {
+	if pod.UID == "" || len(pod.OwnerRefs) != 1 || pod.OwnerRefs[0].Kind != "ReplicaSet" || pod.OwnerRefs[0].UID != "rs-1" || !pod.OwnerRefs[0].Controller {
 		return domain.WorkloadRef{}, errors.New("owner chain does not match test workload")
 	}
 	return r.ref, nil
@@ -109,7 +109,7 @@ func TestNetworkAnalyzerFakeHubbleForwardedAndDroppedFlows(t *testing.T) {
 	if !outcome.Complete {
 		t.Fatalf("optional Hubble collection changed complete static coverage: %v", outcome.Diagnostics)
 	}
-	if outcome.Hubble == nil || outcome.Hubble.Status != HubbleStatusObserved || !outcome.HubbleObserved || outcome.Hubble.FlowCount != 2 {
+	if outcome.Hubble == nil || outcome.Hubble.Status != HubbleStatusPartial || outcome.HubbleObserved || outcome.Hubble.FlowCount != 2 || !containsNetworkDiagnostic(outcome.Hubble.DiagnosticCodes, "HUBBLE_FLOW_ATTRIBUTION_UNRESOLVED") {
 		t.Fatalf("unexpected fake Hubble capture: %+v", outcome.Hubble)
 	}
 	if source.query.Follow || source.query.MaxFlows != 2 || !source.query.Since.Equal(now.Add(-time.Minute)) || !source.query.Until.Equal(now) || len(source.query.TargetPods) != 1 || source.query.TargetPods[0].PodUID != "pod-1" {
@@ -118,11 +118,13 @@ func TestNetworkAnalyzerFakeHubbleForwardedAndDroppedFlows(t *testing.T) {
 	verdicts := map[HubbleVerdict]bool{}
 	for _, flow := range outcome.Hubble.Flows {
 		verdicts[flow.Verdict] = true
-		if len(flow.TargetPodUIDs) != 1 || flow.TargetPodUIDs[0] != "pod-1" {
-			t.Fatalf("Flow lost exact current Pod UID attribution: %+v", flow)
+		if len(flow.TargetPodUIDs) != 0 {
+			t.Fatalf("current snapshot UID was incorrectly promoted to Flow identity: %+v", flow)
 		}
-		if flow.Destination.PodName == "web-0" && flow.Destination.Assignment != HubbleAssignmentResolved {
-			t.Fatalf("target endpoint was not resolved: %+v", flow.Destination)
+		for _, endpoint := range []HubbleEndpoint{flow.Source, flow.Destination} {
+			if endpoint.PodName == "web-0" && (endpoint.Assignment != HubbleAssignmentUnresolved || endpoint.WorkloadUID != "") {
+				t.Fatalf("target endpoint was attributed without a source Pod UID: %+v", endpoint)
+			}
 		}
 	}
 	if !verdicts[HubbleVerdictForwarded] || !verdicts[HubbleVerdictDropped] {
@@ -170,25 +172,80 @@ func TestNetworkAnalyzerFakeHubbleConflictingUUIDIsMarkedPartial(t *testing.T) {
 
 func TestNetworkAnalyzerFakeHubbleRetainsButDoesNotAttributeUnresolvedFlow(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	ref, snapshot, owners := hubbleFixture(now)
-	flow := fakeFlow("flow-old-pod", now.Add(-time.Second), HubbleVerdictForwarded)
-	flow.Destination.IP = "10.1.0.99" // Same Pod name, wrong IP: likely a replaced/old Pod.
+	t.Run("exact namespace name and IP still lack historical UID", func(t *testing.T) {
+		ref, snapshot, owners := hubbleFixture(now)
+		flow := fakeFlow("flow-no-uid", now.Add(-time.Second), HubbleVerdictForwarded)
+		flow.Destination.WorkloadUID = ref.UID // Untrusted caller/source claim must be discarded.
+		flow.Destination.Assignment = HubbleAssignmentResolved
+		flow.TargetPodUIDs = []string{"pod-1"}
+		outcome := analyzeFakeHubble(t, now, ref, snapshot, owners, flow)
+		assertHubbleFlowUnresolved(t, outcome, HubbleVerdictForwarded)
+		if outcome.Hubble.Flows[0].Destination.WorkloadUID != "" || len(outcome.Hubble.Flows[0].TargetPodUIDs) != 0 {
+			t.Fatalf("untrusted source identity survived normalization: %+v", outcome.Hubble.Flows[0])
+		}
+	})
+	t.Run("historical name reused by a new Pod remains unresolved", func(t *testing.T) {
+		ref, snapshot, owners := hubbleFixture(now)
+		snapshot.Pods[0].UID = "replacement-pod-uid"
+		snapshot.EndpointSlices[0].Endpoints[0].TargetUID = "replacement-pod-uid"
+		flow := fakeFlow("flow-name-reused", now.Add(-time.Second), HubbleVerdictForwarded)
+		outcome := analyzeFakeHubble(t, now, ref, snapshot, owners, flow)
+		assertHubbleFlowUnresolved(t, outcome, HubbleVerdictForwarded)
+		if outcome.Hubble.TargetPods[0].PodUID != "replacement-pod-uid" {
+			t.Fatalf("test did not exercise a reused current Pod name: %+v", outcome.Hubble.TargetPods)
+		}
+	})
+	t.Run("reused IP with a different historical Pod name remains unresolved", func(t *testing.T) {
+		ref, snapshot, owners := hubbleFixture(now)
+		flow := fakeFlow("flow-ip-reused", now.Add(-time.Second), HubbleVerdictDropped)
+		flow.Destination.PodName = "deleted-web-0"
+		flow.Destination.IP = snapshot.Pods[0].PodIP
+		outcome := analyzeFakeHubble(t, now, ref, snapshot, owners, flow)
+		assertHubbleFlowUnresolved(t, outcome, HubbleVerdictDropped)
+	})
+	t.Run("namespace mismatch is not attributed", func(t *testing.T) {
+		ref, snapshot, owners := hubbleFixture(now)
+		flow := fakeFlow("flow-namespace-mismatch", now.Add(-time.Second), HubbleVerdictDropped)
+		flow.Destination.Namespace = "other"
+		outcome := analyzeFakeHubble(t, now, ref, snapshot, owners, flow)
+		if outcome.HubbleObserved || outcome.Hubble.FlowCount != 0 || outcome.Hubble.OutOfScopeCount != 1 {
+			t.Fatalf("cross-namespace Flow was retained as workload evidence: %+v", outcome.Hubble)
+		}
+	})
+	t.Run("cluster mismatch in current Pod snapshot blocks query attribution", func(t *testing.T) {
+		ref, snapshot, owners := hubbleFixture(now)
+		snapshot.Pods[0].Cluster = "other-cluster"
+		source := &fakeHubbleSource{collection: HubbleCollection{Flows: []HubbleFlow{fakeFlow("flow-cluster-mismatch", now.Add(-time.Second), HubbleVerdictForwarded)}}}
+		analyzer := NetworkAnalyzer{Reader: fixedNetworkReader{snapshot: snapshot}, HubbleSource: source, HubbleOwners: owners,
+			Hubble: HubbleOptions{Enabled: true, Window: time.Minute, Timeout: time.Second, MaxFlows: 10, Clock: fixedHubbleClock(now)}}
+		outcome, err := analyzer.Analyze(context.Background(), NetworkRequest{Ref: ref, Basis: domain.AnalysisBasis{WorkloadUID: ref.UID, WorkloadGeneration: 1, WorkloadResourceVersion: "d-rv"}, CollectHubble: true})
+		if err != nil || outcome.HubbleObserved || source.calls != 0 || outcome.Hubble.FlowCount != 0 || !containsNetworkDiagnostic(outcome.Hubble.DiagnosticCodes, "HUBBLE_TARGET_PODS_UNRESOLVED") {
+			t.Fatalf("cross-cluster target snapshot was accepted: outcome=%+v err=%v", outcome.Hubble, err)
+		}
+	})
+}
+
+func analyzeFakeHubble(t *testing.T, now time.Time, ref domain.WorkloadRef, snapshot cluster.NetworkSnapshot, owners *fakeHubbleOwners, flow HubbleFlow) NetworkOutcome {
+	t.Helper()
 	source := &fakeHubbleSource{collection: HubbleCollection{Flows: []HubbleFlow{flow}, Nodes: []HubbleNodeStatus{{NodeName: "node-1", Status: "AVAILABLE"}}}}
 	analyzer := NetworkAnalyzer{Reader: fixedNetworkReader{snapshot: snapshot}, HubbleSource: source, HubbleOwners: owners,
 		Hubble: HubbleOptions{Enabled: true, Window: time.Minute, Timeout: time.Second, MaxFlows: 10, Clock: fixedHubbleClock(now)}}
 	outcome, err := analyzer.Analyze(context.Background(), NetworkRequest{Ref: ref, Basis: domain.AnalysisBasis{WorkloadUID: ref.UID, WorkloadGeneration: 1, WorkloadResourceVersion: "d-rv"}, CollectHubble: true})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Analyze: %v", err)
 	}
-	if outcome.HubbleObserved || outcome.Hubble.FlowCount != 1 || outcome.Hubble.Flows[0].TargetPodUIDs != nil || outcome.Hubble.Flows[0].Destination.Assignment != HubbleAssignmentUnresolved || !containsNetworkDiagnostic(outcome.Hubble.DiagnosticCodes, "HUBBLE_FLOW_ATTRIBUTION_UNRESOLVED") {
-		t.Fatalf("old/same-name Pod Flow was falsely associated: %+v", outcome.Hubble)
+	return outcome
+}
+
+func assertHubbleFlowUnresolved(t *testing.T, outcome NetworkOutcome, verdict HubbleVerdict) {
+	t.Helper()
+	if !outcome.Complete || outcome.HubbleObserved || outcome.Hubble == nil || outcome.Hubble.FlowCount != 1 || outcome.Hubble.Flows[0].Verdict != verdict || len(outcome.Hubble.Flows[0].TargetPodUIDs) != 0 || !containsNetworkDiagnostic(outcome.Hubble.DiagnosticCodes, "HUBBLE_FLOW_ATTRIBUTION_UNRESOLVED") {
+		t.Fatalf("Flow was not retained as unresolved without changing static coverage: outcome=%+v", outcome)
 	}
-	mapperCapture, evidence, _, err := mapHubbleCapture(nil, "evd_network", domain.AnalysisRun{AnalysisRunID: "run-hubble", WorkloadRef: ref}, domain.AnalysisBasis{}, outcome)
-	if err != nil {
-		t.Fatalf("map unresolved Flow capture: %v", err)
-	}
-	if evidence != nil || mapperCapture.EvidenceID != "" || len(mapperCapture.Flows) != 1 || mapperCapture.Flows[0].Destination.Assignment != HubbleAssignmentUnresolved {
-		t.Fatalf("unresolved Flow must remain visible without workload-scoped OBSERVED Evidence: capture=%+v evidence=%+v", mapperCapture, evidence)
+	for _, endpoint := range []HubbleEndpoint{outcome.Hubble.Flows[0].Source, outcome.Hubble.Flows[0].Destination} {
+		if endpoint.Assignment == HubbleAssignmentResolved || endpoint.WorkloadUID != "" {
+			t.Fatalf("Flow endpoint has an unproven workload assignment: %+v", endpoint)
+		}
 	}
 }
 
@@ -244,7 +301,7 @@ func TestNetworkAnalyzerFakeHubbleFailureEmptyAndLostEvents(t *testing.T) {
 		analyzer := NetworkAnalyzer{Reader: fixedNetworkReader{snapshot: snapshot}, HubbleSource: source, HubbleOwners: owners,
 			Hubble: HubbleOptions{Enabled: true, Window: time.Minute, Timeout: time.Second, MaxFlows: 10, Clock: fixedHubbleClock(now)}}
 		outcome, err := analyzer.Analyze(context.Background(), NetworkRequest{Ref: ref, Basis: domain.AnalysisBasis{WorkloadUID: ref.UID, WorkloadGeneration: 1, WorkloadResourceVersion: "d-rv"}, CollectHubble: true})
-		if err != nil || !outcome.Complete || outcome.Hubble.Status != HubbleStatusPartial || !outcome.HubbleObserved || outcome.Hubble.LostEvents != 1 || !containsNetworkDiagnostic(outcome.Hubble.DiagnosticCodes, "HUBBLE_EVENTS_LOST") {
+		if err != nil || !outcome.Complete || outcome.Hubble.Status != HubbleStatusPartial || outcome.HubbleObserved || outcome.Hubble.LostEvents != 1 || outcome.Hubble.FlowCount != 1 || outcome.Hubble.Flows[0].Verdict != HubbleVerdictDropped || outcome.Hubble.Flows[0].Destination.Assignment != HubbleAssignmentUnresolved || !containsNetworkDiagnostic(outcome.Hubble.DiagnosticCodes, "HUBBLE_EVENTS_LOST") {
 			t.Fatalf("lost-event collection semantics incorrect: outcome=%+v err=%v", outcome, err)
 		}
 	})
@@ -254,7 +311,7 @@ func TestNetworkAnalyzerFakeHubbleFailureEmptyAndLostEvents(t *testing.T) {
 		analyzer := NetworkAnalyzer{Reader: fixedNetworkReader{snapshot: snapshot}, HubbleSource: source, HubbleOwners: owners,
 			Hubble: HubbleOptions{Enabled: true, Window: time.Minute, Timeout: time.Second, MaxFlows: 10, Clock: fixedHubbleClock(now)}}
 		outcome, err := analyzer.Analyze(context.Background(), NetworkRequest{Ref: ref, Basis: domain.AnalysisBasis{WorkloadUID: ref.UID, WorkloadGeneration: 1, WorkloadResourceVersion: "d-rv"}, CollectHubble: true})
-		if err != nil || !outcome.Complete || outcome.Hubble.Status != HubbleStatusPartial || !outcome.HubbleObserved || !containsNetworkDiagnostic(outcome.Hubble.DiagnosticCodes, "HUBBLE_NODE_UNAVAILABLE") {
+		if err != nil || !outcome.Complete || outcome.Hubble.Status != HubbleStatusPartial || outcome.HubbleObserved || !containsNetworkDiagnostic(outcome.Hubble.DiagnosticCodes, "HUBBLE_NODE_UNAVAILABLE") {
 			t.Fatalf("partial node status semantics incorrect: outcome=%+v err=%v", outcome, err)
 		}
 	})
@@ -269,4 +326,17 @@ func TestNetworkAnalyzerFakeHubbleFailureEmptyAndLostEvents(t *testing.T) {
 			t.Fatalf("owner lookup failure was not kept fail-closed: outcome=%+v err=%v", outcome, err)
 		}
 	})
+}
+
+func TestNetworkAnalyzerHubbleDisabledKeepsStaticQ3(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	ref, snapshot, _ := hubbleFixture(now)
+	// No Source or OwnerResolver is injected: disabled collection must not be
+	// required for the existing static Network Analyzer result.
+	analyzer := NetworkAnalyzer{Reader: fixedNetworkReader{snapshot: snapshot}}
+	outcome, err := analyzer.Analyze(context.Background(), NetworkRequest{Ref: ref,
+		Basis: domain.AnalysisBasis{WorkloadUID: ref.UID, WorkloadGeneration: 1, WorkloadResourceVersion: "d-rv"}, CollectHubble: true})
+	if err != nil || !outcome.Complete || outcome.HubbleObserved || outcome.Hubble == nil || outcome.Hubble.Status != HubbleStatusDisabled || len(outcome.ServiceAssessments) != 1 {
+		t.Fatalf("disabled optional Hubble changed static Q3: outcome=%+v err=%v", outcome, err)
+	}
 }
