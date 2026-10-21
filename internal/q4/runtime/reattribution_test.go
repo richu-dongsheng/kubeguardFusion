@@ -254,6 +254,33 @@ func TestAttributionDiagnosticsDistinguishAuthenticationPermissionNotFoundAndTim
 	}
 }
 
+func TestFalcoEventWithoutPodUIDRemainsUnresolved(t *testing.T) {
+	reader := attributionReaderFixture()
+	owners, err := workload.NewOwnerResolver(reader, workload.NewPodOwnerCache(clock.Fixed{T: ingested}, time.Minute, 16))
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := &q4runtime.RuntimeEvent{Cluster: "lab", Namespace: "kyverno", PodName: "admission-abc", PodUID: ""}
+	ref, _, diagnostic := (q4runtime.KubernetesAttributor{Reader: reader, Owners: owners}).Attribute(context.Background(), event)
+	if ref != nil || diagnostic != "POD_UID_MISSING" || reader.podListCalls != 0 {
+		t.Fatalf("name-only Falco identity was used: ref=%+v diagnostic=%q pod_reads=%d", ref, diagnostic, reader.podListCalls)
+	}
+}
+
+func TestDaemonSetOwnerReferenceCannotBeResolvedAsDeployment(t *testing.T) {
+	reader := attributionReaderFixture()
+	reader.pods[0].OwnerRefs = []cluster.OwnerRefSnapshot{{Kind: "DaemonSet", Name: "node-agent", UID: "daemonset-uid", Controller: true}}
+	owners, err := workload.NewOwnerResolver(reader, workload.NewPodOwnerCache(clock.Fixed{T: ingested}, time.Minute, 16))
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := &q4runtime.RuntimeEvent{Cluster: "lab", Namespace: "kyverno", PodName: "admission-abc", PodUID: "pod-uid-1"}
+	ref, _, diagnostic := (q4runtime.KubernetesAttributor{Reader: reader, Owners: owners}).Attribute(context.Background(), event)
+	if ref != nil || diagnostic != "OWNER_CHAIN_UNRESOLVED" {
+		t.Fatalf("DaemonSet was misattributed as a Deployment: ref=%+v diagnostic=%q", ref, diagnostic)
+	}
+}
+
 type attributionTestReader struct {
 	cluster       string
 	pods          []cluster.PodSnapshot

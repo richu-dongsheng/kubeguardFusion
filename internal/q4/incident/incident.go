@@ -276,13 +276,33 @@ func selectEvents(events []q4runtime.RuntimeEvent, ref domain.WorkloadRef, windo
 			inexact++
 			continue
 		}
-		if event.Evidence == nil || event.Evidence.EvidenceID == "" || event.Evidence.SubjectRef.Workload == nil || !sameWorkload(*event.Evidence.SubjectRef.Workload, ref) {
+		if event.Evidence == nil || event.Evidence.EvidenceID == "" || !evidenceMatchesResolvedEvent(*event.Evidence, event, ref) {
 			continue
 		}
 		selected = append(selected, event)
 	}
 	sort.Slice(selected, func(i, j int) bool { return eventLess(selected[i], selected[j]) })
 	return selected, uidMismatch, inexact
+}
+
+// evidenceMatchesResolvedEvent accepts either subject form Q4 can truthfully
+// persist: a Workload subject resolved during import, or the immutable Pod
+// subject created before a later audited reattribution. In the latter case,
+// the WorkloadRef is the mutable, UID-validated attribution projection while
+// Evidence must remain bound to the original Pod UID.
+func evidenceMatchesResolvedEvent(evidence domain.Evidence, event q4runtime.RuntimeEvent, workload domain.WorkloadRef) bool {
+	subject := evidence.SubjectRef
+	switch subject.Kind {
+	case domain.SubjectKindWorkload:
+		return subject.Workload != nil && subject.Resource == nil && subject.Image == nil && sameWorkload(*subject.Workload, workload)
+	case domain.SubjectKindK8sResource:
+		pod := subject.Resource
+		return pod != nil && subject.Workload == nil && subject.Image == nil &&
+			pod.APIVersion == "v1" && pod.Kind == "Pod" && pod.Name != "" && pod.Name == event.PodName &&
+			pod.Cluster == event.Cluster && pod.Namespace == event.Namespace && pod.UID != "" && pod.UID == event.PodUID
+	default:
+		return false
+	}
 }
 
 func correlate(request Request, window Window, events []q4runtime.RuntimeEvent, imports []q4runtime.ImportRecord) ([]IncidentRecord, error) {

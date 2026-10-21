@@ -126,6 +126,76 @@ func TestTetragonOnlyAndEventsWithoutPodUIDDoNotCreateIncidents(t *testing.T) {
 	}
 }
 
+func TestSelectEventsAcceptsReattributedImmutablePodEvidenceOnlyWithExactIdentity(t *testing.T) {
+	request := testRequest()
+	window := Window{Start: testNow.Add(-time.Hour), End: testNow}
+	reattributed := testEvent(q4runtime.SourceTetragon, "TETRAGON_PROCESS_EXEC", "reattributed", "pod-uid-a", testNow.Add(-time.Minute), "")
+	reattributed.Evidence.SubjectRef = domain.Subject{Kind: domain.SubjectKindK8sResource, Resource: &domain.K8sResourceRef{
+		Cluster: reattributed.Cluster, Namespace: reattributed.Namespace, APIVersion: "v1", Kind: "Pod",
+		Name: reattributed.PodName, UID: reattributed.PodUID,
+	}}
+
+	selected, _, _ := selectEvents([]q4runtime.RuntimeEvent{reattributed}, request.WorkloadRef, window)
+	if len(selected) != 1 {
+		t.Fatal("a resolved event with immutable, exact Pod Evidence was dropped")
+	}
+
+	tests := map[string]func(*q4runtime.RuntimeEvent, *domain.K8sResourceRef){
+		"pod uid mismatch":   func(event *q4runtime.RuntimeEvent, pod *domain.K8sResourceRef) { pod.UID = "different-pod-uid" },
+		"pod name mismatch":  func(event *q4runtime.RuntimeEvent, pod *domain.K8sResourceRef) { pod.Name = "reused-name" },
+		"namespace mismatch": func(event *q4runtime.RuntimeEvent, pod *domain.K8sResourceRef) { pod.Namespace = "other-namespace" },
+		"cluster mismatch":   func(event *q4runtime.RuntimeEvent, pod *domain.K8sResourceRef) { pod.Cluster = "other-cluster" },
+		"workload uid mismatch": func(event *q4runtime.RuntimeEvent, _ *domain.K8sResourceRef) {
+			ref := *event.WorkloadRef
+			ref.UID = "different-deployment-uid"
+			event.WorkloadRef = &ref
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			event := reattributed
+			evidence := *reattributed.Evidence
+			pod := *reattributed.Evidence.SubjectRef.Resource
+			evidence.SubjectRef.Resource = &pod
+			event.Evidence = &evidence
+			mutate(&event, &pod)
+			selected, _, _ := selectEvents([]q4runtime.RuntimeEvent{event}, request.WorkloadRef, window)
+			if len(selected) != 0 {
+				t.Fatal("mismatched immutable Pod Evidence was accepted for a Workload")
+			}
+		})
+	}
+}
+
+func TestServiceCorrelatesReattributedTetragonEvidenceWithoutChangingIncidentSemantics(t *testing.T) {
+	request := testRequest()
+	falco := testEvent(q4runtime.SourceFalco, "FALCO_ALERT", "falco-anchor", "pod-uid-a", testNow.Add(-time.Minute), "Warning")
+	tetragon := testEvent(q4runtime.SourceTetragon, "TETRAGON_PROCESS_EXEC", "reattributed-exec", "pod-uid-a", testNow.Add(-30*time.Second), "")
+	tetragon.Evidence.SubjectRef = domain.Subject{Kind: domain.SubjectKindK8sResource, Resource: &domain.K8sResourceRef{
+		Cluster: tetragon.Cluster, Namespace: tetragon.Namespace, APIVersion: "v1", Kind: "Pod",
+		Name: tetragon.PodName, UID: tetragon.PodUID,
+	}}
+	tetragon.Process = falco.Process
+	tetragon.ContainerID = falco.ContainerID
+	service, err := NewService(fakeEvents{events: []q4runtime.RuntimeEvent{falco, tetragon}}, &fakeRepository{}, DefaultLookback, idgen.New(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.AnalyzeAndPersist(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Incidents) != 1 || len(result.Incidents[0].Timeline) != 2 {
+		t.Fatalf("reattributed Tetragon event was not included in the existing Falco-anchored correlation: %#v", result.Incidents)
+	}
+	if result.Incidents[0].AssertionLevel != domain.AssertionPotential || result.Incidents[0].Incident.Confidence != domain.ConfidenceLow {
+		t.Fatal("unverified imported evidence was promoted by reattribution")
+	}
+	if result.CompleteCoverage {
+		t.Fatal("manual fixture data was reported as complete source coverage")
+	}
+}
+
 func TestFalcoTetragonCorrelationRequiresExactIdentityAndBoundedEventTime(t *testing.T) {
 	request := testRequest()
 	window := Window{Start: testNow.Add(-time.Hour), End: testNow}
