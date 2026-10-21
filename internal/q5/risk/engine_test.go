@@ -1,12 +1,19 @@
 package risk
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/kubeguard"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	q1module "github.com/richu-dongsheng/kubeguard-fusion/internal/q1"
+	q2module "github.com/richu-dongsheng/kubeguard-fusion/internal/q2"
 	q4incident "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/incident"
 	q4runtime "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/runtime"
 )
@@ -162,6 +169,15 @@ func TestFreshnessCoverageAndIdentityGatesNeverProduceDecision(t *testing.T) {
 			evidenceBySource(in, "TRIVY").Attributes["unknown_severity_count"] = 1
 		}, "Q1_COVERAGE_INCOMPLETE"},
 		{"trust not configured", func(in *Input) { in.Q1.Images[0].SignatureStatus = "NOT_CONFIGURED" }, "Q1_COSIGN_NOT_CONFIGURED"},
+		{"Q1 valid Cosign does not bypass incomplete coverage", func(in *Input) {
+			in.Q1.CompleteCoverage = false
+			evidenceBySource(in, "TRIVY").Attributes["coverage_complete"] = false
+		}, "Q1_COVERAGE_INCOMPLETE"},
+		{"Q2 missing schema", func(in *Input) { delete(evidenceBySource(in, "KUBEGUARD").Attributes, "scanner_schema_version") }, "Q2_SCANNER_SCHEMA_MISSING"},
+		{"Q2 malformed schema", func(in *Input) {
+			evidenceBySource(in, "KUBEGUARD").Attributes["scanner_schema_version"] = "not-a-version"
+		}, "Q2_SCANNER_SCHEMA_MISSING"},
+		{"Q2 unsupported schema", func(in *Input) { evidenceBySource(in, "KUBEGUARD").Attributes["scanner_schema_version"] = "9.9" }, "Q2_SCANNER_SCHEMA_MISSING"},
 		{"Q3 incomplete", func(in *Input) {
 			in.Q3.NetworkCompleteCoverage = false
 			in.Q3.CompleteCoverage = false
@@ -172,6 +188,15 @@ func TestFreshnessCoverageAndIdentityGatesNeverProduceDecision(t *testing.T) {
 		{"expired Q1", func(in *Input) {
 			evidenceBySource(in, "TRIVY").CollectedAt = in.Run.StartedAt.Add(-Q1MaxAge - time.Second)
 		}, "Q1_EVIDENCE_EXPIRED"},
+		{"missing Trivy DB metadata", func(in *Input) {
+			delete(evidenceBySource(in, "TRIVY").Attributes, "database_updated_at")
+		}, "Q1_DB_METADATA_MISSING"},
+		{"missing Trivy DB version", func(in *Input) {
+			delete(evidenceBySource(in, "TRIVY").Attributes, "database_version")
+		}, "Q1_DB_METADATA_MISSING"},
+		{"expired Trivy DB", func(in *Input) {
+			evidenceBySource(in, "TRIVY").Attributes["database_updated_at"] = in.Run.CompletedAt.Add(-Q1MaxAge - time.Second).Format(time.RFC3339Nano)
+		}, "Q1_DB_STALE"},
 		{"cross-run finding", func(in *Input) {
 			in.Findings = append(in.Findings, testFinding(in, domain.StageQ2, "fnd_old", "OLD", "OLD", domain.RiskLevelCritical, false))
 			in.Findings[len(in.Findings)-1].AnalysisRunID = "another-run"
@@ -197,6 +222,168 @@ func TestFreshnessCoverageAndIdentityGatesNeverProduceDecision(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestQ1EvidenceIdentityContractRejectsMismatches(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Input)
+	}{
+		{"wrong workload UID", func(in *Input) { evidenceBySource(in, "TRIVY").SubjectRef.Workload.UID = "other-uid" }},
+		{"wrong workload name", func(in *Input) { evidenceBySource(in, "TRIVY").SubjectRef.Workload.Name = "other-workload" }},
+		{"missing digest set", func(in *Input) { delete(evidenceBySource(in, "TRIVY").Attributes, "image_digests") }},
+		{"extra digest", func(in *Input) {
+			attrs := evidenceBySource(in, "TRIVY").Attributes
+			digests := []string{in.Run.InputBasis.ImageDigests[0], "sha256:" + strings.Repeat("b", 64)}
+			sort.Strings(digests)
+			attrs["image_digests"] = digests
+		}},
+		{"missing verified artifact", func(in *Input) { in.Q1.Artifact = nil }},
+		{"unconfirmed image summary", func(in *Input) {
+			attrs := evidenceBySource(in, "TRIVY").Attributes
+			var summaries []q1module.ImageSummary
+			if !decodeAttribute(attrs["image_summaries"], &summaries) {
+				t.Fatal("decode summaries")
+			}
+			summaries[0].RuntimeConfirmed = false
+			attrs["image_summaries"] = summaries
+		}},
+		{"summary digest mismatch", func(in *Input) {
+			attrs := evidenceBySource(in, "TRIVY").Attributes
+			var summaries []q1module.ImageSummary
+			if !decodeAttribute(attrs["image_summaries"], &summaries) {
+				t.Fatal("decode summaries")
+			}
+			summaries[0].Digest = "sha256:" + strings.Repeat("c", 64)
+			attrs["image_summaries"] = summaries
+		}},
+		{"artifact digest mismatch with valid hash", func(in *Input) {
+			old := in.Run.InputBasis.ImageDigests[0]
+			updated := "sha256:" + strings.Repeat("d", 64)
+			in.Q1.Artifact = bytes.Replace(in.Q1.Artifact, []byte(old), []byte(updated), 1)
+			digest := sha256.Sum256(in.Q1.Artifact)
+			evidenceBySource(in, "TRIVY").Attributes["artifact_sha256"] = hex.EncodeToString(digest[:])
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			input, metadata := goldenInput()
+			tc.mutate(&input)
+			got, err := NewEngine().Evaluate(input, metadata)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Decision != nil || !hasBlocker(got, "EVIDENCE_WORKLOAD_MISMATCH") {
+				t.Fatalf("invalid Q1 identity accepted: %+v", got.Blockers)
+			}
+		})
+	}
+}
+
+func TestQ1EvidenceSupportsExactMultipleRuntimeDigestSet(t *testing.T) {
+	input, metadata := goldenInput()
+	second := "sha256:" + strings.Repeat("b", 64)
+	updateGoldenQ1Digests(&input, []string{input.Run.InputBasis.ImageDigests[0], second})
+	got, err := NewEngine().Evaluate(input, metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireDecision(t, got)
+
+	// A multi-image Evidence that drops one member of the trusted set is rejected.
+	input, metadata = goldenInput()
+	updateGoldenQ1Digests(&input, []string{input.Run.InputBasis.ImageDigests[0], second})
+	trivy := evidenceBySource(&input, "TRIVY")
+	trivy.Attributes["image_digests"] = []string{input.Run.InputBasis.ImageDigests[0]}
+	got, err = NewEngine().Evaluate(input, metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Decision != nil || !hasBlocker(got, "EVIDENCE_WORKLOAD_MISMATCH") {
+		t.Fatalf("multi-image digest omission was accepted: %+v", got.Blockers)
+	}
+}
+
+func TestProductionQ1AndQ2MapperProjectionsPassQ5Gate(t *testing.T) {
+	input, metadata := goldenInput()
+	ref := input.Run.WorkloadRef
+	mapper, err := q2module.NewResultMapper(goldenQ2IDs{}, goldenQ2Clock{at: *input.Run.CompletedAt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q2Result := &kubeguard.Result{SchemaVersion: kubeguard.ContractSchemaVersion, ScannerVersion: kubeguard.ScannerVersion,
+		Status: kubeguard.StatusCompleted, ResourceCounts: kubeguard.ResourceCounts{Total: 1, Scanned: 1},
+		FindingCounts: kubeguard.FindingCounts{}, Findings: []kubeguard.Finding{}, SkippedResources: []kubeguard.SkippedResource{}, Diagnostics: []kubeguard.Diagnostic{}}
+	q2Mapped, err := mapper.Map(input.Run, q2module.LiveScanOutcome{Result: q2Result, Source: &q2module.SourceMetadata{
+		Ref: ref, UID: ref.UID, Generation: input.Run.InputBasis.WorkloadGeneration,
+		ResourceVersion: input.Run.InputBasis.WorkloadResourceVersion,
+		PodSecurity: q2module.PodSecurityFacts{ServiceAccountName: input.Q2.PodSecurity.ServiceAccountName,
+			AutomountServiceAccountToken: input.Q2.PodSecurity.AutomountServiceAccountToken,
+			PrivilegedContainers:         input.Q2.PodSecurity.PrivilegedContainers},
+	}})
+	if err != nil {
+		t.Fatalf("production Q2 Mapper.Map: %v", err)
+	}
+	if q2Mapped.Evidence.Attributes["scanner_schema_version"] != kubeguard.ContractSchemaVersion {
+		t.Fatalf("Q2 Mapper schema type/value = %#v", q2Mapped.Evidence.Attributes["scanner_schema_version"])
+	}
+	rows := input.Evidence[:0]
+	for _, row := range input.Evidence {
+		if row.Source != "KUBEGUARD" {
+			rows = append(rows, row)
+		}
+	}
+	input.Evidence = append(rows, q2Mapped.Evidence)
+	refs := input.Run.OutputRefs[:0]
+	for _, ref := range input.Run.OutputRefs {
+		if ref.ID != "evd-kgl" {
+			refs = append(refs, ref)
+		}
+	}
+	input.Run.OutputRefs = append(refs, domain.ObjectRef{Type: domain.RefTypeEvidence, ID: q2Mapped.Evidence.EvidenceID})
+	got, err := NewEngine().Evaluate(input, metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Authoritative || len(got.Blockers) != 0 {
+		t.Fatalf("production Q1/Q2 mapper output did not pass Q5: %+v", got.Blockers)
+	}
+}
+
+type goldenQ2IDs struct{}
+
+func (goldenQ2IDs) NewID(string) (string, error) { return "evd-q2-golden", nil }
+
+type goldenQ2Clock struct{ at time.Time }
+
+func (c goldenQ2Clock) Now() time.Time { return c.at }
+
+func updateGoldenQ1Digests(input *Input, digests []string) {
+	sort.Strings(digests)
+	basis := *input.Run.InputBasis
+	basis.ImageDigests = append([]string(nil), digests...)
+	input.Run.InputBasis = &basis
+	input.Q1.Artifact = nil
+	for i := range input.Evidence {
+		if input.Evidence[i].Source == "TRIVY" {
+			input.Evidence = append(input.Evidence[:i], input.Evidence[i+1:]...)
+			break
+		}
+	}
+	mapped := goldenQ1Mapped(input.Run, digests)
+	input.Q1.Artifact = mapped.Artifact
+	input.Evidence = append(input.Evidence, mapped.Evidence)
+	for i := range input.Evidence {
+		if input.Evidence[i].Source == "TRIVY" {
+			continue
+		}
+		input.Evidence[i].Attributes["analysis_basis"] = basis
+	}
+	input.Q1.Images = nil
+	for _, digest := range digests {
+		input.Q1.Images = append(input.Q1.Images, Q1Image{Digest: digest, RuntimeConfirmed: true, ScanStatus: "COMPLETED", SignatureStatus: "VERIFIED"})
+	}
+	input.Q4.AnalysisBasis = basis
 }
 
 func TestUnknownUnresolvedRuntimeEvidenceAndBasisMismatchBlock(t *testing.T) {
@@ -306,21 +493,53 @@ func goldenInput() (Input, DecisionMetadata) {
 	run := domain.AnalysisRun{SchemaVersion: domain.SchemaVersion, AnalysisRunID: "run-golden", RunType: domain.RunTypeFullAnalysis, WorkloadRef: ref,
 		StartedAt: start, CompletedAt: &completed, Status: domain.RunStatusSucceeded, RequestedBy: "GOLDEN_FIXTURE",
 		StageStatuses: []domain.StageRunStatus{{Stage: domain.StageQ1, Status: domain.StageStatusSucceeded, Freshness: domain.FreshnessFresh}, {Stage: domain.StageQ2, Status: domain.StageStatusSucceeded, Freshness: domain.FreshnessFresh}, {Stage: domain.StageQ3, Status: domain.StageStatusSucceeded, Freshness: domain.FreshnessFresh}, {Stage: domain.StageQ4, Status: domain.StageStatusSucceeded, Freshness: domain.FreshnessFresh}}, InputBasis: &basis, OutputRefs: []domain.ObjectRef{}}
-	input := Input{Run: run, Evidence: []domain.Evidence{}, Findings: []domain.Finding{}, RuntimeEvidence: []domain.Evidence{}, Q1: Q1Context{ScanStatus: "COMPLETED", CompleteCoverage: true, Images: []Q1Image{{Digest: digest, RuntimeConfirmed: true, ScanStatus: "COMPLETED", SignatureStatus: "VERIFIED"}}},
+	q1Mapped := goldenQ1Mapped(run, []string{digest})
+	input := Input{Run: run, Evidence: []domain.Evidence{}, Findings: []domain.Finding{}, RuntimeEvidence: []domain.Evidence{}, Q1: Q1Context{ScanStatus: "COMPLETED", CompleteCoverage: true, Artifact: q1Mapped.Artifact, Images: []Q1Image{{Digest: digest, RuntimeConfirmed: true, ScanStatus: "COMPLETED", SignatureStatus: "VERIFIED"}}},
 		Q2: Q2Context{ScannerStatus: "COMPLETED", CompleteCoverage: true, PodSecurity: PodSecurityFacts{ServiceAccountName: "default", PrivilegedContainers: []string{}}},
 		Q3: Q3Context{CompleteCoverage: true, RBACCompleteCoverage: true, NetworkCompleteCoverage: true, RBACEvidenceID: "evd-rbac", NetworkEvidenceID: "evd-network", ServiceAccountName: "default", ServiceAccountNamespace: ref.Namespace, Permissions: []Permission{}, Services: []NetworkService{}},
 		Q4: &q4incident.Analysis{SchemaVersion: q4incident.SchemaVersion, AnalysisRunID: run.AnalysisRunID, WorkloadRef: ref, AnalysisBasis: basis, AnalysisAt: completed,
 			AnalysisWindow: q4incident.Window{Start: completed.Add(-q4incident.DefaultLookback), End: completed}, CompleteCoverage: true,
 			SourceCoverage: []q4incident.SourceCoverage{{Source: q4runtime.SourceFalco, ImportCount: 1, SourceFileSHA256: []string{strings.Repeat("f", 64)}, WindowCovered: true, AuthenticityVerified: true, Complete: true}, {Source: q4runtime.SourceTetragon, ImportCount: 1, SourceFileSHA256: []string{strings.Repeat("a", 64)}, WindowCovered: true, AuthenticityVerified: true, Complete: true}}, Incidents: []q4incident.IncidentRecord{}}}
 	input.Evidence = append(input.Evidence,
-		evidence("evd-trivy", "TRIVY", "SCAN_RESULT", domain.Subject{Kind: domain.SubjectKindImage, Image: &domain.ImageRef{Registry: "ghcr.io", Repository: "demo/api", Digest: digest}}, run, map[string]any{"scanner_version": "0.75.0", "scan_status": "COMPLETED", "coverage_complete": true, "unknown_severity_count": 0, "image_digests": []string{digest}}),
-		evidence("evd-kgl", "KUBEGUARD", "SCAN_RESULT", workloadSubject(ref), run, map[string]any{"scanner_status": "COMPLETED", "coverage_complete": true, "unknown_finding_count": 0, "scanner_version": "0.2.0", "artifact_schema_version": "1.0", "scanner_schema_version": 1, "pod_security_facts": input.Q2.PodSecurity}),
+		q1Mapped.Evidence,
+		evidence("evd-kgl", "KUBEGUARD", "SCAN_RESULT", workloadSubject(ref), run, map[string]any{"scanner_status": "COMPLETED", "coverage_complete": true, "unknown_finding_count": 0, "scanner_version": "0.2.0", "artifact_schema_version": "1.0", "scanner_schema_version": "1.0", "pod_security_facts": input.Q2.PodSecurity}),
 		evidence("evd-rbac", "RBAC_ANALYZER", "CONFIG_FRAGMENT", workloadSubject(ref), run, map[string]any{"analysis_basis": basis, "artifact_schema_version": "1.0", "complete_coverage": true}),
 		evidence("evd-network", "NETWORK_ANALYZER", "CONFIG_FRAGMENT", workloadSubject(ref), run, map[string]any{"analysis_basis": basis, "artifact_schema_version": "1.0", "complete_coverage": true, "rbac_evidence_id": "evd-rbac"}),
 	)
-	input.Run.OutputRefs = append(input.Run.OutputRefs, domain.ObjectRef{Type: domain.RefTypeEvidence, ID: "evd-trivy"}, domain.ObjectRef{Type: domain.RefTypeEvidence, ID: "evd-kgl"}, domain.ObjectRef{Type: domain.RefTypeEvidence, ID: "evd-rbac"}, domain.ObjectRef{Type: domain.RefTypeEvidence, ID: "evd-network"})
+	input.Run.OutputRefs = append(input.Run.OutputRefs, domain.ObjectRef{Type: domain.RefTypeEvidence, ID: q1Mapped.Evidence.EvidenceID}, domain.ObjectRef{Type: domain.RefTypeEvidence, ID: "evd-kgl"}, domain.ObjectRef{Type: domain.RefTypeEvidence, ID: "evd-rbac"}, domain.ObjectRef{Type: domain.RefTypeEvidence, ID: "evd-network"})
 	input.Q3.Services = []NetworkService{}
 	return input, DecisionMetadata{RiskDecisionID: "risk-golden", CreatedAt: completed}
+}
+
+type goldenQ1IDs struct{}
+
+func (goldenQ1IDs) NewID(string) (string, error) { return "evd-q1-golden", nil }
+
+func goldenQ1Mapped(run domain.AnalysisRun, digests []string) q1module.MappedResult {
+	mapper, err := q1module.NewResultMapper(goldenQ1IDs{})
+	if err != nil {
+		panic(err)
+	}
+	images := make([]q1module.ImageAssessment, 0, len(digests))
+	for _, digest := range digests {
+		image := domain.ImageRef{Registry: "ghcr.io", Repository: "demo/api", Digest: digest}
+		images = append(images, q1module.ImageAssessment{
+			Image: image, RuntimeConfirmed: true, ScanStatus: q1module.ImageScanCompleted,
+			Occurrences: []q1module.ImageOccurrence{{PodName: "api-0", ContainerName: "api", IdentitySource: "RUNTIME_IMAGE_ID"}, {PodName: "api-0", ContainerName: "sidecar", IdentitySource: "RUNTIME_IMAGE_ID"}},
+			Signature:   q1module.SignatureResult{Status: q1module.SignatureVerified},
+			Report: &q1module.ImageScanReport{SchemaVersion: 2, ArtifactName: image.Registry + "/" + image.Repository + "@" + digest,
+				ArtifactType: "container_image", RepoDigests: []string{image.Registry + "/" + image.Repository + "@" + digest}, ResultCount: 1, VulnerabilityTargetCount: 1, Vulnerabilities: []q1module.Vulnerability{}},
+		})
+	}
+	completed := *run.CompletedAt
+	outcome := q1module.Outcome{AnalysisRunID: run.AnalysisRunID, WorkloadRef: run.WorkloadRef, Basis: *run.InputBasis,
+		Status: q1module.ScanStatusCompleted, CompleteCoverage: true, Scanner: q1module.ScannerMetadata{Version: "0.75.0", DatabaseVersion: "db-golden", DatabaseUpdatedAt: completed.Add(-time.Hour).Format(time.RFC3339Nano)},
+		Images: images, CompletedAt: completed}
+	mapped, err := mapper.Map(run, outcome)
+	if err != nil {
+		panic(err)
+	}
+	return mapped
 }
 
 func evidence(id, source, kind string, subject domain.Subject, run domain.AnalysisRun, attrs map[string]any) domain.Evidence {
@@ -335,10 +554,19 @@ func workloadSubject(ref domain.WorkloadRef) domain.Subject {
 }
 
 func addFinding(input *Input, stage domain.FindingStage, id, rule, canonical string, severity domain.RiskLevel, assertion domain.AssertionLevel, confidence domain.Confidence, network bool) {
-	source := map[domain.FindingStage]string{domain.StageQ1: "evd-trivy", domain.StageQ2: "evd-kgl", domain.StageQ3: "evd-rbac"}[stage]
+	source := map[domain.FindingStage]string{domain.StageQ2: "evd-kgl", domain.StageQ3: "evd-rbac"}[stage]
+	if stage == domain.StageQ1 {
+		for _, row := range input.Evidence {
+			if row.Source == "TRIVY" {
+				source = row.EvidenceID
+				break
+			}
+		}
+	}
 	subject, scope := workloadSubject(input.Run.WorkloadRef), domain.ScopeWorkload
 	if stage == domain.StageQ1 {
-		subject = input.Evidence[0].SubjectRef
+		image := domain.ImageRef{Registry: "ghcr.io", Repository: "demo/api", Digest: input.Q1.Images[0].Digest}
+		subject = domain.Subject{Kind: domain.SubjectKindImage, Image: &image}
 		scope = domain.ScopeArtifact
 	}
 	if network {

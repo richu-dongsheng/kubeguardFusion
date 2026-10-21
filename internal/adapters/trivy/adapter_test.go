@@ -99,13 +99,60 @@ func TestCommandArgsPassCachePathAsOneArgumentBeforeFixedCommand(t *testing.T) {
 	}
 }
 
+func TestSafeEnvironmentPassesProxyAliasesAndFiltersSecrets(t *testing.T) {
+	got := safeEnvironment([]string{
+		"PATH=C:\\tools",
+		"http_proxy=http://lower.example:8080",
+		"HTTP_PROXY=http://upper.example:8080",
+		"https_proxy=http://secure.example:8443",
+		"no_proxy=.cluster.local",
+		"KGF_AGENT_API_TOKEN=agent-secret",
+		"KGF_AGENT_PROVIDER_API_KEY=provider-secret",
+		"KUBECONFIG=C:\\private\\kubeconfig",
+		"OTHER_API_KEY=other-secret",
+	})
+	values := make(map[string]string, len(got))
+	for _, pair := range got {
+		key, value, ok := strings.Cut(pair, "=")
+		if !ok {
+			t.Fatalf("malformed environment entry: %q", pair)
+		}
+		canonical := strings.ToUpper(key)
+		if _, exists := values[canonical]; exists {
+			t.Fatalf("duplicate case-insensitive environment name %q", canonical)
+		}
+		values[canonical] = value
+	}
+	if values["HTTP_PROXY"] != "http://upper.example:8080" || values["HTTPS_PROXY"] != "http://secure.example:8443" || values["NO_PROXY"] != ".cluster.local" {
+		t.Fatalf("proxy environment was not preserved deterministically: %#v", values)
+	}
+	for _, forbidden := range []string{"KGF_AGENT_API_TOKEN", "KGF_AGENT_PROVIDER_API_KEY", "KUBECONFIG", "OTHER_API_KEY"} {
+		if _, ok := values[forbidden]; ok {
+			t.Errorf("sensitive environment variable %s was passed", forbidden)
+		}
+	}
+}
+
+func TestAdapterSubprocessReceivesProxyWithoutLeakingEnvironmentValues(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://http-proxy.example:8080")
+	t.Setenv("HTTPS_PROXY", "http://proxy-user:proxy-password@proxy.example:8443")
+	t.Setenv("NO_PROXY", ".cluster.local,localhost")
+	t.Setenv("KGF_AGENT_API_TOKEN", "agent-secret-fixture")
+	t.Setenv("KGF_AGENT_PROVIDER_API_KEY", "provider-secret-fixture")
+	t.Setenv("KUBECONFIG", `C:\private\kubeconfig`)
+	adapter := newTestAdapter(t, 3*time.Second)
+	if _, err := adapter.ScanImage(context.Background(), testImage("envprobe")); err != nil {
+		t.Fatalf("fake Trivy subprocess did not receive the approved proxy variables or received a filtered secret: %v", err)
+	}
+}
+
 func TestDecodeReportProjectsTrivyFieldsAndRejectsInvalidJSON(t *testing.T) {
-	data := []byte(`{"SchemaVersion":2,"ArtifactName":"registry.example/vuln@` + testDigest + `","ArtifactType":"container_image","Metadata":{"RepoDigests":["registry.example/vuln@` + testDigest + `"]},"Results":[{"Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1234","PkgName":"demo","InstalledVersion":"1.0","FixedVersion":"1.1","Severity":"HIGH"}]}]}`)
+	data := []byte(`{"SchemaVersion":2,"ArtifactName":"registry.example/vuln@` + testDigest + `","ArtifactType":"container_image","Metadata":{"RepoDigests":["registry.example/vuln@` + testDigest + `"]},"Results":[{"Target":"alpine:3.20","Class":"os-pkgs","Type":"alpine","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1234","PkgName":"demo","InstalledVersion":"1.0","FixedVersion":"1.1","Severity":"HIGH"}]}]}`)
 	report, err := decodeReport(data)
 	if err != nil {
 		t.Fatalf("decodeReport(): %v", err)
 	}
-	if report.SchemaVersion != 2 || len(report.Vulnerabilities) != 1 || report.Vulnerabilities[0].ID != "CVE-2026-1234" ||
+	if report.SchemaVersion != 2 || report.ResultCount != 1 || report.VulnerabilityTargetCount != 1 || len(report.Vulnerabilities) != 1 || report.Vulnerabilities[0].ID != "CVE-2026-1234" ||
 		report.Vulnerabilities[0].Package != "demo" || report.Vulnerabilities[0].FixedVersion != "1.1" {
 		t.Fatalf("unexpected report projection: %+v", report)
 	}
@@ -118,7 +165,7 @@ func TestDecodeReportProjectsTrivyFieldsAndRejectsInvalidJSON(t *testing.T) {
 }
 
 func TestDecodeReportAcceptsUnknownAndRejectsInvalidSeverity(t *testing.T) {
-	unknown := []byte(`{"SchemaVersion":2,"ArtifactName":"registry.example/vuln@` + testDigest + `","Metadata":{"RepoDigests":["registry.example/vuln@` + testDigest + `"]},"Results":[{"Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1234","PkgName":"demo","Severity":"UNKNOWN"}]}]}`)
+	unknown := []byte(`{"SchemaVersion":2,"ArtifactName":"registry.example/vuln@` + testDigest + `","Metadata":{"RepoDigests":["registry.example/vuln@` + testDigest + `"]},"Results":[{"Target":"alpine:3.20","Class":"os-pkgs","Type":"alpine","Vulnerabilities":[{"VulnerabilityID":"CVE-2026-1234","PkgName":"demo","Severity":"UNKNOWN"}]}]}`)
 	report, err := decodeReport(unknown)
 	if err != nil || len(report.Vulnerabilities) != 1 || report.Vulnerabilities[0].Severity != "UNKNOWN" {
 		t.Fatalf("decodeReport rejected legal UNKNOWN: %+v, %v", report, err)
@@ -126,6 +173,30 @@ func TestDecodeReportAcceptsUnknownAndRejectsInvalidSeverity(t *testing.T) {
 	invalid := []byte(strings.Replace(string(unknown), `"UNKNOWN"`, `"SEVERE"`, 1))
 	if _, err := decodeReport(invalid); err == nil {
 		t.Fatal("decodeReport accepted severity outside Trivy's supported enum")
+	}
+}
+
+func TestDecodeReportProjectsStructuredVulnerabilityCoverage(t *testing.T) {
+	base := `"SchemaVersion":2,"ArtifactName":"registry.example/safe@` + testDigest + `","Metadata":{"RepoDigests":["registry.example/safe@` + testDigest + `"]}`
+	tests := []struct {
+		name                     string
+		results                  string
+		wantResults, wantTargets int
+	}{
+		{name: "empty Results", results: `[]`, wantResults: 0, wantTargets: 0},
+		{name: "non vulnerability target", results: `[{"Target":"config","Class":"config","Type":"kubernetes"}]`, wantResults: 1, wantTargets: 0},
+		{name: "valid target without vulnerabilities", results: `[{"Target":"alpine:3.20","Class":"os-pkgs","Type":"alpine"}]`, wantResults: 1, wantTargets: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			report, err := decodeReport([]byte(`{` + base + `,"Results":` + tt.results + `}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if report.ResultCount != tt.wantResults || report.VulnerabilityTargetCount != tt.wantTargets || len(report.Vulnerabilities) != 0 {
+				t.Fatalf("unexpected coverage projection: %+v", report)
+			}
+		})
 	}
 }
 
@@ -149,6 +220,22 @@ func TestAdapterScansThroughBoundedSubprocess(t *testing.T) {
 	}
 	if _, err := adapter.ScanImage(context.Background(), testImage("badseverity")); q1.FailureCode(err) != q1.DiagnosticScanFailed {
 		t.Fatalf("invalid severity FailureCode() = %q, want %q", q1.FailureCode(err), q1.DiagnosticScanFailed)
+	}
+}
+
+func TestAdapterReturnsStructuredTargetCoverageForAnalyzer(t *testing.T) {
+	adapter := newTestAdapter(t, 3*time.Second)
+	empty, err := adapter.ScanImage(context.Background(), testImage("safe"))
+	if err != nil || empty.ResultCount != 0 || empty.VulnerabilityTargetCount != 0 {
+		t.Fatalf("empty report coverage = results:%d targets:%d err:%v", empty.ResultCount, empty.VulnerabilityTargetCount, err)
+	}
+	nontarget, err := adapter.ScanImage(context.Background(), testImage("notarget"))
+	if err != nil || nontarget.ResultCount != 1 || nontarget.VulnerabilityTargetCount != 0 {
+		t.Fatalf("non-vulnerability report coverage = results:%d targets:%d err:%v", nontarget.ResultCount, nontarget.VulnerabilityTargetCount, err)
+	}
+	valid, err := adapter.ScanImage(context.Background(), testImage("vuln"))
+	if err != nil || valid.VulnerabilityTargetCount != 1 || len(valid.Vulnerabilities) != 1 {
+		t.Fatalf("valid vulnerability target projection = %+v err:%v", valid, err)
 	}
 }
 

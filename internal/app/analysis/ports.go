@@ -98,6 +98,7 @@ type Q1ResultProcessor interface {
 type Q1PersistedResult struct {
 	Evidence          domain.Evidence
 	Findings          []domain.Finding
+	Artifact          []byte
 	Outcome           q1.Outcome
 	MetadataPersisted bool
 	CompleteCoverage  bool

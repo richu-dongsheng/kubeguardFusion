@@ -22,7 +22,7 @@ function capabilityClass(value: string): string {
 
 interface Props {
   /** 数据源健康度摘要，来自 Profile（可能尚未加载）。 */
-  sourceHealth?: Record<string, SourceHealthState>
+  sourceHealth?: Record<string, SourceHealthState> | null
 }
 
 /**

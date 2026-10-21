@@ -84,7 +84,7 @@ export interface AnalysisBasis {
   workload_uid?: string;
   workload_generation?: number;
   workload_resource_version?: string;
-  image_digests?: string[];
+  image_digests?: string[] | null;
   collected_at: string;
 }
 
@@ -112,12 +112,12 @@ export interface PodInstance {
   uid: string;
   node_name?: string;
   phase?: string;
-  containers: ContainerInstance[];
+  containers: ContainerInstance[] | null;
   created_at?: string;
 }
 
 export interface ImageDigestSet {
-  digests: string[];
+  digests: string[] | null;
   unresolved_count: number;
 }
 
@@ -126,8 +126,8 @@ export interface WorkloadContext {
   generation?: number;
   resource_version?: string;
   service_account_name?: string;
-  pods: PodInstance[];
-  resolved_digests: ImageDigestSet;
+  pods: PodInstance[] | null;
+  resolved_digests: ImageDigestSet | null;
   template_images?: ImageRef[];
   unresolved_pod_count: number;
   collected_at: string;
@@ -199,9 +199,9 @@ export interface Q2ScanProfile {
   unknown_severity_count: number;
   evidence_id: string;
   evidence_summary: string;
-  findings: Q2FindingProfile[];
-  skipped_resources: Q2SkippedResource[];
-  diagnostics: Q2ProfileDiagnostic[];
+  findings: Q2FindingProfile[] | null;
+  skipped_resources: Q2SkippedResource[] | null;
+  diagnostics: Q2ProfileDiagnostic[] | null;
 }
 
 export interface Q1ScanProfile {
@@ -219,9 +219,9 @@ export interface Q1ScanProfile {
   unknown_severity_count: number;
   evidence_id: string;
   evidence_summary: string;
-  diagnostics: Q1Diagnostic[];
-  images: Q1ImageProfile[];
-  findings: Q1FindingProfile[];
+  diagnostics: Q1Diagnostic[] | null;
+  images: Q1ImageProfile[] | null;
+  findings: Q1FindingProfile[] | null;
 }
 
 export interface Q1ImageProfile {
@@ -250,6 +250,187 @@ export interface Q1FindingProfile {
 
 export interface Q1Diagnostic { code: string; count?: number; message: string }
 
+export interface Q3Permission {
+  api_groups?: string[] | null;
+  resources?: string[] | null;
+  verbs?: string[] | null;
+  resource_names?: string[] | null;
+  non_resource_urls?: string[] | null;
+  binding_kind: string;
+  binding: string;
+  role: string;
+  namespace?: string;
+}
+
+export interface Q3FindingProfile {
+  finding_id: string;
+  evidence_id: string;
+  rule_id: string;
+  severity: RiskLevel;
+  title: string;
+  message: string;
+  assertion_level: string;
+  permission?: Q3Permission;
+  service_name?: string;
+}
+
+export interface Q3NetworkPortAssessment {
+  service_port: number;
+  service_port_name?: string;
+  protocol: string;
+  target_port?: number;
+  endpoint_port?: number;
+  endpoint_slice_count: number;
+  diagnostic?: string;
+}
+
+export interface Q3NetworkService {
+  service_name: string;
+  namespace: string;
+  type: string;
+  exposure_class: string;
+  external_address_set: boolean;
+  selector_matches_template: boolean;
+  endpoint_count: number;
+  endpoint_slices: string[] | null;
+  ingress_policy_state: string;
+  ingress_reasons: string[] | null;
+  ports: Q3NetworkPortAssessment[] | null;
+}
+
+export interface Q3PotentialPath {
+  path_id: string;
+  assertion_level: string;
+  reachability: string;
+  nodes?: Array<{ id: string; kind: string; name: string; namespace?: string; logical_key?: string }> | null;
+  edges?: Array<{ from: string; to: string; relation: string; state: string; assertion: string; reason: string }> | null;
+  evidence_ids?: string[] | null;
+  unverified?: string[] | null;
+  sensitive_rule: string;
+}
+
+export interface Q3NetworkProfile {
+  complete_coverage: boolean;
+  evidence_id: string;
+  evidence_summary: string;
+  artifact_schema_version: string;
+  hubble_observed: boolean;
+  cilium_policy_count: number;
+  diagnostics: string[] | null;
+  read_status: Array<{ resource: string; complete: boolean; code?: string }> | null;
+  services: Q3NetworkService[] | null;
+  policies: Array<{ name: string; namespace: string; uid?: string; resource_version?: string; selected_pod_count: number; policy_types: string[] | null }> | null;
+  potential_paths: Q3PotentialPath[] | null;
+}
+
+export interface Q3ScanProfile {
+  analysis_run_id: string;
+  analyzer_version: string;
+  artifact_schema_version: string;
+  workload_uid: string;
+  workload_generation: number;
+  workload_resource_version: string;
+  service_account_name: string;
+  service_account_namespace: string;
+  service_account_uid: string;
+  service_account_resource_version: string;
+  complete_coverage: boolean;
+  rbac_complete_coverage: boolean;
+  effective_permission_count: number;
+  evidence_id: string;
+  evidence_summary: string;
+  diagnostics: string[] | null;
+  effective_permissions: Q3Permission[] | null;
+  findings: Q3FindingProfile[] | null;
+  network?: Q3NetworkProfile | null;
+  network_findings: Q3FindingProfile[] | null;
+}
+
+export interface Q4SourceCoverage {
+  source: string;
+  import_count: number;
+  event_count: number;
+  unresolved_event_count: number;
+  window_covered: boolean;
+  authenticity_verified: boolean;
+  complete: boolean;
+  provenance_kinds: string[] | null;
+  diagnostics: string[] | null;
+}
+
+export interface Q4Incident {
+  incident_key: string;
+  incident: {
+    incident_id: string;
+    incident_type: string;
+    title: string;
+    runtime_threat_severity: RiskLevel;
+    incident_state: string;
+    confidence: Confidence;
+    start_at: string;
+    end_at?: string;
+    behavior_categories: string[] | null;
+    evidence_refs: Array<{ evidence_id: string; relation?: string }> | null;
+    correlation_reasons: Array<{ type: string; detail?: string }> | null;
+    analysis_run_id?: string;
+  };
+  pod_uid: string;
+  assertion_level: string;
+  source_coverage?: Q4SourceCoverage[] | null;
+  timeline: Array<{
+    source: string;
+    event_key: string;
+    event_type: string;
+    observed_at: string;
+    attribution_resolution?: string;
+    attribution_diagnostics?: string[] | null;
+    rule_name?: string;
+    priority?: string;
+    process?: { binary?: string };
+    evidence_id: string;
+  }> | null;
+  provenance: Array<{ source: string; kind: string; authenticity_verified: boolean }> | null;
+  workload_version_relation: string;
+  diagnostics: string[] | null;
+}
+
+export interface Q4ScanProfile {
+  schema_version: string;
+  analysis_run_id: string;
+  workload_ref: WorkloadRef;
+  analysis_at: string;
+  analysis_window: { start: string; end: string };
+  complete_coverage: boolean;
+  source_coverage: Q4SourceCoverage[] | null;
+  diagnostics: string[] | null;
+  incidents: Q4Incident[] | null;
+}
+
+export interface Q5RiskProfile {
+  evaluated: boolean;
+  authoritative: boolean;
+  risk_decision_id?: string;
+  decision?: {
+    unified_risk_level: RiskLevel;
+    posture_risk: RiskLevel;
+    runtime_threat: RiskLevel;
+    priority_score: number;
+    confidence: Confidence;
+    decision_state: string;
+  } | null;
+  blockers: Array<{ code: string; stage?: string; detail: string }> | null;
+  stage_summaries: Array<{
+    stage: string;
+    status: string;
+    freshness: FreshnessState;
+    complete_coverage: boolean;
+    evidence_count: number;
+    finding_count: number;
+    incident_count?: number;
+  }> | null;
+  refresh_recommendations: string[] | null;
+}
+
 /**
  * 冻结的 WorkloadSecurityProfile 读模型。
  *
@@ -264,7 +445,7 @@ export interface WorkloadSecurityProfile {
   priority_score?: number | null;
   confidence?: Confidence | null;
   decision_state?: string | null;
-  stage_risks: unknown[];
+  stage_risks: unknown[] | null;
   freshness: FreshnessState;
   last_updated_at: string;
 }
@@ -279,12 +460,15 @@ export interface ProfileSkeleton {
   completed_at?: string;
   failure_reason?: string;
   analysis_basis?: AnalysisBasis;
-  context?: WorkloadContext;
-  stage_analysis: StageAnalysis[];
-  source_health?: Record<string, SourceHealthState>;
-  not_analyzed_stages: string[];
+  context?: WorkloadContext | null;
+  stage_analysis: StageAnalysis[] | null;
+  source_health?: Record<string, SourceHealthState> | null;
+  not_analyzed_stages: string[] | null;
   q2_scan?: Q2ScanProfile;
   q1_scan?: Q1ScanProfile;
+  q3_scan?: Q3ScanProfile;
+  q4_scan?: Q4ScanProfile;
+  q5_risk?: Q5RiskProfile;
   last_updated_at: string;
 }
 
@@ -297,9 +481,71 @@ export interface AnalysisRunResponse {
   started_at: string;
   completed_at?: string;
   failure_reason?: string;
-  stage_statuses: StageRunStatus[];
+  stage_statuses: StageRunStatus[] | null;
   analysis_basis?: AnalysisBasis;
-  profile?: ProfileSkeleton;
+  profile?: ProfileSkeleton | null;
+}
+
+export interface AgentCitation {
+  kind: string;
+  id: string;
+}
+
+export interface AgentClaim {
+  text: string;
+  assertion_level: string;
+  citations: AgentCitation[];
+}
+
+export interface AgentRecommendation {
+  title: string;
+  rationale: string;
+  priority: string;
+  citations: AgentCitation[];
+  human_confirmation_required: boolean;
+}
+
+export interface AgentCaveat {
+  text: string;
+  citations: AgentCitation[];
+}
+
+export interface AIAdvisory {
+  status: 'UNVERIFIED' | 'INCOMPLETE';
+  language: 'zh-CN';
+  text: string;
+}
+
+export interface AgentResult {
+  schema_version: string;
+  summary: string;
+  summary_citations: AgentCitation[];
+  claims: AgentClaim[];
+  recommendations: AgentRecommendation[];
+  caveats: AgentCaveat[];
+  ai_advisory?: AIAdvisory;
+}
+
+export interface AgentRunResponse {
+  request_id: string;
+  analysis_run_id: string;
+  workload_uid: string;
+  task: string;
+  provider: string;
+  model: string;
+  policy_version: string;
+  status: 'SUCCEEDED' | 'FAILED';
+  usage: {
+    input_tokens: number;
+    output_tokens: number;
+    cost_micros: number;
+    token_source: string;
+    cost_status: string;
+  };
+  result?: AgentResult;
+  error_code?: string;
+  ai_generated: boolean;
+  non_authoritative: boolean;
 }
 
 export interface HealthResponse {

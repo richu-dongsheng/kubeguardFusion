@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	q1module "github.com/richu-dongsheng/kubeguard-fusion/internal/q1"
 	q4incident "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/incident"
 	q4runtime "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/runtime"
 )
@@ -24,6 +25,23 @@ type basisProjection struct {
 	Services                []domain.ResourceVersion `json:"services,omitempty"`
 	EndpointSlices          []domain.ResourceVersion `json:"endpoint_slices,omitempty"`
 	Namespaces              []domain.ResourceVersion `json:"namespaces,omitempty"`
+}
+
+const (
+	q1ArtifactSchemaVersion = "1.0"
+	q2ScannerSchemaVersion  = "1.0"
+	q2ArtifactSchemaVersion = "1.0"
+)
+
+type q1ArtifactProjection struct {
+	SchemaVersion string          `json:"schema_version"`
+	AnalysisBasis basisProjection `json:"analysis_basis"`
+	Images        []struct {
+		Image            domain.ImageRef            `json:"image"`
+		RuntimeConfirmed bool                       `json:"runtime_confirmed"`
+		ScanStatus       string                     `json:"scan_status"`
+		Occurrences      []q1module.ImageOccurrence `json:"occurrences"`
+	} `json:"images"`
 }
 
 func validateRun(input Input, add func(string, string, string)) {
@@ -100,7 +118,7 @@ func validateEvidence(input Input, add func(string, string, string)) map[string]
 			add("EVIDENCE_RUN_MISMATCH", stageForSource(evidence.Source), "Evidence 未绑定本次 AnalysisRun。")
 		}
 		if evidence.Source == "TRIVY" {
-			if evidence.SubjectRef.Kind != domain.SubjectKindImage || evidence.SubjectRef.Image == nil || evidence.SubjectRef.Workload != nil || evidence.SubjectRef.Resource != nil || input.Run.InputBasis == nil || !containsString(input.Run.InputBasis.ImageDigests, evidence.SubjectRef.Image.Digest) {
+			if !validQ1EvidenceIdentity(evidence, input.Run, input.Q1.Artifact) {
 				add("EVIDENCE_WORKLOAD_MISMATCH", "Q1", "Trivy Evidence 未绑定本次 AnalysisBasis 中的镜像 digest。")
 			}
 		} else if !isWorkloadSubject(evidence.SubjectRef, input.Run.WorkloadRef) {
@@ -119,6 +137,105 @@ func validateEvidence(input Input, add func(string, string, string)) map[string]
 	return byID
 }
 
+// validQ1EvidenceIdentity validates the frozen Q1 projection contract. One
+// Evidence is workload-scoped; all image identities are carried as an exact,
+// integrity-checked set in its attributes and artifact. Historical Image
+// Subject rows are not accepted because they cannot bind the complete
+// Workload identity required by the current gate contract.
+func validQ1EvidenceIdentity(evidence domain.Evidence, run domain.AnalysisRun, artifact []byte) bool {
+	if run.InputBasis == nil || !strictlySortedUnique(run.InputBasis.ImageDigests) || len(artifact) == 0 ||
+		q1module.VerifyArtifact(evidence, artifact) != nil {
+		return false
+	}
+	want := run.InputBasis.ImageDigests
+	for _, digest := range want {
+		if !validImageDigest(digest) {
+			return false
+		}
+	}
+	var evidenceBasis basisProjection
+	if !decodeAttribute(evidence.Attributes["analysis_basis"], &evidenceBasis) ||
+		evidenceBasis.WorkloadUID != run.InputBasis.WorkloadUID ||
+		evidenceBasis.WorkloadGeneration != run.InputBasis.WorkloadGeneration ||
+		evidenceBasis.WorkloadResourceVersion != run.InputBasis.WorkloadResourceVersion ||
+		!strictlySortedUnique(evidenceBasis.ImageDigests) || !equalStrings(evidenceBasis.ImageDigests, want) {
+		return false
+	}
+	switch evidence.SubjectRef.Kind {
+	case domain.SubjectKindWorkload:
+		if evidence.SubjectRef.Workload == nil || evidence.SubjectRef.Image != nil || evidence.SubjectRef.Resource != nil ||
+			!sameWorkload(*evidence.SubjectRef.Workload, run.WorkloadRef) {
+			return false
+		}
+	default:
+		return false
+	}
+
+	var attributeDigests []string
+	if !decodeAttribute(evidence.Attributes["image_digests"], &attributeDigests) ||
+		!strictlySortedUnique(attributeDigests) || !equalStrings(attributeDigests, want) {
+		return false
+	}
+	var summaries []q1module.ImageSummary
+	if !decodeAttribute(evidence.Attributes["image_summaries"], &summaries) || len(summaries) != len(want) {
+		return false
+	}
+	summaryDigests := make([]string, 0, len(summaries))
+	for _, summary := range summaries {
+		if summary.Digest == "" || !summary.RuntimeConfirmed || summary.IdentitySource != "RUNTIME_IMAGE_ID" ||
+			summary.ScanStatus != q1module.ImageScanCompleted {
+			return false
+		}
+		summaryDigests = append(summaryDigests, summary.Digest)
+	}
+	sort.Strings(summaryDigests)
+	if hasDuplicates(summaryDigests) || !equalStrings(summaryDigests, want) {
+		return false
+	}
+
+	var projected q1ArtifactProjection
+	if json.Unmarshal(artifact, &projected) != nil || projected.SchemaVersion != q1ArtifactSchemaVersion ||
+		projected.AnalysisBasis.WorkloadUID != run.InputBasis.WorkloadUID ||
+		projected.AnalysisBasis.WorkloadGeneration != run.InputBasis.WorkloadGeneration ||
+		projected.AnalysisBasis.WorkloadResourceVersion != run.InputBasis.WorkloadResourceVersion ||
+		!strictlySortedUnique(projected.AnalysisBasis.ImageDigests) || !equalStrings(projected.AnalysisBasis.ImageDigests, want) ||
+		len(projected.Images) != len(want) {
+		return false
+	}
+	artifactDigests := make([]string, 0, len(projected.Images))
+	for _, image := range projected.Images {
+		if image.Image.Registry == "" || image.Image.Repository == "" || !image.Image.HasStableIdentity() ||
+			!image.RuntimeConfirmed || image.ScanStatus != q1module.ImageScanCompleted || len(image.Occurrences) == 0 {
+			return false
+		}
+		for _, occurrence := range image.Occurrences {
+			if occurrence.IdentitySource != "RUNTIME_IMAGE_ID" {
+				return false
+			}
+		}
+		artifactDigests = append(artifactDigests, image.Image.Digest)
+	}
+	sort.Strings(artifactDigests)
+	return !hasDuplicates(artifactDigests) && equalStrings(artifactDigests, want)
+}
+
+func validImageDigest(value string) bool {
+	if len(value) != len("sha256:")+64 || !strings.HasPrefix(value, "sha256:") {
+		return false
+	}
+	_, err := hex.DecodeString(strings.TrimPrefix(value, "sha256:"))
+	return err == nil
+}
+
+func hasDuplicates(values []string) bool {
+	for i := 1; i < len(values); i++ {
+		if values[i] == values[i-1] {
+			return true
+		}
+	}
+	return false
+}
+
 func validateQ1(input Input, evidence map[string]domain.Evidence, add func(string, string, string)) {
 	rows := evidenceFor(evidence, "TRIVY", "SCAN_RESULT")
 	if len(rows) != 1 {
@@ -134,6 +251,17 @@ func validateQ1(input Input, evidence map[string]domain.Evidence, add func(strin
 	}
 	if e.ProducerVersion == "" || stringAttr(attrs, "scanner_version") == "" {
 		add("Q1_SCANNER_VERSION_MISSING", "Q1", "Trivy scanner version 缺失，无法审计扫描来源。")
+	}
+	if input.Run.CompletedAt != nil {
+		dbCode := q1module.DatabaseFreshnessDiagnostic(q1module.ScannerMetadata{
+			DatabaseVersion: stringAttr(attrs, "database_version"), DatabaseUpdatedAt: stringAttr(attrs, "database_updated_at"),
+		}, *input.Run.CompletedAt)
+		switch dbCode {
+		case q1module.DiagnosticDatabaseMetadataMissing:
+			add("Q1_DB_METADATA_MISSING", "Q1", "Trivy 数据库版本或更新时间缺失或无效。")
+		case q1module.DiagnosticDatabaseStale:
+			add("Q1_DB_STALE", "Q1", "Trivy 漏洞数据库超过批准的新鲜度窗口。")
+		}
 	}
 	if input.Run.CompletedAt != nil && input.Run.CompletedAt.Sub(e.CollectedAt) > Q1MaxAge {
 		add("Q1_EVIDENCE_EXPIRED", "Q1", "Trivy 结果超过批准的 24 小时有效期。")
@@ -181,8 +309,8 @@ func validateQ2(input Input, evidence map[string]domain.Evidence, add func(strin
 		intAttr(attrs, "unknown_finding_count") != 0 {
 		add("Q2_COVERAGE_INCOMPLETE", "Q2", "KubeGuard 扫描状态或规则覆盖不完整。")
 	}
-	if stringAttr(attrs, "scanner_version") == "" || stringAttr(attrs, "artifact_schema_version") == "" ||
-		intAttr(attrs, "scanner_schema_version") <= 0 {
+	if stringAttr(attrs, "scanner_version") == "" || stringAttr(attrs, "artifact_schema_version") != q2ArtifactSchemaVersion ||
+		stringAttr(attrs, "scanner_schema_version") != q2ScannerSchemaVersion {
 		add("Q2_SCANNER_SCHEMA_MISSING", "Q2", "KubeGuard scanner/schema version 不完整。")
 	}
 	var persisted PodSecurityFacts
@@ -233,6 +361,8 @@ func validateQ4(input Input, add func(string, string, string)) {
 		!a.AnalysisWindow.Start.Before(a.AnalysisWindow.End) || !a.AnalysisWindow.End.Equal(a.AnalysisAt) {
 		add("Q4_ANALYSIS_BASIS_OR_WINDOW_MISMATCH", "Q4", "Q4 AnalysisRun、Workload UID、Basis 或事件窗口不匹配。")
 	}
+	// TODO(frontend-productization): group aggregate and per-source Q4 coverage
+	// blockers by code while retaining each distinct detail in the UI.
 	if !a.CompleteCoverage || len(a.SourceCoverage) != 2 {
 		add("Q4_SOURCE_COVERAGE_INCOMPLETE", "Q4", "Falco/Tetragon 来源、真实性、窗口或归属覆盖不足；无事件不代表无风险。")
 	}

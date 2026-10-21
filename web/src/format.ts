@@ -116,7 +116,7 @@ export function runStatusLabel(status: AnalysisRunStatus): string {
 }
 
 /** 阶段状态中文映射。 */
-export function stageStateLabel(state: StageAnalysisState): string {
+export function stageStateLabel(state: StageAnalysisState | 'UNKNOWN'): string {
   switch (state) {
     case 'NOT_ANALYZED':
       return '未分析（NOT_ANALYZED）'
@@ -132,13 +132,15 @@ export function stageStateLabel(state: StageAnalysisState): string {
       return '已过期'
     case 'SKIPPED':
       return '已跳过'
+    case 'UNKNOWN':
+      return '未知（UNKNOWN）'
     default:
       return '未知'
   }
 }
 
 /** 阶段状态对应的 CSS 修饰符。 */
-export function stageStateClass(state: StageAnalysisState): string {
+export function stageStateClass(state: StageAnalysisState | 'UNKNOWN'): string {
   switch (state) {
     case 'SUCCEEDED':
       return 'state-ok'
@@ -152,6 +154,22 @@ export function stageStateClass(state: StageAnalysisState): string {
     default:
       // NOT_ANALYZED / SKIPPED：中性，不暗示安全。
       return 'state-neutral'
+  }
+}
+
+/** Map an API stage status without converting an unrecognized value to success or NOT_ANALYZED. */
+export function stageStateFromRunStatus(status: string | null | undefined): StageAnalysisState | 'UNKNOWN' {
+  switch (status) {
+    case 'NOT_ANALYZED':
+    case 'PENDING':
+    case 'RUNNING':
+    case 'SUCCEEDED':
+    case 'FAILED':
+    case 'STALE':
+    case 'SKIPPED':
+      return status
+    default:
+      return 'UNKNOWN'
   }
 }
 

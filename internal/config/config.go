@@ -138,12 +138,14 @@ type Q2Config struct {
 
 // Q1Config optionally enables the digest-pinned Trivy/Cosign scan path.
 type Q1Config struct {
-	TrivyExecutable     string `yaml:"trivy_executable"`
-	TrivyCacheDir       string `yaml:"trivy_cache_dir"`
-	CosignExecutable    string `yaml:"cosign_executable"`
-	CosignPublicKeyPath string `yaml:"cosign_public_key_path"`
-	CertificateIdentity string `yaml:"certificate_identity"`
-	OIDCIssuer          string `yaml:"oidc_issuer"`
+	TrivyExecutable                string   `yaml:"trivy_executable"`
+	TrivyCacheDir                  string   `yaml:"trivy_cache_dir"`
+	CosignExecutable               string   `yaml:"cosign_executable"`
+	CosignPublicKeyPath            string   `yaml:"cosign_public_key_path"`
+	CertificateIdentity            string   `yaml:"certificate_identity"`
+	OIDCIssuer                     string   `yaml:"oidc_issuer"`
+	CosignRepository               string   `yaml:"cosign_repository"`
+	CosignTrustedImageRepositories []string `yaml:"cosign_trusted_image_repositories"`
 }
 
 // Q4Config bounds explicit runtime event imports to a local configured root.
@@ -360,7 +362,8 @@ func (c Config) Validate() error {
 		return errors.New("config: q2 paths contain an invalid character")
 	}
 	if strings.ContainsRune(c.Q1.TrivyExecutable, '\x00') || strings.ContainsRune(c.Q1.TrivyCacheDir, '\x00') || strings.ContainsRune(c.Q1.CosignExecutable, '\x00') ||
-		strings.ContainsRune(c.Q1.CosignPublicKeyPath, '\x00') || strings.ContainsRune(c.Q1.CertificateIdentity, '\x00') || strings.ContainsRune(c.Q1.OIDCIssuer, '\x00') {
+		strings.ContainsRune(c.Q1.CosignPublicKeyPath, '\x00') || strings.ContainsRune(c.Q1.CertificateIdentity, '\x00') || strings.ContainsRune(c.Q1.OIDCIssuer, '\x00') ||
+		strings.ContainsRune(c.Q1.CosignRepository, '\x00') {
 		return errors.New("config: q1 settings contain an invalid character")
 	}
 	if strings.TrimSpace(c.Q4.RuntimeImportDir) == "" || strings.ContainsRune(c.Q4.RuntimeImportDir, '\x00') {
@@ -372,6 +375,18 @@ func (c Config) Validate() error {
 	}
 	if strings.ContainsAny(c.Q1.CertificateIdentity, "*?[]") {
 		return errors.New("config: q1 certificate identity must be exact")
+	}
+	cosignPolicyConfigured := strings.TrimSpace(c.Q1.CosignPublicKeyPath) != "" || strings.TrimSpace(c.Q1.CertificateIdentity) != "" || strings.TrimSpace(c.Q1.OIDCIssuer) != ""
+	if cosignPolicyConfigured && len(c.Q1.CosignTrustedImageRepositories) == 0 {
+		return errors.New("config: q1.cosign_trusted_image_repositories is required with a Cosign trust policy")
+	}
+	for _, repository := range c.Q1.CosignTrustedImageRepositories {
+		if !validRegistryRepository(repository) {
+			return errors.New("config: q1.cosign_trusted_image_repositories entries must be exact registry/repository names")
+		}
+	}
+	if c.Q1.CosignRepository != "" && !validRegistryRepository(c.Q1.CosignRepository) {
+		return errors.New("config: q1.cosign_repository must be an exact registry/repository name")
 	}
 	if err := c.Cluster.validate(); err != nil {
 		return err
@@ -395,10 +410,13 @@ func (c AgentConfig) Validate() error {
 	if strings.TrimSpace(c.ProviderURL) == "" || strings.TrimSpace(c.ProviderModel) == "" || len(c.ProviderModel) > 128 || strings.ContainsAny(c.ProviderModel, "\r\n\x00") {
 		return errors.New("config: agent requires provider_url and provider_model when enabled")
 	}
-	if strings.TrimSpace(c.ProviderAPIKeyEnv) == "" || strings.TrimSpace(c.APIBearerTokenEnv) == "" || c.ProviderAPIKeyEnv == c.APIBearerTokenEnv {
-		return errors.New("config: agent requires distinct provider_api_key_env and api_bearer_token_env")
+	if strings.TrimSpace(c.APIBearerTokenEnv) == "" || (strings.TrimSpace(c.ProviderAPIKeyEnv) != "" && c.ProviderAPIKeyEnv == c.APIBearerTokenEnv) {
+		return errors.New("config: agent requires an api_bearer_token_env distinct from any configured provider_api_key_env")
 	}
 	for _, name := range []string{c.ProviderAPIKeyEnv, c.APIBearerTokenEnv} {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
 		if !validEnvName(name) {
 			return errors.New("config: agent environment variable names are invalid")
 		}
@@ -640,6 +658,7 @@ func (c Config) Redacted() Config {
 	out.Q1.TrivyCacheDir = redactIfSet(c.Q1.TrivyCacheDir)
 	out.Q1.CosignExecutable = redactIfSet(c.Q1.CosignExecutable)
 	out.Q1.CosignPublicKeyPath = redactIfSet(c.Q1.CosignPublicKeyPath)
+	out.Q1.CosignRepository = redactIfSet(c.Q1.CosignRepository)
 	out.Q1.CertificateIdentity = redactIfSet(c.Q1.CertificateIdentity)
 	out.Q1.OIDCIssuer = redactIfSet(c.Q1.OIDCIssuer)
 	out.Q4.RuntimeImportDir = redactIfSet(c.Q4.RuntimeImportDir)
@@ -648,6 +667,23 @@ func (c Config) Redacted() Config {
 	out.Agent.ProviderAllowedDomains = nil
 	out.sourcePath = redactIfSet(c.sourcePath)
 	return out
+}
+
+func validRegistryRepository(value string) bool {
+	value = strings.TrimSpace(value)
+	if strings.Contains(value, "://") || strings.ContainsAny(value, "@*?[]\\\x00\r\n\t ") {
+		return false
+	}
+	parts := strings.Split(value, "/")
+	if len(parts) < 2 || parts[0] == "" {
+		return false
+	}
+	for _, part := range parts[1:] {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func redactIfSet(v string) string {

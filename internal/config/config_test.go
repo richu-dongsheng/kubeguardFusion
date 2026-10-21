@@ -101,6 +101,23 @@ func TestAgentRequiresExactPublicHTTPSDomainAndIndependentEnvironmentNames(t *te
 	}
 }
 
+func TestAgentAllowsRequestScopedProviderKeyWithoutProviderKeyEnvironmentName(t *testing.T) {
+	cfg := config.Default()
+	cfg.Agent.Enabled = true
+	cfg.Agent.ProviderURL = "https://api.deepseek.com"
+	cfg.Agent.ProviderModel = "deepseek-flash"
+	cfg.Agent.ProviderAllowedDomains = []string{"api.deepseek.com"}
+	cfg.Agent.ProviderAPIKeyEnv = ""
+	cfg.Agent.APIBearerTokenEnv = "KGF_AGENT_API_TOKEN"
+	if err := cfg.Agent.Validate(); err != nil {
+		t.Fatalf("request-scoped-key configuration rejected: %v", err)
+	}
+	cfg.Agent.APIBearerTokenEnv = ""
+	if err := cfg.Agent.Validate(); err == nil {
+		t.Fatal("Agent bearer token environment name must remain required")
+	}
+}
+
 // TestLoadCommittedExampleFile loads the real configs/app.example.yaml so the
 // example can never drift away from the loader.
 func TestLoadCommittedExampleFile(t *testing.T) {
@@ -120,6 +137,9 @@ func TestLoadCommittedExampleFile(t *testing.T) {
 	}
 	if got, want := cfg.Server.Port, config.Port(8080); got != want {
 		t.Errorf("example port = %d, want %d", got, want)
+	}
+	if cfg.Agent.ProviderAPIKeyEnv != "" {
+		t.Errorf("example provider API key env = %q, want empty for request-scoped keys", cfg.Agent.ProviderAPIKeyEnv)
 	}
 	// 示例里的相对路径在 Load 时已经相对**配置文件所在目录**解析为绝对路径。
 	//
@@ -334,7 +354,7 @@ func TestQ2ConfigMustBeComplete(t *testing.T) {
 }
 
 func TestQ1PathsResolveFromConfigDirectoryAndExactIdentityIsRequired(t *testing.T) {
-	path := writeConfig(t, "server:\n  host: 127.0.0.1\n  port: 8080\nq1:\n  trivy_executable: ./tools/trivy.exe\n  cosign_executable: ./tools/cosign.exe\n  cosign_public_key_path: ./keys/release.pub\n")
+	path := writeConfig(t, "server:\n  host: 127.0.0.1\n  port: 8080\nq1:\n  trivy_executable: ./tools/trivy.exe\n  cosign_executable: ./tools/cosign.exe\n  cosign_public_key_path: ./keys/release.pub\n  cosign_trusted_image_repositories:\n    - registry.example/team/app\n  cosign_repository: ghcr.io/team/signatures\n")
 	cfg, err := config.Load(path)
 	if err != nil {
 		t.Fatalf("load Q1 config: %v", err)
@@ -355,6 +375,9 @@ func TestQ1PathsResolveFromConfigDirectoryAndExactIdentityIsRequired(t *testing.
 	if strings.Contains(cfg.Redacted().Q1.CosignPublicKeyPath, "release.pub") {
 		t.Fatal("redacted config exposed the Cosign public-key path")
 	}
+	if strings.Contains(cfg.Redacted().Q1.CosignRepository, "team/signatures") {
+		t.Fatal("redacted config exposed the Cosign signature repository")
+	}
 
 	invalid := config.Default()
 	invalid.Q1.TrivyExecutable = "trivy"
@@ -367,6 +390,27 @@ func TestQ1PathsResolveFromConfigDirectoryAndExactIdentityIsRequired(t *testing.
 
 // TestLoadRelativeKubeconfigMissingIsClearAndRedacted 覆盖第 7 项要求：
 // 文件不存在时给出清晰且脱敏的错误。
+func TestCosignTrustPolicyRequiresExactImageRepositoryScope(t *testing.T) {
+	valid := config.Default()
+	valid.Q1.CertificateIdentity = "https://github.com/kyverno/kyverno/.github/workflows/release.yaml@refs/tags/v1.19.1"
+	valid.Q1.OIDCIssuer = "https://token.actions.githubusercontent.com"
+	if err := valid.Validate(); err == nil || !strings.Contains(err.Error(), "cosign_trusted_image_repositories") {
+		t.Fatalf("Validate() without trust scope = %v, want scoped-policy error", err)
+	}
+	valid.Q1.CosignTrustedImageRepositories = []string{"reg.kyverno.io/kyverno/reports-controller"}
+	valid.Q1.CosignRepository = "ghcr.io/kyverno/signatures"
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("Validate() scoped exact policy: %v", err)
+	}
+	for _, bad := range []string{"https://ghcr.io/team/image", "ghcr.io/team/*", "user:pass@ghcr.io/team/image", "ghcr.io/team/../image"} {
+		invalid := valid
+		invalid.Q1.CosignTrustedImageRepositories = []string{bad}
+		if err := invalid.Validate(); err == nil {
+			t.Errorf("Validate() accepted non-exact image scope %q", bad)
+		}
+	}
+}
+
 func TestLoadRelativeKubeconfigMissingIsClearAndRedacted(t *testing.T) {
 	root := t.TempDir()
 	configPath := filepath.Join(root, "app.yaml")

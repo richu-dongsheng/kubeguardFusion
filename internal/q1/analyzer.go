@@ -2,6 +2,7 @@ package q1
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"sort"
 	"strings"
@@ -82,6 +83,9 @@ func (a *Analyzer) Analyze(ctx context.Context, request Request) Outcome {
 		outcome.Diagnostics = appendDiagnostic(outcome.Diagnostics, code, 1)
 	} else {
 		outcome.Scanner = metadata
+		if code := DatabaseFreshnessDiagnostic(metadata, outcome.CompletedAt); code != "" {
+			outcome.Diagnostics = appendDiagnostic(outcome.Diagnostics, code, 1)
+		}
 	}
 
 	successfulScans := 0
@@ -124,6 +128,10 @@ func (a *Analyzer) Analyze(ctx context.Context, request Request) Outcome {
 				image.ScanStatus = ImageScanCompleted
 				image.Report = &report
 				successfulScans++
+				if report.VulnerabilityTargetCount == 0 {
+					image.Diagnostics = append(image.Diagnostics, DiagnosticNoVulnerabilityTargets)
+					outcome.Diagnostics = appendDiagnostic(outcome.Diagnostics, DiagnosticNoVulnerabilityTargets, 1)
+				}
 				outcome.VulnerabilityCount += len(report.Vulnerabilities)
 				for _, vuln := range report.Vulnerabilities {
 					if isUnknownSeverity(vuln.Severity) {
@@ -137,6 +145,10 @@ func (a *Analyzer) Analyze(ctx context.Context, request Request) Outcome {
 			image.Signature = SignatureResult{Status: SignatureNotConfigured, ReasonCode: DiagnosticTrustNotConfigured}
 			image.Diagnostics = append(image.Diagnostics, DiagnosticTrustNotConfigured)
 			outcome.Diagnostics = appendDiagnostic(outcome.Diagnostics, DiagnosticTrustNotConfigured, 1)
+		} else if !a.policy.AppliesTo(image.Image) {
+			image.Signature = SignatureResult{Status: SignatureNotConfigured, ReasonCode: DiagnosticTrustScopeMismatch}
+			image.Diagnostics = append(image.Diagnostics, DiagnosticTrustScopeMismatch)
+			outcome.Diagnostics = appendDiagnostic(outcome.Diagnostics, DiagnosticTrustScopeMismatch, 1)
 		} else if a.verifier == nil {
 			image.Signature = SignatureResult{Status: SignatureToolError, ReasonCode: DiagnosticCosignUnavailable}
 			image.Diagnostics = append(image.Diagnostics, DiagnosticCosignUnavailable)
@@ -183,7 +195,13 @@ func (a *Analyzer) Analyze(ctx context.Context, request Request) Outcome {
 		}
 	}
 	allTrivyComplete := len(groups) > 0 && successfulScans == len(groups)
-	outcome.CompleteCoverage = allRuntimeConfirmed && allTrivyComplete && allSignaturesCompleted && outcome.UnknownSeverityCount == 0
+	for _, image := range outcome.Images {
+		if image.Report == nil || image.Report.VulnerabilityTargetCount == 0 {
+			allTrivyComplete = false
+		}
+	}
+	databaseFresh := metadataErr == nil && DatabaseFreshnessDiagnostic(outcome.Scanner, outcome.CompletedAt) == ""
+	outcome.CompleteCoverage = allRuntimeConfirmed && allTrivyComplete && allSignaturesCompleted && outcome.UnknownSeverityCount == 0 && databaseFresh
 	switch {
 	case len(groups) > 0 && successfulScans == 0:
 		outcome.Status = ScanStatusFailed
@@ -320,6 +338,38 @@ func reportHasValidSeverities(report ImageScanReport) bool {
 		}
 	}
 	return true
+}
+
+// DatabaseFreshnessDiagnostic evaluates Trivy DB metadata against the approved
+// Q1 freshness window. It returns only a fixed diagnostic code.
+func DatabaseFreshnessDiagnostic(metadata ScannerMetadata, at time.Time) string {
+	if strings.TrimSpace(metadata.DatabaseVersion) == "" || strings.TrimSpace(metadata.DatabaseUpdatedAt) == "" || at.IsZero() {
+		return DiagnosticDatabaseMetadataMissing
+	}
+	updatedAt, err := parseDatabaseUpdatedAt(metadata.DatabaseUpdatedAt)
+	if err != nil || updatedAt.After(at) {
+		return DiagnosticDatabaseMetadataMissing
+	}
+	if at.Sub(updatedAt) > DefaultVulnerabilityFreshnessMaxAge {
+		return DiagnosticDatabaseStale
+	}
+	return ""
+}
+
+func parseDatabaseUpdatedAt(value string) (time.Time, error) {
+	value = strings.TrimSpace(value)
+	if parsed, err := time.Parse(time.RFC3339Nano, value); err == nil {
+		return parsed.UTC(), nil
+	}
+	for _, layout := range []string{
+		"2006-01-02 15:04:05.999999999 -0700 MST",
+		"2006-01-02 15:04:05 -0700 MST",
+	} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed.UTC(), nil
+		}
+	}
+	return time.Time{}, errors.New("invalid Trivy DB update time")
 }
 
 func appendDiagnostic(diagnostics []Diagnostic, code string, count int) []Diagnostic {

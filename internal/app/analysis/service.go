@@ -20,6 +20,7 @@ import (
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/platform/clock"
 	q4incident "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/incident"
 	q5risk "github.com/richu-dongsheng/kubeguard-fusion/internal/q5/risk"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage"
 )
 
 // 错误定义：HTTP 层据此映射状态码，避免把内部错误直接暴露给用户。
@@ -416,7 +417,10 @@ func (s *Service) Profile(ctx context.Context, ref domain.WorkloadRef) (ProfileS
 
 	profile, err := s.profiles.GetLatestByWorkload(ctx, ref)
 	if err != nil {
-		return ProfileSkeleton{}, fmt.Errorf("%w: %s", ErrProfileNotReady, ref.LogicalKey())
+		if errors.Is(err, storage.ErrNotFound) {
+			return ProfileSkeleton{}, fmt.Errorf("%w: %s", ErrProfileNotReady, ref.LogicalKey())
+		}
+		return ProfileSkeleton{}, fmt.Errorf("analysis: read latest workload profile: %w", err)
 	}
 	return s.attachQ2Profile(ctx, profile)
 }
@@ -428,7 +432,10 @@ func (s *Service) ProfileByRun(ctx context.Context, analysisRunID string) (Profi
 	}
 	profile, err := s.profiles.GetByAnalysisRun(ctx, analysisRunID)
 	if err != nil {
-		return ProfileSkeleton{}, fmt.Errorf("%w: %s", ErrProfileNotReady, analysisRunID)
+		if errors.Is(err, storage.ErrNotFound) {
+			return ProfileSkeleton{}, fmt.Errorf("%w: %s", ErrProfileNotReady, analysisRunID)
+		}
+		return ProfileSkeleton{}, fmt.Errorf("analysis: read profile for run: %w", err)
 	}
 	return s.attachQ2Profile(ctx, profile)
 }
@@ -565,7 +572,11 @@ func (s *Service) execute(ctx context.Context, job Job) error {
 			} else if !persisted.MetadataPersisted {
 				q1ExecutionErr = errors.New("Q1 result metadata was not persisted")
 			} else if outcome.Status == q1module.ScanStatusFailed {
-				q1ExecutionErr = errors.New("Trivy scan returned FAILED")
+				if code := q1FailureDiagnostic(outcome); code != "" {
+					q1ExecutionErr = fmt.Errorf("Q1 scan failed: %s", code)
+				} else {
+					q1ExecutionErr = errors.New("Trivy scan returned FAILED")
+				}
 			} else if outcome.Status != q1module.ScanStatusCompleted && outcome.Status != q1module.ScanStatusPartial {
 				q1ExecutionErr = errors.New("Q1 scan status is invalid")
 			} else if persisted.CompleteCoverage != outcome.CompleteCoverage {
@@ -945,7 +956,7 @@ func (s *Service) evaluateQ5(ctx context.Context, run domain.AnalysisRun, q1Resu
 	if q1Result.MetadataPersisted {
 		input.Evidence = append(input.Evidence, q1Result.Evidence)
 		input.Findings = append(input.Findings, q1Result.Findings...)
-		input.Q1 = q5risk.Q1Context{ScanStatus: q1Result.Outcome.Status, CompleteCoverage: q1Result.CompleteCoverage}
+		input.Q1 = q5risk.Q1Context{ScanStatus: q1Result.Outcome.Status, CompleteCoverage: q1Result.CompleteCoverage, Artifact: q1Result.Artifact}
 		for _, image := range q1Result.Outcome.Images {
 			input.Q1.Images = append(input.Q1.Images, q5risk.Q1Image{Digest: image.Image.Digest, RuntimeConfirmed: image.RuntimeConfirmed,
 				ScanStatus: image.ScanStatus, SignatureStatus: image.Signature.Status})
@@ -1075,6 +1086,32 @@ func safeExecutionFailure(err error) string {
 		return "Q3 result processing failed: " + q3ProcessingErr.Code
 	}
 	return sanitizeFailure(err)
+}
+
+func q1FailureDiagnostic(outcome q1module.Outcome) string {
+	allowed := map[string]struct{}{
+		q1module.DiagnosticScannerUnavailable:  {},
+		q1module.DiagnosticScanFailed:          {},
+		q1module.DiagnosticDatabaseUnavailable: {},
+		q1module.DiagnosticRegistryUnavailable: {},
+		q1module.DiagnosticScanTimeout:         {},
+		q1module.DiagnosticScanOutputTooLarge:  {},
+		q1module.DiagnosticInvalidSeverity:     {},
+		q1module.DiagnosticBasisMismatch:       {},
+		"TRIVY_IDENTITY_MISMATCH":              {},
+		"TRIVY_CANCELLED":                      {},
+	}
+	for _, image := range outcome.Images {
+		if _, ok := allowed[image.TrivyErrorCode]; ok {
+			return image.TrivyErrorCode
+		}
+	}
+	for _, diagnostic := range outcome.Diagnostics {
+		if _, ok := allowed[diagnostic.Code]; ok {
+			return diagnostic.Code
+		}
+	}
+	return ""
 }
 
 func appendQ1OutputRefs(run *domain.AnalysisRun, result Q1PersistedResult) {

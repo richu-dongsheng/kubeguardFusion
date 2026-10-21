@@ -70,12 +70,25 @@ func (m *ResultMapper) Map(run domain.AnalysisRun, outcome Outcome) (MappedResul
 	if vulnerabilityCount != outcome.VulnerabilityCount || unknownSeverityCount != outcome.UnknownSeverityCount {
 		return MappedResult{}, ErrInvalidOutcome
 	}
+	if outcome.Status == ScanStatusCompleted && !outcome.CompleteCoverage {
+		return MappedResult{}, ErrInvalidOutcome
+	}
 	if diagnosticCount(outcome.Diagnostics, DiagnosticUnknownSeverity) != unknownSeverityCount {
 		return MappedResult{}, ErrInvalidOutcome
 	}
 	if unknownSeverityCount > 0 {
 		if outcome.Status != ScanStatusPartial || outcome.CompleteCoverage {
 			return MappedResult{}, ErrInvalidOutcome
+		}
+	}
+	if outcome.CompleteCoverage {
+		if DatabaseFreshnessDiagnostic(outcome.Scanner, outcome.CompletedAt) != "" {
+			return MappedResult{}, ErrInvalidOutcome
+		}
+		for _, image := range outcome.Images {
+			if image.Report == nil || image.Report.VulnerabilityTargetCount == 0 {
+				return MappedResult{}, ErrInvalidOutcome
+			}
 		}
 	}
 	evidenceID, err := m.ids.NewID(domain.PrefixEvidence)
@@ -107,7 +120,8 @@ func (m *ResultMapper) Map(run domain.AnalysisRun, outcome Outcome) (MappedResul
 			"coverage_complete": outcome.CompleteCoverage, "analysis_basis": safeBasis(*run.InputBasis),
 			"image_count": len(outcome.Images), "image_digests": imageDigests(outcome.Images), "unresolved_count": outcome.UnresolvedCount,
 			"vulnerability_count": outcome.VulnerabilityCount, "unknown_severity_count": outcome.UnknownSeverityCount,
-			"diagnostics": safeDiagnostics(outcome.Diagnostics), "image_summaries": safeImageSummaries(outcome.Images),
+			"vulnerability_target_count": vulnerabilityTargetCount(outcome.Images),
+			"diagnostics":                safeDiagnostics(outcome.Diagnostics), "image_summaries": safeImageSummaries(outcome.Images),
 			"artifact_sha256": hex.EncodeToString(digest[:]),
 		},
 	}
@@ -189,14 +203,16 @@ func safeImageSummaries(images []ImageAssessment) []ImageSummary {
 
 func safeArtifact(outcome Outcome, basis domain.AnalysisBasis) any {
 	type safeImage struct {
-		Image            domain.ImageRef   `json:"image"`
-		RuntimeConfirmed bool              `json:"runtime_confirmed"`
-		ScanStatus       string            `json:"scan_status"`
-		ErrorCode        string            `json:"error_code,omitempty"`
-		Occurrences      []ImageOccurrence `json:"occurrences"`
-		Signature        SignatureResult   `json:"signature"`
-		Vulnerabilities  []Vulnerability   `json:"vulnerabilities"`
-		Diagnostics      []string          `json:"diagnostics,omitempty"`
+		Image                    domain.ImageRef   `json:"image"`
+		RuntimeConfirmed         bool              `json:"runtime_confirmed"`
+		ScanStatus               string            `json:"scan_status"`
+		ErrorCode                string            `json:"error_code,omitempty"`
+		Occurrences              []ImageOccurrence `json:"occurrences"`
+		Signature                SignatureResult   `json:"signature"`
+		ResultCount              int               `json:"result_count"`
+		VulnerabilityTargetCount int               `json:"vulnerability_target_count"`
+		Vulnerabilities          []Vulnerability   `json:"vulnerabilities"`
+		Diagnostics              []string          `json:"diagnostics,omitempty"`
 	}
 	images := make([]safeImage, 0, len(outcome.Images))
 	for _, image := range outcome.Images {
@@ -204,6 +220,8 @@ func safeArtifact(outcome Outcome, basis domain.AnalysisBasis) any {
 			ErrorCode: safeDiagnostic(image.TrivyErrorCode), Occurrences: append([]ImageOccurrence{}, image.Occurrences...),
 			Signature: safeSignature(image.Signature), Diagnostics: safeStringCodes(image.Diagnostics), Vulnerabilities: []Vulnerability{}}
 		if image.Report != nil {
+			item.ResultCount = image.Report.ResultCount
+			item.VulnerabilityTargetCount = image.Report.VulnerabilityTargetCount
 			for _, vulnerability := range image.Report.Vulnerabilities {
 				item.Vulnerabilities = append(item.Vulnerabilities, Vulnerability{
 					ID: bounded(vulnerability.ID, 128), Severity: bounded(vulnerability.Severity, 32),
@@ -215,17 +233,30 @@ func safeArtifact(outcome Outcome, basis domain.AnalysisBasis) any {
 		images = append(images, item)
 	}
 	return struct {
-		SchemaVersion     string         `json:"schema_version"`
-		ScannerVersion    string         `json:"scanner_version"`
-		DatabaseVersion   string         `json:"database_version,omitempty"`
-		DatabaseUpdatedAt string         `json:"database_updated_at,omitempty"`
-		ScanStatus        string         `json:"scan_status"`
-		CompleteCoverage  bool           `json:"complete_coverage"`
-		AnalysisBasis     map[string]any `json:"analysis_basis"`
-		Images            []safeImage    `json:"images"`
-		Diagnostics       []Diagnostic   `json:"diagnostics"`
+		SchemaVersion                  string         `json:"schema_version"`
+		ScannerVersion                 string         `json:"scanner_version"`
+		DatabaseVersion                string         `json:"database_version,omitempty"`
+		DatabaseUpdatedAt              string         `json:"database_updated_at,omitempty"`
+		DatabaseFreshnessMaxAgeSeconds int64          `json:"database_freshness_max_age_seconds"`
+		VulnerabilityTargetCount       int            `json:"vulnerability_target_count"`
+		ScanStatus                     string         `json:"scan_status"`
+		CompleteCoverage               bool           `json:"complete_coverage"`
+		AnalysisBasis                  map[string]any `json:"analysis_basis"`
+		Images                         []safeImage    `json:"images"`
+		Diagnostics                    []Diagnostic   `json:"diagnostics"`
 	}{"1.0", outcome.Scanner.Version, outcome.Scanner.DatabaseVersion, outcome.Scanner.DatabaseUpdatedAt,
+		int64(DefaultVulnerabilityFreshnessMaxAge.Seconds()), vulnerabilityTargetCount(outcome.Images),
 		outcome.Status, outcome.CompleteCoverage, safeBasis(basis), images, safeDiagnostics(outcome.Diagnostics)}
+}
+
+func vulnerabilityTargetCount(images []ImageAssessment) int {
+	total := 0
+	for _, image := range images {
+		if image.Report != nil {
+			total += image.Report.VulnerabilityTargetCount
+		}
+	}
+	return total
 }
 
 func safeBasis(b domain.AnalysisBasis) map[string]any {
@@ -253,7 +284,9 @@ func safeDiagnostic(value string) string {
 	case DiagnosticIdentityUnresolved, DiagnosticDeclaredDigestOnly, DiagnosticRepositoryUnknown, DiagnosticNoRunningImages,
 		DiagnosticScannerUnavailable, DiagnosticScanFailed, DiagnosticDatabaseUnavailable, DiagnosticRegistryUnavailable,
 		DiagnosticScanTimeout, DiagnosticScanOutputTooLarge, DiagnosticTrustNotConfigured, DiagnosticSignatureFailed,
+		DiagnosticTrustScopeMismatch,
 		DiagnosticCosignUnavailable, DiagnosticCosignToolError, DiagnosticInvalidSeverity, DiagnosticUnknownSeverity, DiagnosticBasisMismatch,
+		DiagnosticNoVulnerabilityTargets, DiagnosticDatabaseMetadataMissing, DiagnosticDatabaseStale,
 		"TRIVY_IDENTITY_MISMATCH", "TRIVY_CANCELLED", "COSIGN_TIMEOUT", "COSIGN_CANCELLED":
 		return value
 	default:

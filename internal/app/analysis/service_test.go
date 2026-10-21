@@ -165,8 +165,10 @@ func (m *memoryContexts) GetLatestByWorkload(_ context.Context, ref domain.Workl
 
 // memoryProfiles 是 Profile Skeleton 的内存实现。
 type memoryProfiles struct {
-	mu   sync.Mutex
-	byID map[string]analysis.ProfileSkeleton
+	mu          sync.Mutex
+	byID        map[string]analysis.ProfileSkeleton
+	getByRunErr error
+	latestErr   error
 }
 
 type fakeQ4Incidents struct {
@@ -217,6 +219,9 @@ func (m *memoryProfiles) Save(_ context.Context, runID string, profile analysis.
 func (m *memoryProfiles) GetByAnalysisRun(_ context.Context, runID string) (analysis.ProfileSkeleton, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.getByRunErr != nil {
+		return analysis.ProfileSkeleton{}, m.getByRunErr
+	}
 	profile, ok := m.byID[runID]
 	if !ok {
 		return analysis.ProfileSkeleton{}, storage.ErrNotFound
@@ -227,6 +232,9 @@ func (m *memoryProfiles) GetByAnalysisRun(_ context.Context, runID string) (anal
 func (m *memoryProfiles) GetLatestByWorkload(_ context.Context, ref domain.WorkloadRef) (analysis.ProfileSkeleton, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.latestErr != nil {
+		return analysis.ProfileSkeleton{}, m.latestErr
+	}
 	var latest analysis.ProfileSkeleton
 	found := false
 	for _, profile := range m.byID {
@@ -1229,6 +1237,34 @@ func TestProfileNotReadyBeforeAnyAnalysis(t *testing.T) {
 
 	if _, err := h.service.Profile(context.Background(), testRef()); !errors.Is(err, analysis.ErrProfileNotReady) {
 		t.Fatalf("error = %v, want ErrProfileNotReady (不得伪造空结论)", err)
+	}
+}
+
+func TestProfileStorageFailureIsNotReportedAsNotReady(t *testing.T) {
+	h := newHarness(t, 1, 8)
+	readErr := errors.New("profile database read failed")
+	h.profiles.latestErr = readErr
+
+	_, err := h.service.Profile(context.Background(), testRef())
+	if errors.Is(err, analysis.ErrProfileNotReady) {
+		t.Fatalf("storage failure was misclassified as profile not ready: %v", err)
+	}
+	if !errors.Is(err, readErr) {
+		t.Fatalf("error = %v, want wrapped storage error", err)
+	}
+}
+
+func TestProfileByRunStorageFailureIsNotReportedAsNotReady(t *testing.T) {
+	h := newHarness(t, 1, 8)
+	readErr := errors.New("profile database read failed")
+	h.profiles.getByRunErr = readErr
+
+	_, err := h.service.ProfileByRun(context.Background(), "run-existing")
+	if errors.Is(err, analysis.ErrProfileNotReady) {
+		t.Fatalf("storage failure was misclassified as profile not ready: %v", err)
+	}
+	if !errors.Is(err, readErr) {
+		t.Fatalf("error = %v, want wrapped storage error", err)
 	}
 }
 

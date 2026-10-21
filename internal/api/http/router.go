@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 
@@ -63,6 +64,10 @@ type Options struct {
 
 type AgentAPI interface {
 	Analyze(context.Context, string, agent.Task) (agent.Record, error)
+}
+
+type AgentAPIWithProviderAPIKey interface {
+	AnalyzeWithProviderAPIKey(context.Context, string, agent.Task, string) (agent.Record, error)
 }
 
 // Handlers 持有 HTTP 层依赖。
@@ -301,9 +306,10 @@ func (h *Handlers) handleAgent(w http.ResponseWriter, r *http.Request, runID str
 		return
 	}
 	var request struct {
-		Task agent.Task `json:"task"`
+		Task           agent.Task `json:"task"`
+		ProviderAPIKey string     `json:"provider_api_key,omitempty"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	r.Body = http.MaxBytesReader(w, r.Body, 64*1024)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	decodeErr := decoder.Decode(&request)
@@ -312,7 +318,30 @@ func (h *Handlers) handleAgent(w http.ResponseWriter, r *http.Request, runID str
 		writeError(w, http.StatusBadRequest, "invalid Agent task")
 		return
 	}
-	record, err := h.agent.Analyze(r.Context(), runID, request.Task)
+	var record agent.Record
+	var err error
+	if request.ProviderAPIKey != "" {
+		if strings.TrimSpace(request.ProviderAPIKey) == "" || len(request.ProviderAPIKey) > 8192 || strings.ContainsAny(request.ProviderAPIKey, "\r\n\x00") {
+			writeError(w, http.StatusBadRequest, "invalid Provider API key")
+			return
+		}
+		if r.TLS == nil && !(isLoopbackRemoteAddr(r.RemoteAddr) && isLocalRequestHost(r.Host)) {
+			writeError(w, http.StatusForbidden, "Provider API keys require HTTPS or a localhost connection")
+			return
+		}
+		if len(request.ProviderAPIKey) == len(h.agentBearerToken) && subtle.ConstantTimeCompare([]byte(request.ProviderAPIKey), []byte(h.agentBearerToken)) == 1 {
+			writeError(w, http.StatusBadRequest, "Agent and Provider credentials must be different")
+			return
+		}
+		byok, ok := h.agent.(AgentAPIWithProviderAPIKey)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "request-scoped Provider credentials are unavailable")
+			return
+		}
+		record, err = byok.AnalyzeWithProviderAPIKey(r.Context(), runID, request.Task, request.ProviderAPIKey)
+	} else {
+		record, err = h.agent.Analyze(r.Context(), runID, request.Task)
+	}
 	if err != nil {
 		if record.RequestID != "" {
 			writeJSON(w, http.StatusUnprocessableEntity, record)
@@ -335,6 +364,28 @@ func (h *Handlers) handleAgent(w http.ResponseWriter, r *http.Request, runID str
 		return
 	}
 	writeJSON(w, http.StatusOK, record)
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
+func isLocalRequestHost(hostport string) bool {
+	host := hostport
+	if parsed, _, err := net.SplitHostPort(hostport); err == nil {
+		host = parsed
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // writeServiceError 把应用层错误映射为 HTTP 状态码与安全错误消息。

@@ -51,7 +51,7 @@ func New(config Config) (*Adapter, error) {
 	if err != nil || endpoint.Scheme != "https" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" ||
 		endpoint.Hostname() == "" || (endpoint.Port() != "" && endpoint.Port() != "443") || net.ParseIP(endpoint.Hostname()) != nil ||
 		!validDNSName(normalizeHost(endpoint.Hostname())) || strings.TrimSpace(config.Model) == "" || len(config.Model) > 128 || strings.ContainsAny(config.Model, "\r\n\x00") ||
-		strings.TrimSpace(config.APIKey) == "" || len(config.APIKey) > 8192 || strings.ContainsAny(config.APIKey, "\r\n") || config.Timeout <= 0 {
+		len(config.APIKey) > 8192 || strings.ContainsAny(config.APIKey, "\r\n\x00") || config.Timeout <= 0 {
 		return nil, errors.New("agent provider: configuration is invalid")
 	}
 	host := normalizeHost(endpoint.Hostname())
@@ -100,14 +100,34 @@ func (a *Adapter) Name() string {
 	if a == nil || a.endpoint == nil {
 		return "openai-compatible"
 	}
+	if a.SupportsRequestScopedAPIKey() {
+		return "deepseek"
+	}
 	sum := sha256.Sum256([]byte(a.endpoint.String()))
 	return "openai-compatible:" + hex.EncodeToString(sum[:8])
 }
 func (a *Adapter) Model() string { return a.model }
 
+func (a *Adapter) SupportsRequestScopedAPIKey() bool {
+	return a != nil && a.endpoint != nil && normalizeHost(a.endpoint.Hostname()) == "api.deepseek.com"
+}
+
 func (a *Adapter) Complete(ctx context.Context, request agent.ProviderRequest) (agent.ProviderResponse, error) {
-	if a == nil || a.client == nil || a.endpoint == nil || a.apiKey == "" {
+	if a == nil || a.client == nil || a.endpoint == nil {
 		return agent.ProviderResponse{}, errProvider
+	}
+	key := request.ProviderAPIKey
+	if strings.TrimSpace(key) != "" && !a.SupportsRequestScopedAPIKey() {
+		return agent.ProviderResponse{}, errProvider
+	}
+	if strings.TrimSpace(key) == "" {
+		key = a.apiKey
+	}
+	if strings.TrimSpace(key) == "" {
+		return agent.ProviderResponse{}, agent.ErrProviderCredentialsMissing
+	}
+	if len(key) > 8192 || strings.ContainsAny(key, "\r\n\x00") {
+		return agent.ProviderResponse{}, agent.ErrProviderCredentialsMissing
 	}
 	request.Model = a.model
 	body, err := json.Marshal(request)
@@ -116,9 +136,12 @@ func (a *Adapter) Complete(ctx context.Context, request agent.ProviderRequest) (
 	}
 	var response agent.ProviderResponse
 	for attempt := 0; attempt < 2; attempt++ {
-		response, err = a.completeOnce(ctx, body)
+		response, err = a.completeOnce(ctx, body, key)
 		if err == nil {
 			return response, nil
+		}
+		if errors.Is(err, agent.ErrProviderAuthentication) || errors.Is(err, agent.ErrProviderCredentialsMissing) || errors.Is(err, agent.ErrProviderCredentialLeak) {
+			return agent.ProviderResponse{}, err
 		}
 		if ctx.Err() != nil || attempt == 1 {
 			break
@@ -134,19 +157,22 @@ func (a *Adapter) Complete(ctx context.Context, request agent.ProviderRequest) (
 	return agent.ProviderResponse{}, errProvider
 }
 
-func (a *Adapter) completeOnce(ctx context.Context, body []byte) (agent.ProviderResponse, error) {
+func (a *Adapter) completeOnce(ctx context.Context, body []byte, key string) (agent.ProviderResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.endpoint.String(), bytes.NewReader(body))
 	if err != nil {
 		return agent.ProviderResponse{}, errProvider
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+a.apiKey)
+	req.Header.Set("Authorization", "Bearer "+key)
 	resp, err := a.client.Do(req)
 	if err != nil {
 		return agent.ProviderResponse{}, errProvider
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return agent.ProviderResponse{}, agent.ErrProviderAuthentication
+	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		return agent.ProviderResponse{}, errProvider
 	}
@@ -180,12 +206,33 @@ func (a *Adapter) completeOnce(ctx context.Context, body []byte) (agent.Provider
 		usage.InputTokens = *envelope.Usage.PromptTokens
 		usage.OutputTokens = *envelope.Usage.CompletionTokens
 	}
-	return agent.ProviderResponse{
+	parsed := agent.ProviderResponse{
 		Message:        choice.Message,
 		FinishReason:   choice.FinishReason,
 		Usage:          usage,
 		UsageAvailable: usageAvailable,
-	}, nil
+	}
+	if providerResponseContainsKey(parsed, key) {
+		return agent.ProviderResponse{}, agent.ErrProviderCredentialLeak
+	}
+	return parsed, nil
+}
+
+func providerResponseContainsKey(response agent.ProviderResponse, key string) bool {
+	if key == "" {
+		return false
+	}
+	contains := func(value string) bool { return strings.Contains(value, key) }
+	message := response.Message
+	if contains(message.Content) || contains(message.ReasoningContent) || contains(message.Name) || contains(message.ToolCallID) {
+		return true
+	}
+	for _, call := range message.ToolCalls {
+		if contains(call.ID) || contains(call.Function.Name) || contains(call.Function.Arguments) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeHost(value string) string {

@@ -11,12 +11,19 @@ import (
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
 )
 
-const PolicyVersion = "readonly-agent-v2"
+const PolicyVersion = "readonly-agent-v4"
 
-// PolicyVersionSupported permits audit reads from the previous in-development
-// policy while ensuring new executions use the current validator version.
+const (
+	AIAdvisoryStatusUnverified = "UNVERIFIED"
+	AIAdvisoryStatusIncomplete = "INCOMPLETE"
+	AIAdvisoryLanguageZhCN     = "zh-CN"
+	MaxAIAdvisoryBytes         = 256 * 1024
+)
+
+// PolicyVersionSupported permits audit reads from previous policies while
+// ensuring new executions use the current Agent result contract.
 func PolicyVersionSupported(version string) bool {
-	return version == PolicyVersion || version == "readonly-agent-v1"
+	return version == PolicyVersion || version == "readonly-agent-v3" || version == "readonly-agent-v2" || version == "readonly-agent-v1"
 }
 
 type Task string
@@ -65,6 +72,15 @@ type Result struct {
 	Claims          []Claim          `json:"claims"`
 	Recommendations []Recommendation `json:"recommendations"`
 	Caveats         []Caveat         `json:"caveats"`
+	AIAdvisory      *AIAdvisory      `json:"ai_advisory,omitempty"`
+}
+
+// AIAdvisory is untrusted model-authored prose. The fixed status and language
+// are assigned by the backend; only Text comes from the provider.
+type AIAdvisory struct {
+	Status   string `json:"status"`
+	Language string `json:"language"`
+	Text     string `json:"text"`
 }
 
 type ToolCallSummary struct {
@@ -197,6 +213,9 @@ type ProviderRequest struct {
 	ToolChoice     string            `json:"tool_choice,omitempty"`
 	MaxTokens      int               `json:"max_tokens"`
 	ResponseFormat map[string]string `json:"response_format,omitempty"`
+	// ProviderAPIKey is a request-scoped BYOK credential. It is never serialized
+	// into the provider request body, messages, or persisted agent records.
+	ProviderAPIKey string `json:"-"`
 }
 
 type ProviderResponse struct {

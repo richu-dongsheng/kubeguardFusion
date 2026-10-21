@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -207,16 +208,34 @@ func safeEnvironment(source []string) []string {
 		"PATH": true, "SYSTEMROOT": true, "WINDIR": true, "USERPROFILE": true,
 		"HOMEDRIVE": true, "HOMEPATH": true, "HOME": true, "APPDATA": true,
 		"LOCALAPPDATA": true, "TEMP": true, "TMP": true,
+		"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,
 	}
 	if runtime.GOOS != "windows" {
 		allowed["TMPDIR"] = true
 	}
-	out := make([]string, 0, len(allowed))
+	selected := make(map[string]string, len(allowed))
 	for _, pair := range source {
 		key, _, ok := strings.Cut(pair, "=")
-		if ok && allowed[strings.ToUpper(key)] {
-			out = append(out, pair)
+		canonical := strings.ToUpper(key)
+		if !ok || !allowed[canonical] {
+			continue
 		}
+		previous, exists := selected[canonical]
+		previousKey, _, _ := strings.Cut(previous, "=")
+		// Windows environment names are case-insensitive. Collapse aliases on
+		// every platform and prefer the canonical spelling if both are present.
+		if !exists || (key == canonical && previousKey != canonical) {
+			selected[canonical] = pair
+		}
+	}
+	keys := make([]string, 0, len(selected))
+	for key := range selected {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, selected[key])
 	}
 	return out
 }
@@ -292,11 +311,15 @@ func decodeReport(data []byte) (q1.ImageScanReport, error) {
 	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
 		return q1.ImageScanReport{}, fmt.Errorf("trivy: trailing JSON data")
 	}
-	report := q1.ImageScanReport{SchemaVersion: source.SchemaVersion, ArtifactName: source.ArtifactName, ArtifactType: source.ArtifactType}
+	report := q1.ImageScanReport{SchemaVersion: source.SchemaVersion, ArtifactName: source.ArtifactName, ArtifactType: source.ArtifactType,
+		ResultCount: len(source.Results)}
 	if source.Metadata != nil {
 		report.RepoDigests = append(report.RepoDigests, source.Metadata.RepoDigests...)
 	}
 	for _, result := range source.Results {
+		if strings.TrimSpace(result.Target) != "" && strings.TrimSpace(result.Type) != "" && isVulnerabilityResultClass(result.Class) {
+			report.VulnerabilityTargetCount++
+		}
 		for _, vuln := range result.Vulnerabilities {
 			if strings.TrimSpace(vuln.VulnerabilityID) == "" || strings.TrimSpace(vuln.PkgName) == "" {
 				return q1.ImageScanReport{}, fmt.Errorf("trivy: incomplete vulnerability entry")
@@ -336,6 +359,9 @@ type trivyReport struct {
 		RepoDigests []string `json:"RepoDigests"`
 	} `json:"Metadata"`
 	Results []struct {
+		Target          string `json:"Target"`
+		Class           string `json:"Class"`
+		Type            string `json:"Type"`
 		Vulnerabilities []struct {
 			VulnerabilityID  string `json:"VulnerabilityID"`
 			PkgName          string `json:"PkgName"`
@@ -346,6 +372,15 @@ type trivyReport struct {
 			PrimaryURL       string `json:"PrimaryURL"`
 		} `json:"Vulnerabilities"`
 	} `json:"Results"`
+}
+
+func isVulnerabilityResultClass(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "os-pkgs", "lang-pkgs":
+		return true
+	default:
+		return false
+	}
 }
 
 // ResolveExecutable converts a configured executable name to its absolute path

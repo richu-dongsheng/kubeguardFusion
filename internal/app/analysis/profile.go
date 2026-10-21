@@ -177,7 +177,7 @@ func NewNotAnalyzedStages() []StageAnalysis {
 
 // NotAnalyzedStageList 返回尚未分析的阶段代号列表。
 func NotAnalyzedStageList(stages []StageAnalysis) []string {
-	var out []string
+	out := make([]string, 0, len(stages))
 	for i := range stages {
 		if stages[i].State == StageAnalysisNotAnalyzed {
 			out = append(out, stages[i].Stage)

@@ -18,7 +18,7 @@ func main() {
 		args = args[2:]
 	}
 	if len(args) == 1 && args[0] == "--version" {
-		fmt.Print("Version: 0.75.0\nVulnerability DB:\n  Version: 2\n  UpdatedAt: 2026-10-01T00:00:00Z\n")
+		fmt.Printf("Version: 0.75.0\nVulnerability DB:\n  Version: 2\n  UpdatedAt: %s\n", time.Now().UTC().Format(time.RFC3339Nano))
 		return
 	}
 	target := ""
@@ -26,6 +26,16 @@ func main() {
 		target = args[len(args)-1]
 	}
 	switch {
+	case strings.Contains(target, "/envprobe@"):
+		if os.Getenv("HTTP_PROXY") != "http://http-proxy.example:8080" ||
+			os.Getenv("HTTPS_PROXY") != "http://proxy-user:proxy-password@proxy.example:8443" ||
+			os.Getenv("NO_PROXY") != ".cluster.local,localhost" ||
+			os.Getenv("KGF_AGENT_API_TOKEN") != "" || os.Getenv("KGF_AGENT_PROVIDER_API_KEY") != "" ||
+			os.Getenv("KUBECONFIG") != "" {
+			fmt.Fprintln(os.Stderr, "environment policy check failed")
+			os.Exit(9)
+		}
+		writeReport(target)
 	case strings.Contains(target, "/sleep@"):
 		time.Sleep(5 * time.Second)
 	case strings.Contains(target, "/stdoutlarge@"):
@@ -34,6 +44,8 @@ func main() {
 		_, _ = os.Stderr.Write(make([]byte, 2048))
 	case strings.Contains(target, "/invalid@"):
 		fmt.Print("{")
+	case strings.Contains(target, "/notarget@"):
+		writeReportWithResults(target, []any{map[string]any{"Target": "config", "Class": "config", "Type": "kubernetes", "Misconfigurations": []any{}}})
 	case strings.Contains(target, "/exit@"):
 		fmt.Fprintln(os.Stderr, "registry denied")
 		os.Exit(1)
@@ -53,12 +65,16 @@ func writeReport(target string) {
 			severity = "SEVERE"
 		}
 		results = append(results, map[string]any{
-			"Target": "test", "Type": "alpine", "Vulnerabilities": []any{map[string]any{
+			"Target": "test", "Class": "os-pkgs", "Type": "alpine", "Vulnerabilities": []any{map[string]any{
 				"VulnerabilityID": "CVE-2026-1234", "PkgName": "demo", "InstalledVersion": "1.0",
 				"FixedVersion": "1.1", "Severity": severity, "Title": "fixture vulnerability",
 			}},
 		})
 	}
+	writeReportWithResults(target, results)
+}
+
+func writeReportWithResults(target string, results []any) {
 	report := map[string]any{
 		"SchemaVersion": 2,
 		"ArtifactName":  target,

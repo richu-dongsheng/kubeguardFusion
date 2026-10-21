@@ -2,6 +2,7 @@ package http_test
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -44,14 +45,22 @@ type fakeAPI struct {
 }
 
 type fakeAgentAPI struct {
-	runID  string
-	task   agent.Task
-	record agent.Record
-	err    error
+	runID          string
+	task           agent.Task
+	providerAPIKey string
+	byokCalls      int
+	record         agent.Record
+	err            error
 }
 
 func (f *fakeAgentAPI) Analyze(_ context.Context, runID string, task agent.Task) (agent.Record, error) {
 	f.runID, f.task = runID, task
+	return f.record, f.err
+}
+
+func (f *fakeAgentAPI) AnalyzeWithProviderAPIKey(_ context.Context, runID string, task agent.Task, key string) (agent.Record, error) {
+	f.runID, f.task, f.providerAPIKey = runID, task, key
+	f.byokCalls++
 	return f.record, f.err
 }
 
@@ -648,8 +657,13 @@ func TestServiceErrorsMapToSafeHTTPStatus(t *testing.T) {
 			if recorder.Code != tc.wantStatus {
 				t.Fatalf("status = %d, want %d (body=%s)", recorder.Code, tc.wantStatus, recorder.Body.String())
 			}
+			profileRecorder := doRequest(t, newServer(api), http.MethodGet,
+				"/api/v1/workloads/demo-cluster/payment/Deployment/payment-api/profile", "")
+			if profileRecorder.Code != tc.wantStatus {
+				t.Fatalf("profile status = %d, want %d (body=%s)", profileRecorder.Code, tc.wantStatus, profileRecorder.Body.String())
+			}
 
-			body := recorder.Body.String()
+			body := recorder.Body.String() + profileRecorder.Body.String()
 			// 绝不能回显原始内部错误。
 			for _, leaked := range []string{"sqlite", "C:\\secret", "database is locked", "analysis:"} {
 				if strings.Contains(body, leaked) {
@@ -691,7 +705,7 @@ func TestProfileEndpointWithAnalysisRunQuery(t *testing.T) {
 }
 
 func TestAgentEndpointRequiresIndependentBearerAndBindsRunFromPath(t *testing.T) {
-	fake := &fakeAgentAPI{record: agent.Record{RequestID: "agent_test", AnalysisRunID: "run_test", Status: "SUCCEEDED", AIGenerated: true, NonAuthoritative: true}}
+	fake := &fakeAgentAPI{record: agent.Record{RequestID: "agent_test", AnalysisRunID: "run_test", Status: "SUCCEEDED", AIGenerated: true, NonAuthoritative: true, Result: &agent.Result{SchemaVersion: "1.0", Summary: "可信摘要", AIAdvisory: &agent.AIAdvisory{Status: "UNVERIFIED", Language: "zh-CN", Text: "AI 自由说明"}}}}
 	handler := httpapi.New(httpapi.Options{API: &fakeAPI{}, Agent: fake, AgentBearerToken: "independent-test-token"}).Routes()
 	call := func(auth, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/analyses/run_test/agent", strings.NewReader(body))
@@ -717,6 +731,77 @@ func TestAgentEndpointRequiresIndependentBearerAndBindsRunFromPath(t *testing.T)
 	}
 	if strings.Contains(got.Body.String(), "independent-test-token") {
 		t.Fatal("API bearer token leaked in response")
+	}
+	if !strings.Contains(got.Body.String(), `"ai_advisory":{"status":"UNVERIFIED","language":"zh-CN","text":"AI 自由说明"}`) {
+		t.Fatalf("additive AI advisory field was omitted from API response: %s", got.Body)
+	}
+}
+
+func TestAgentBYOKRequiresAgentBearerAndTLSOrLoopback(t *testing.T) {
+	const bearer = "agent-bearer-token-0123456789-abcdef"
+	const providerKey = "deepseek-provider-key-secret"
+	fake := &fakeAgentAPI{record: agent.Record{RequestID: "agent_byok", AnalysisRunID: "run_test", Status: "SUCCEEDED", AIGenerated: true, NonAuthoritative: true}}
+	handler := httpapi.New(httpapi.Options{Agent: fake, AgentBearerToken: bearer}).Routes()
+	call := func(auth, remote string, secure bool, key string, forwarded, host string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"task": "EXPLAIN_POSTURE", "provider_api_key": key})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/analyses/run_test/agent", strings.NewReader(string(body)))
+		req.RemoteAddr = remote
+		req.Host = host
+		if secure {
+			req.TLS = &tls.ConnectionState{}
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		if forwarded != "" {
+			req.Header.Set("X-Forwarded-Proto", forwarded)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		return response
+	}
+	if got := call("", "127.0.0.1:5100", false, providerKey, "", "localhost:8080"); got.Code != http.StatusUnauthorized || fake.byokCalls != 0 {
+		t.Fatalf("Provider key bypassed Agent authentication: status=%d body=%s", got.Code, got.Body)
+	}
+	if got := call("Bearer "+bearer, "203.0.113.20:5100", false, providerKey, "https", "api.example.com"); got.Code != http.StatusForbidden || fake.byokCalls != 0 {
+		t.Fatalf("forwarded proto bypassed HTTPS requirement: status=%d body=%s", got.Code, got.Body)
+	}
+	if got := call("Bearer "+bearer, "127.0.0.1:5100", false, providerKey, "", "localhost:8080"); got.Code != http.StatusOK || fake.byokCalls != 1 || fake.providerAPIKey != providerKey {
+		t.Fatalf("loopback BYOK request failed: status=%d body=%s calls=%d", got.Code, got.Body, fake.byokCalls)
+	}
+	if got := call("Bearer "+bearer, "127.0.0.1:5100", false, providerKey, "", "api.example.com"); got.Code != http.StatusForbidden || fake.byokCalls != 1 {
+		t.Fatalf("loopback connection with a public Host was accepted: status=%d body=%s calls=%d", got.Code, got.Body, fake.byokCalls)
+	}
+	if got := call("Bearer "+bearer, "203.0.113.20:5100", true, providerKey, "", "api.example.com"); got.Code != http.StatusOK || fake.byokCalls != 2 {
+		t.Fatalf("TLS BYOK request failed: status=%d body=%s calls=%d", got.Code, got.Body, fake.byokCalls)
+	}
+	if got := call("Bearer "+bearer, "127.0.0.1:5100", false, bearer, "", "localhost:8080"); got.Code != http.StatusBadRequest || fake.byokCalls != 2 {
+		t.Fatalf("shared Agent/Provider credential was accepted: status=%d body=%s", got.Code, got.Body)
+	}
+	for _, key := range []string{providerKey, bearer} {
+		if strings.Contains(fake.record.RequestID, key) {
+			t.Fatal("test record unexpectedly includes credentials")
+		}
+	}
+	response := call("Bearer "+bearer, "127.0.0.1:5100", false, providerKey, "", "localhost:8080")
+	if strings.Contains(response.Body.String(), providerKey) || strings.Contains(response.Body.String(), bearer) {
+		t.Fatalf("Agent response leaked credentials: %s", response.Body)
+	}
+}
+
+func TestAgentBYOKProviderAuthenticationFailureReturnsSafeAuditCode(t *testing.T) {
+	const bearer = "agent-bearer-token-0123456789-abcdef"
+	const providerKey = "deepseek-invalid-key"
+	fake := &fakeAgentAPI{record: agent.Record{RequestID: "agent_failed_auth", AnalysisRunID: "run_test", Status: "FAILED", ErrorCode: "PROVIDER_AUTHENTICATION_FAILED"}, err: errors.New("provider rejected secret response body")}
+	handler := httpapi.New(httpapi.Options{Agent: fake, AgentBearerToken: bearer}).Routes()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/analyses/run_test/agent", strings.NewReader(`{"task":"EXPLAIN_POSTURE","provider_api_key":"deepseek-invalid-key"}`))
+	req.RemoteAddr = "127.0.0.1:5100"
+	req.Host = "localhost:8080"
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), "PROVIDER_AUTHENTICATION_FAILED") || strings.Contains(response.Body.String(), providerKey) || strings.Contains(response.Body.String(), "provider rejected") {
+		t.Fatalf("Provider auth failure was not safely represented: status=%d body=%s", response.Code, response.Body)
 	}
 }
 

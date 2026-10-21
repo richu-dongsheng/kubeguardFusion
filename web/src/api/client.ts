@@ -10,6 +10,7 @@
 import type {
   AnalysisRunResponse,
   AnalysisRunStatus,
+  AgentRunResponse,
   CreateAnalysisResponse,
   HealthResponse,
   ProfileSkeleton,
@@ -34,10 +35,11 @@ export class ApiError extends Error {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response
   try {
-    response = await fetch(`${API_BASE}${path}`, {
-      headers: { 'Content-Type': 'application/json' },
-      ...init,
-    })
+    const headers = new Headers(init?.headers)
+    if (!headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json')
+    }
+    response = await fetch(`${API_BASE}${path}`, { ...init, headers })
   } catch {
     // 网络层失败：不暴露底层细节。
     throw new ApiError(0, '无法连接到后端服务')
@@ -58,6 +60,44 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return (await response.json()) as T
+}
+
+/** Run EXPLAIN_POSTURE with in-memory Agent and Provider credentials. */
+export async function analyzePostureWithAgent(runId: string, token: string, providerAPIKey: string): Promise<AgentRunResponse> {
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE}/analyses/${encodeURIComponent(runId)}/agent`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ task: 'EXPLAIN_POSTURE', provider_api_key: providerAPIKey }),
+    })
+  } catch {
+    throw new ApiError(0, '无法连接到后端服务')
+  }
+
+  let body: unknown
+  try {
+    body = await response.json()
+  } catch {
+    throw new ApiError(response.status, `请求失败（HTTP ${response.status}）`)
+  }
+  if (isAgentRunResponse(body) && (response.ok || response.status === 422)) {
+    return body
+  }
+  const message =
+    typeof body === 'object' && body !== null && 'error' in body && typeof body.error === 'string'
+      ? body.error
+      : `请求失败（HTTP ${response.status}）`
+  throw new ApiError(response.status, message)
+}
+
+function isAgentRunResponse(value: unknown): value is AgentRunResponse {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Partial<AgentRunResponse>
+  return typeof record.request_id === 'string' && (record.status === 'SUCCEEDED' || record.status === 'FAILED')
 }
 
 /** 查询基础设施健康状态。 */

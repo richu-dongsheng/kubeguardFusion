@@ -84,6 +84,9 @@ type q1View struct {
 	ScannerVersion       string          `json:"scanner_version,omitempty"`
 	DatabaseVersion      string          `json:"database_version,omitempty"`
 	CompleteCoverage     bool            `json:"complete_coverage"`
+	TotalImageCount      int             `json:"total_image_count"`
+	TotalFindingCount    int             `json:"total_finding_count"`
+	SeverityCounts       map[string]int  `json:"severity_counts"`
 	UnknownSeverityCount int             `json:"unknown_severity_count"`
 	EvidenceID           string          `json:"evidence_id,omitempty"`
 	Diagnostics          []string        `json:"diagnostics,omitempty"`
@@ -109,6 +112,7 @@ type q2View struct {
 	ScannerVersion       string          `json:"scanner_version,omitempty"`
 	CompleteCoverage     bool            `json:"complete_coverage"`
 	FindingCount         int64           `json:"finding_count"`
+	SeverityCounts       map[string]int  `json:"severity_counts"`
 	SkippedResourceCount int64           `json:"skipped_resource_count"`
 	EvidenceID           string          `json:"evidence_id,omitempty"`
 	Findings             []q2FindingView `json:"findings,omitempty"`
@@ -116,14 +120,15 @@ type q2View struct {
 }
 
 type q3FindingView struct {
-	FindingID      string `json:"finding_id"`
-	EvidenceID     string `json:"evidence_id"`
-	RuleID         string `json:"rule_id"`
-	Severity       string `json:"severity"`
-	Title          string `json:"title"`
-	Message        string `json:"message"`
-	AssertionLevel string `json:"assertion_level"`
-	Permission     string `json:"permission"`
+	FindingID      string          `json:"finding_id"`
+	EvidenceID     string          `json:"evidence_id"`
+	RuleID         string          `json:"rule_id"`
+	Severity       string          `json:"severity"`
+	Title          string          `json:"title"`
+	Message        string          `json:"message"`
+	AssertionLevel string          `json:"assertion_level"`
+	Permission     *permissionView `json:"permission,omitempty"`
+	ServiceName    string          `json:"service_name,omitempty"`
 }
 
 type permissionView struct {
@@ -171,13 +176,18 @@ type serviceView struct {
 }
 
 type networkView struct {
-	CompleteCoverage  bool          `json:"complete_coverage"`
-	EvidenceID        string        `json:"evidence_id,omitempty"`
-	HubbleObserved    bool          `json:"hubble_observed"`
-	CiliumPolicyCount int           `json:"cilium_policy_count"`
-	Diagnostics       []string      `json:"diagnostics,omitempty"`
-	Services          []serviceView `json:"services,omitempty"`
-	PotentialPaths    []pathView    `json:"potential_paths,omitempty"`
+	CompleteCoverage  bool            `json:"complete_coverage"`
+	TotalServiceCount int             `json:"total_service_count"`
+	TotalPathCount    int             `json:"total_potential_path_count"`
+	TotalFindingCount int             `json:"total_finding_count"`
+	SeverityCounts    map[string]int  `json:"severity_counts"`
+	EvidenceID        string          `json:"evidence_id,omitempty"`
+	HubbleObserved    bool            `json:"hubble_observed"`
+	CiliumPolicyCount int             `json:"cilium_policy_count"`
+	Diagnostics       []string        `json:"diagnostics,omitempty"`
+	Services          []serviceView   `json:"services,omitempty"`
+	PotentialPaths    []pathView      `json:"potential_paths,omitempty"`
+	Findings          []q3FindingView `json:"findings,omitempty"`
 }
 
 type q3View struct {
@@ -185,6 +195,8 @@ type q3View struct {
 	RBACCompleteCoverage     bool             `json:"rbac_complete_coverage"`
 	ServiceAccount           string           `json:"service_account"`
 	EffectivePermissionCount int              `json:"effective_permission_count"`
+	TotalFindingCount        int              `json:"total_finding_count"`
+	SeverityCounts           map[string]int   `json:"severity_counts"`
 	EvidenceID               string           `json:"evidence_id,omitempty"`
 	Diagnostics              []string         `json:"diagnostics,omitempty"`
 	Permissions              []permissionView `json:"effective_permissions,omitempty"`
@@ -219,6 +231,7 @@ type timelineView struct {
 type incidentView struct {
 	IncidentID              string              `json:"incident_id"`
 	AssertionLevel          string              `json:"assertion_level"`
+	TotalTimelineCount      int                 `json:"total_timeline_count"`
 	PodUID                  string              `json:"pod_uid,omitempty"`
 	WorkloadVersionRelation string              `json:"workload_version_relation"`
 	SourceCoverage          []runtimeSourceView `json:"source_coverage,omitempty"`
@@ -229,6 +242,8 @@ type incidentView struct {
 
 type q4View struct {
 	CompleteCoverage    bool                `json:"complete_coverage"`
+	TotalIncidentCount  int                 `json:"total_incident_count"`
+	TotalSourceCount    int                 `json:"total_source_count"`
 	AnalysisWindowStart string              `json:"analysis_window_start"`
 	AnalysisWindowEnd   string              `json:"analysis_window_end"`
 	Diagnostics         []string            `json:"diagnostics,omitempty"`
@@ -578,13 +593,14 @@ func (s safeSnapshot) stageSummary(name string) stageView {
 }
 
 func projectQ1(in *analysis.Q1ScanProfile, s *safeSnapshot) *q1View {
-	out := &q1View{ScanStatus: safeText(in.ScanStatus, 40), ScannerVersion: safeText(in.ScannerVersion, 80), DatabaseVersion: safeText(in.DatabaseVersion, 80), CompleteCoverage: in.CompleteCoverage, UnknownSeverityCount: in.UnknownSeverityCount, EvidenceID: in.EvidenceID, Diagnostics: safeStrings(q1DiagnosticTexts(in.Diagnostics), 32, 240), Images: []q1ImageView{}, Findings: []q1FindingView{}}
+	out := &q1View{ScanStatus: safeText(in.ScanStatus, 40), ScannerVersion: safeText(in.ScannerVersion, 80), DatabaseVersion: safeText(in.DatabaseVersion, 80), CompleteCoverage: in.CompleteCoverage, TotalImageCount: len(in.Images), TotalFindingCount: maxInt(in.VulnerabilityCount, len(in.Findings)), SeverityCounts: riskCountsQ1(in.Findings), UnknownSeverityCount: in.UnknownSeverityCount, EvidenceID: in.EvidenceID, Diagnostics: safeStrings(q1DiagnosticTexts(in.Diagnostics), 32, 240), Images: []q1ImageView{}, Findings: []q1FindingView{}}
 	addEvidence(s, in.EvidenceID, "POTENTIAL", false)
 	setCitationStage(s, "EVIDENCE", in.EvidenceID, "Q1")
 	for _, image := range in.Images[:boundedLen(len(in.Images), 24)] {
 		out.Images = append(out.Images, q1ImageView{Digest: safeText(image.Digest, 100), RuntimeConfirmed: image.RuntimeConfirmed, ScanStatus: safeText(image.ScanStatus, 40), SignatureStatus: safeText(image.SignatureStatus, 40), SignatureReason: safeText(image.SignatureReason, 160)})
 	}
-	for _, f := range in.Findings[:boundedLen(len(in.Findings), 100)] {
+	for _, index := range topFindingIndexes(q1Severities(in.Findings), 100) {
+		f := in.Findings[index]
 		out.Findings = append(out.Findings, q1FindingView{FindingID: f.FindingID, EvidenceID: f.EvidenceID, CVE: safeText(f.CVE, 80), Severity: string(f.Severity), Package: safeText(f.Package, 160), InstalledVersion: safeText(f.InstalledVersion, 100), FixedVersion: safeText(f.FixedVersion, 100), Title: safeText(f.Title, 300)})
 		addFinding(s, f.FindingID, "POTENTIAL")
 		addEvidence(s, f.EvidenceID, "POTENTIAL", false)
@@ -593,11 +609,109 @@ func projectQ1(in *analysis.Q1ScanProfile, s *safeSnapshot) *q1View {
 	return out
 }
 
+func riskCountsQ1(findings []analysis.Q1FindingProfile) map[string]int {
+	counts := map[string]int{}
+	for _, finding := range findings {
+		counts[string(finding.Severity)]++
+	}
+	return counts
+}
+
+func riskCountsQ2(findings []analysis.Q2FindingProfile) map[string]int {
+	counts := map[string]int{}
+	for _, finding := range findings {
+		counts[string(finding.Severity)]++
+	}
+	return counts
+}
+
+func riskCountsQ3(findings []analysis.Q3FindingProfile) map[string]int {
+	counts := map[string]int{}
+	for _, finding := range findings {
+		counts[string(finding.Severity)]++
+	}
+	return counts
+}
+
+func riskCountsNetwork(findings []analysis.Q3NetworkFindingProfile) map[string]int {
+	counts := map[string]int{}
+	for _, finding := range findings {
+		counts[string(finding.Severity)]++
+	}
+	return counts
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func q1Severities(findings []analysis.Q1FindingProfile) []domain.RiskLevel {
+	levels := make([]domain.RiskLevel, len(findings))
+	for index, finding := range findings {
+		levels[index] = finding.Severity
+	}
+	return levels
+}
+
+func q2Severities(findings []analysis.Q2FindingProfile) []domain.RiskLevel {
+	levels := make([]domain.RiskLevel, len(findings))
+	for index, finding := range findings {
+		levels[index] = finding.Severity
+	}
+	return levels
+}
+
+func q3Severities(findings []analysis.Q3FindingProfile) []domain.RiskLevel {
+	levels := make([]domain.RiskLevel, len(findings))
+	for index, finding := range findings {
+		levels[index] = finding.Severity
+	}
+	return levels
+}
+
+func networkFindingSeverities(findings []analysis.Q3NetworkFindingProfile) []domain.RiskLevel {
+	levels := make([]domain.RiskLevel, len(findings))
+	for index, finding := range findings {
+		levels[index] = finding.Severity
+	}
+	return levels
+}
+
+func topFindingIndexes(severities []domain.RiskLevel, limit int) []int {
+	indexes := make([]int, len(severities))
+	for index := range indexes {
+		indexes[index] = index
+	}
+	sort.SliceStable(indexes, func(i, j int) bool {
+		return riskSeverityRank(severities[indexes[i]]) > riskSeverityRank(severities[indexes[j]])
+	})
+	return indexes[:boundedLen(len(indexes), limit)]
+}
+
+func riskSeverityRank(level domain.RiskLevel) int {
+	switch level {
+	case domain.RiskLevelCritical:
+		return 4
+	case domain.RiskLevelHigh:
+		return 3
+	case domain.RiskLevelMedium:
+		return 2
+	case domain.RiskLevelLow:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func projectQ2(in *analysis.Q2ScanProfile, s *safeSnapshot) *q2View {
-	out := &q2View{ScannerStatus: safeText(in.ScannerStatus, 40), ScannerVersion: safeText(in.ScannerVersion, 80), CompleteCoverage: in.CompleteCoverage, FindingCount: in.FindingCount, SkippedResourceCount: in.SkippedResourceCount, EvidenceID: in.EvidenceID, Diagnostics: safeStrings(q2DiagnosticTexts(in.Diagnostics), 32, 240), Findings: []q2FindingView{}}
+	out := &q2View{ScannerStatus: safeText(in.ScannerStatus, 40), ScannerVersion: safeText(in.ScannerVersion, 80), CompleteCoverage: in.CompleteCoverage, FindingCount: in.FindingCount, SeverityCounts: riskCountsQ2(in.Findings), SkippedResourceCount: in.SkippedResourceCount, EvidenceID: in.EvidenceID, Diagnostics: safeStrings(q2DiagnosticTexts(in.Diagnostics), 32, 240), Findings: []q2FindingView{}}
 	addEvidence(s, in.EvidenceID, "DERIVED", false)
 	setCitationStage(s, "EVIDENCE", in.EvidenceID, "Q2")
-	for _, f := range in.Findings[:boundedLen(len(in.Findings), 100)] {
+	for _, index := range topFindingIndexes(q2Severities(in.Findings), 100) {
+		f := in.Findings[index]
 		container := ""
 		if f.Container != nil {
 			container = safeText(f.Container.Type+"/"+f.Container.Name, 160)
@@ -612,15 +726,16 @@ func projectQ2(in *analysis.Q2ScanProfile, s *safeSnapshot) *q2View {
 }
 
 func projectQ3(in *analysis.Q3ScanProfile, s *safeSnapshot) *q3View {
-	out := &q3View{CompleteCoverage: in.CompleteCoverage, RBACCompleteCoverage: in.RBACCompleteCoverage, ServiceAccount: safeText(in.ServiceAccountNamespace+"/"+in.ServiceAccountName, 200), EffectivePermissionCount: in.EffectivePermissionCount, EvidenceID: in.EvidenceID, Diagnostics: safeStrings(in.Diagnostics, 48, 240), Permissions: []permissionView{}, Findings: []q3FindingView{}}
+	out := &q3View{CompleteCoverage: in.CompleteCoverage, RBACCompleteCoverage: in.RBACCompleteCoverage, ServiceAccount: safeText(in.ServiceAccountNamespace+"/"+in.ServiceAccountName, 200), EffectivePermissionCount: in.EffectivePermissionCount, TotalFindingCount: len(in.Findings), SeverityCounts: riskCountsQ3(in.Findings), EvidenceID: in.EvidenceID, Diagnostics: safeStrings(in.Diagnostics, 48, 240), Permissions: []permissionView{}, Findings: []q3FindingView{}}
 	addEvidence(s, in.EvidenceID, "DERIVED", false)
 	setCitationStage(s, "EVIDENCE", in.EvidenceID, "Q3")
 	for _, p := range in.Permissions[:boundedLen(len(in.Permissions), 100)] {
 		out.Permissions = append(out.Permissions, permissionView{APIGroups: safeStrings(p.APIGroups, 32, 120), Resources: safeStrings(p.Resources, 32, 120), Verbs: safeStrings(p.Verbs, 32, 80), ResourceNames: safeStrings(p.ResourceNames, 32, 120), BindingKind: safeText(p.BindingKind, 80), Binding: safeText(p.Binding, 160), Role: safeText(p.Role, 160), Namespace: safeText(p.Namespace, 120)})
 	}
-	for _, f := range in.Findings[:boundedLen(len(in.Findings), 100)] {
-		permission, _ := json.Marshal(permissionView{APIGroups: safeStrings(f.Permission.APIGroups, 20, 100), Resources: safeStrings(f.Permission.Resources, 20, 100), Verbs: safeStrings(f.Permission.Verbs, 20, 80), BindingKind: safeText(f.Permission.BindingKind, 80), Binding: safeText(f.Permission.Binding, 160), Role: safeText(f.Permission.Role, 160), Namespace: safeText(f.Permission.Namespace, 120)})
-		out.Findings = append(out.Findings, q3FindingView{FindingID: f.FindingID, EvidenceID: f.EvidenceID, RuleID: safeText(f.RuleID, 120), Severity: string(f.Severity), Title: safeText(f.Title, 300), Message: safeText(f.Message, 800), AssertionLevel: string(f.AssertionLevel), Permission: string(permission)})
+	for _, index := range topFindingIndexes(q3Severities(in.Findings), 100) {
+		f := in.Findings[index]
+		permission := &permissionView{APIGroups: safeStrings(f.Permission.APIGroups, 20, 100), Resources: safeStrings(f.Permission.Resources, 20, 100), Verbs: safeStrings(f.Permission.Verbs, 20, 80), ResourceNames: safeStrings(f.Permission.ResourceNames, 20, 120), BindingKind: safeText(f.Permission.BindingKind, 80), Binding: safeText(f.Permission.Binding, 160), Role: safeText(f.Permission.Role, 160), Namespace: safeText(f.Permission.Namespace, 120)}
+		out.Findings = append(out.Findings, q3FindingView{FindingID: f.FindingID, EvidenceID: f.EvidenceID, RuleID: safeText(f.RuleID, 120), Severity: string(f.Severity), Title: safeText(f.Title, 300), Message: safeText(f.Message, 800), AssertionLevel: string(f.AssertionLevel), Permission: permission})
 		addFinding(s, f.FindingID, string(f.AssertionLevel))
 		addRuleAlias(s, f.RuleID, f.FindingID)
 		addEvidence(s, f.EvidenceID, "DERIVED", false)
@@ -628,7 +743,7 @@ func projectQ3(in *analysis.Q3ScanProfile, s *safeSnapshot) *q3View {
 	}
 	if in.Network != nil {
 		n := in.Network
-		view := &networkView{CompleteCoverage: n.CompleteCoverage, EvidenceID: n.EvidenceID, HubbleObserved: n.HubbleObserved, CiliumPolicyCount: n.CiliumPolicyCount, Diagnostics: safeStrings(n.Diagnostics, 48, 240), Services: []serviceView{}, PotentialPaths: []pathView{}}
+		view := &networkView{CompleteCoverage: n.CompleteCoverage, TotalServiceCount: len(n.Services), TotalPathCount: len(n.PotentialPaths), TotalFindingCount: len(in.NetworkFindings), SeverityCounts: riskCountsNetwork(in.NetworkFindings), EvidenceID: n.EvidenceID, HubbleObserved: n.HubbleObserved, CiliumPolicyCount: n.CiliumPolicyCount, Diagnostics: safeStrings(n.Diagnostics, 48, 240), Services: []serviceView{}, PotentialPaths: []pathView{}, Findings: []q3FindingView{}}
 		for _, service := range n.Services[:boundedLen(len(n.Services), 100)] {
 			serviceView := serviceView{ServiceName: safeText(service.ServiceName, 160), Namespace: safeText(service.Namespace, 120), Type: safeText(service.Type, 40), ExposureClass: safeText(service.ExposureClass, 60), ExternalAddressSet: service.ExternalAddressSet, SelectorMatchesTemplate: service.SelectorMatchesTemplate, EndpointCount: service.EndpointCount, EndpointSlices: safeStrings(service.EndpointSlices, 20, 160), IngressState: safeText(service.IngressState, 60), IngressReasons: safeStrings(service.IngressReasons, 24, 240), Ports: []networkPortView{}}
 			for _, port := range service.Ports[:boundedLen(len(service.Ports), 32)] {
@@ -643,7 +758,9 @@ func projectQ3(in *analysis.Q3ScanProfile, s *safeSnapshot) *q3View {
 				addEvidence(s, evidenceID, safeText(p.AssertionLevel, 40), false)
 			}
 		}
-		for _, f := range in.NetworkFindings[:boundedLen(len(in.NetworkFindings), 100)] {
+		for _, index := range topFindingIndexes(networkFindingSeverities(in.NetworkFindings), 100) {
+			f := in.NetworkFindings[index]
+			view.Findings = append(view.Findings, q3FindingView{FindingID: f.FindingID, EvidenceID: f.EvidenceID, RuleID: safeText(f.RuleID, 120), Severity: string(f.Severity), Title: safeText(f.Title, 300), Message: safeText(f.Message, 800), AssertionLevel: string(f.AssertionLevel), ServiceName: safeText(f.ServiceName, 160)})
 			addFinding(s, f.FindingID, string(f.AssertionLevel))
 			addRuleAlias(s, f.RuleID, f.FindingID)
 			addEvidence(s, f.EvidenceID, "DERIVED", false)
@@ -655,7 +772,7 @@ func projectQ3(in *analysis.Q3ScanProfile, s *safeSnapshot) *q3View {
 }
 
 func projectQ4(in *q4incident.Analysis, s *safeSnapshot) *q4View {
-	out := &q4View{CompleteCoverage: in.CompleteCoverage, AnalysisWindowStart: in.AnalysisWindow.Start.UTC().Format("2006-01-02T15:04:05Z07:00"), AnalysisWindowEnd: in.AnalysisWindow.End.UTC().Format("2006-01-02T15:04:05Z07:00"), Diagnostics: safeStrings(in.Diagnostics, 64, 180), SourceCoverage: []runtimeSourceView{}, Incidents: []incidentView{}}
+	out := &q4View{CompleteCoverage: in.CompleteCoverage, TotalIncidentCount: len(in.Incidents), TotalSourceCount: len(in.SourceCoverage), AnalysisWindowStart: in.AnalysisWindow.Start.UTC().Format("2006-01-02T15:04:05Z07:00"), AnalysisWindowEnd: in.AnalysisWindow.End.UTC().Format("2006-01-02T15:04:05Z07:00"), Diagnostics: safeStrings(in.Diagnostics, 64, 180), SourceCoverage: []runtimeSourceView{}, Incidents: []incidentView{}}
 	for _, coverage := range in.SourceCoverage[:boundedLen(len(in.SourceCoverage), 20)] {
 		out.SourceCoverage = append(out.SourceCoverage, runtimeSourceView{Source: safeText(coverage.Source, 40), EventCount: coverage.EventCount, UnresolvedEventCount: coverage.UnresolvedEventCount, WindowCovered: coverage.WindowCovered, AuthenticityVerified: coverage.AuthenticityVerified, Complete: coverage.Complete, ProvenanceKinds: safeStrings(coverage.ProvenanceKinds, 10, 60), Diagnostics: safeStrings(coverage.Diagnostics, 32, 180)})
 	}
@@ -664,7 +781,7 @@ func projectQ4(in *q4incident.Analysis, s *safeSnapshot) *q4View {
 		for _, provenance := range record.Provenance {
 			authentic = authentic && provenance.Authentic
 		}
-		iv := incidentView{IncidentID: record.Incident.IncidentID, AssertionLevel: string(record.AssertionLevel), PodUID: record.PodUID, WorkloadVersionRelation: safeText(record.WorkloadVersionRelation, 100), ProvenanceVerified: authentic, Diagnostics: safeStrings(record.Diagnostics, 32, 180), SourceCoverage: []runtimeSourceView{}, Timeline: []timelineView{}}
+		iv := incidentView{IncidentID: record.Incident.IncidentID, AssertionLevel: string(record.AssertionLevel), TotalTimelineCount: len(record.Timeline), PodUID: record.PodUID, WorkloadVersionRelation: safeText(record.WorkloadVersionRelation, 100), ProvenanceVerified: authentic, Diagnostics: safeStrings(record.Diagnostics, 32, 180), SourceCoverage: []runtimeSourceView{}, Timeline: []timelineView{}}
 		for _, coverage := range record.SourceCoverage[:boundedLen(len(record.SourceCoverage), 20)] {
 			iv.SourceCoverage = append(iv.SourceCoverage, runtimeSourceView{Source: safeText(coverage.Source, 40), EventCount: coverage.EventCount, UnresolvedEventCount: coverage.UnresolvedEventCount, WindowCovered: coverage.WindowCovered, AuthenticityVerified: coverage.AuthenticityVerified, Complete: coverage.Complete, ProvenanceKinds: safeStrings(coverage.ProvenanceKinds, 10, 60), Diagnostics: safeStrings(coverage.Diagnostics, 24, 180)})
 		}
@@ -858,16 +975,43 @@ func (s safeSnapshot) toolData(name string, args []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"data": data, "citation_catalog": s.citationCatalog()}, nil
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	var projected any
+	if err := json.Unmarshal(encoded, &projected); err != nil {
+		return nil, err
+	}
+	compactToolProjection(name, projected)
+	refs := collectCitationRefs(projected)
+	refs[citationKey("ANALYSIS_RUN", s.Run.AnalysisRunID)] = struct{}{}
+	catalog, truncated := s.citationCatalogFor(refs)
+	return map[string]any{"data": projected, "citation_catalog": catalog, "citation_catalog_truncated": truncated}, nil
 }
 
-func (s safeSnapshot) citationCatalog() []citationCatalogEntry {
+const (
+	maxToolOutputFindings  = 6
+	maxToolOutputImages    = 4
+	maxToolOutputItems     = 6
+	maxToolOutputIncidents = 4
+	maxToolOutputTimeline  = 6
+	maxToolCatalogEntries  = 128
+)
+
+func (s safeSnapshot) citationCatalogFor(refs map[string]struct{}) ([]citationCatalogEntry, bool) {
 	out := []citationCatalogEntry{}
-	keys := make([]string, 0, len(s.citations))
-	for k := range s.citations {
-		keys = append(keys, k)
+	keys := make([]string, 0, len(refs))
+	for key := range refs {
+		if _, exists := s.citations[key]; exists {
+			keys = append(keys, key)
+		}
 	}
 	sort.Strings(keys)
+	truncated := len(keys) > maxToolCatalogEntries
+	if truncated {
+		keys = keys[:maxToolCatalogEntries]
+	}
 	for _, k := range keys {
 		f := s.citations[k]
 		if !f.Exposed {
@@ -879,7 +1023,255 @@ func (s safeSnapshot) citationCatalog() []citationCatalogEntry {
 		}
 		out = append(out, citationCatalogEntry{Kind: p[0], ID: p[1], Stage: f.Stage, Level: f.Level, Authentic: f.Authentic, Supports: f.Supports})
 	}
-	return out
+	return out, truncated
+}
+
+// compactToolProjection bounds arrays after the trusted snapshot projection,
+// retaining authoritative totals and explicit truncation metadata. The
+// underlying AnalysisRun/Profile and its trusted Facts are not modified.
+func compactToolProjection(tool string, value any) {
+	root, ok := value.(map[string]any)
+	if !ok {
+		return
+	}
+	profileProjection := tool == "get_workload_security_profile"
+	findingsLimit, itemsLimit, imagesLimit := maxToolOutputFindings, maxToolOutputItems, maxToolOutputImages
+	servicesLimit, pathsLimit := maxToolOutputItems, maxToolOutputItems
+	if profileProjection {
+		// The combined profile tool gives the model a compact cross-stage index;
+		// the stage-specific tool supplies more detail when requested.
+		findingsLimit, itemsLimit, imagesLimit = 3, 4, 3
+		servicesLimit, pathsLimit = 3, 2
+	}
+	if q1, ok := root["q1"].(map[string]any); ok {
+		boundArray(q1, "images", imagesLimit, "total_image_count", "images_returned", "images_truncated")
+		boundArray(q1, "findings", findingsLimit, "total_finding_count", "findings_returned", "findings_truncated")
+		boundArray(q1, "diagnostics", itemsLimit, "", "diagnostics_returned", "diagnostics_truncated")
+	}
+	if q2, ok := root["q2"].(map[string]any); ok {
+		boundArray(q2, "findings", findingsLimit, "finding_count", "findings_returned", "findings_truncated")
+		boundArray(q2, "diagnostics", itemsLimit, "", "diagnostics_returned", "diagnostics_truncated")
+	}
+	if q3, ok := root["q3"].(map[string]any); ok {
+		boundArray(q3, "effective_permissions", itemsLimit, "effective_permission_count", "permissions_returned", "permissions_truncated")
+		boundArray(q3, "findings", findingsLimit, "total_finding_count", "findings_returned", "findings_truncated")
+		boundArray(q3, "diagnostics", itemsLimit, "", "diagnostics_returned", "diagnostics_truncated")
+		compactPermissions(q3["effective_permissions"], itemsLimit)
+		compactQ3Findings(q3["findings"], itemsLimit)
+		if network, ok := q3["network"].(map[string]any); ok {
+			boundArray(network, "services", servicesLimit, "total_service_count", "services_returned", "services_truncated")
+			boundArray(network, "potential_paths", pathsLimit, "total_potential_path_count", "potential_paths_returned", "potential_paths_truncated")
+			boundArray(network, "findings", findingsLimit, "total_finding_count", "findings_returned", "findings_truncated")
+			boundArray(network, "diagnostics", itemsLimit, "", "diagnostics_returned", "diagnostics_truncated")
+			compactQ3Findings(network["findings"], itemsLimit)
+			compactStringArrays(network["potential_paths"], map[string]int{"unverified": 4, "evidence_ids": 4})
+			if services, ok := network["services"].([]any); ok {
+				for _, item := range services {
+					if service, ok := item.(map[string]any); ok {
+						boundArray(service, "ports", itemsLimit, "", "ports_returned", "ports_truncated")
+						boundArray(service, "endpoint_slices", itemsLimit, "", "endpoint_slices_returned", "endpoint_slices_truncated")
+						boundArray(service, "ingress_reasons", itemsLimit, "", "ingress_reasons_returned", "ingress_reasons_truncated")
+					}
+				}
+			}
+		}
+	}
+	if q4, ok := root["q4"].(map[string]any); ok {
+		boundArray(q4, "source_coverage", itemsLimit, "total_source_count", "source_coverage_returned", "source_coverage_truncated")
+		boundArray(q4, "incidents", maxToolOutputIncidents, "total_incident_count", "incidents_returned", "incidents_truncated")
+		boundArray(q4, "diagnostics", itemsLimit, "", "diagnostics_returned", "diagnostics_truncated")
+		boundIncidentTimelines(q4["incidents"])
+	}
+	if incidents, ok := root["incidents"].([]any); ok {
+		boundArray(root, "source_coverage", itemsLimit, "total_source_count", "source_coverage_returned", "source_coverage_truncated")
+		boundArray(root, "incidents", maxToolOutputIncidents, "total_incident_count", "incidents_returned", "incidents_truncated")
+		boundArray(root, "diagnostics", itemsLimit, "", "diagnostics_returned", "diagnostics_truncated")
+		compactSourceCoverage(root["source_coverage"], itemsLimit)
+		boundIncidentTimelines(incidents)
+	}
+	if coverage, ok := root["q4_coverage"].([]any); ok && len(coverage) > maxToolOutputItems {
+		total := len(coverage)
+		if count, ok := root["q4_coverage_total"].(float64); ok && int(count) > total {
+			total = int(count)
+		}
+		root["q4_coverage_total"] = total
+		root["q4_coverage_truncated"] = true
+		root["q4_coverage"] = coverage[:maxToolOutputItems]
+	} else if _, ok := root["q4_coverage"].([]any); ok {
+		if _, exists := root["q4_coverage_truncated"]; !exists {
+			root["q4_coverage_truncated"] = false
+		}
+	}
+	if stage, ok := root["stage"].(string); ok {
+		_ = stage
+		boundArray(root, "findings", maxToolOutputFindings, "total_finding_count", "findings_returned", "findings_truncated")
+		boundArray(root, "diagnostics", maxToolOutputItems, "", "diagnostics_returned", "diagnostics_truncated")
+		boundArray(root, "effective_permissions", maxToolOutputItems, "effective_permission_count", "permissions_returned", "permissions_truncated")
+		compactPermissions(root["effective_permissions"], maxToolOutputItems)
+		compactQ3Findings(root["findings"], maxToolOutputItems)
+		if network, ok := root["network"].(map[string]any); ok {
+			boundArray(network, "services", maxToolOutputItems, "total_service_count", "services_returned", "services_truncated")
+			boundArray(network, "potential_paths", maxToolOutputItems, "total_potential_path_count", "potential_paths_returned", "potential_paths_truncated")
+			boundArray(network, "findings", maxToolOutputFindings, "total_finding_count", "findings_returned", "findings_truncated")
+			compactQ3Findings(network["findings"], maxToolOutputItems)
+			compactStringArrays(network["potential_paths"], map[string]int{"unverified": 4, "evidence_ids": 4})
+		}
+	}
+	if q5, ok := root["risk_decision_or_gate"].(map[string]any); ok {
+		boundArray(q5, "stage_summaries", 5, "", "stage_summaries_returned", "stage_summaries_truncated")
+		boundArray(q5, "gate_blockers", itemsLimit, "", "gate_blockers_returned", "gate_blockers_truncated")
+	}
+}
+
+func boundIncidentTimelines(value any) {
+	incidents, ok := value.([]any)
+	if !ok {
+		return
+	}
+	for _, item := range incidents {
+		if incident, ok := item.(map[string]any); ok {
+			boundArray(incident, "timeline", maxToolOutputTimeline, "total_timeline_count", "timeline_returned", "timeline_truncated")
+			boundArray(incident, "source_coverage", maxToolOutputItems, "", "source_coverage_returned", "source_coverage_truncated")
+			boundArray(incident, "diagnostics", maxToolOutputItems, "", "diagnostics_returned", "diagnostics_truncated")
+			compactSourceCoverage(incident["source_coverage"], maxToolOutputItems)
+			compactStringArrays(incident["timeline"], map[string]int{"attribution_diagnostics": 4})
+		}
+	}
+}
+
+func compactPermissions(value any, limit int) {
+	bounds := map[string]int{"api_groups": limit, "resources": limit, "verbs": limit, "resource_names": limit}
+	switch typed := value.(type) {
+	case map[string]any:
+		for field, max := range bounds {
+			boundArray(typed, field, max, "", field+"_returned", field+"_truncated")
+		}
+	case []any:
+		for _, item := range typed {
+			if permission, ok := item.(map[string]any); ok {
+				for field, max := range bounds {
+					boundArray(permission, field, max, "", field+"_returned", field+"_truncated")
+				}
+			}
+		}
+	}
+}
+
+func compactQ3Findings(value any, limit int) {
+	findings, ok := value.([]any)
+	if !ok {
+		return
+	}
+	for _, item := range findings {
+		if finding, ok := item.(map[string]any); ok {
+			compactPermissions(finding["permission"], limit)
+		}
+	}
+}
+
+func compactSourceCoverage(value any, limit int) {
+	coverage, ok := value.([]any)
+	if !ok {
+		return
+	}
+	for _, item := range coverage {
+		if source, ok := item.(map[string]any); ok {
+			compactStringArrays(source, map[string]int{"provenance_kinds": limit, "diagnostics": limit})
+		}
+	}
+}
+
+func compactStringArrays(value any, bounds map[string]int) {
+	items, ok := value.([]any)
+	if !ok {
+		return
+	}
+	for _, item := range items {
+		object, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		for field, limit := range bounds {
+			boundArray(object, field, limit, "", field+"_returned", field+"_truncated")
+		}
+	}
+}
+
+func compactStringMap(value any, limit int) {
+	object, ok := value.(map[string]any)
+	if !ok || len(object) <= limit {
+		return
+	}
+	keys := make([]string, 0, len(object))
+	for key := range object {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys[limit:] {
+		delete(object, key)
+	}
+}
+
+func boundArray(object map[string]any, field string, limit int, totalField, returnedField, truncatedField string) {
+	items, ok := object[field].([]any)
+	if !ok {
+		return
+	}
+	total := len(items)
+	if totalField != "" {
+		if number, ok := object[totalField].(float64); ok && number > float64(total) {
+			total = int(number)
+		}
+	}
+	if len(items) > limit {
+		object[field] = items[:limit]
+		items = items[:limit]
+	}
+	if returnedField != "" {
+		object[returnedField] = len(items)
+	}
+	if truncatedField != "" {
+		wasTruncated, _ := object[truncatedField].(bool)
+		object[truncatedField] = wasTruncated || total > len(items)
+	}
+}
+
+func collectCitationRefs(value any) map[string]struct{} {
+	refs := map[string]struct{}{}
+	var walk func(any, string)
+	walk = func(current any, field string) {
+		switch typed := current.(type) {
+		case map[string]any:
+			for key, child := range typed {
+				walk(child, key)
+			}
+		case []any:
+			for _, child := range typed {
+				walk(child, field)
+			}
+		case string:
+			kind := ""
+			switch field {
+			case "analysis_run_id":
+				kind = "ANALYSIS_RUN"
+			case "finding_id":
+				kind = "FINDING"
+			case "evidence_id", "evidence_ids":
+				kind = "EVIDENCE"
+			case "incident_id":
+				kind = "INCIDENT"
+			case "path_id":
+				kind = "PATH"
+			case "risk_decision_id":
+				kind = "RISK_DECISION"
+			}
+			if kind != "" && typed != "" {
+				refs[citationKey(kind, typed)] = struct{}{}
+			}
+		}
+	}
+	walk(value, "")
+	return refs
 }
 
 func (s safeSnapshot) toolDataRaw(name string, args []byte) (any, error) {
@@ -899,19 +1291,26 @@ func (s safeSnapshot) toolDataRaw(name string, args []byte) (any, error) {
 			return nil, errors.New("invalid tool arguments")
 		}
 		return struct {
-			Workload   workloadView        `json:"workload"`
-			Stages     []stageView         `json:"stages"`
-			Scope      toolScope           `json:"scope"`
-			Q1         *q1View             `json:"q1,omitempty"`
-			Q2         *q2View             `json:"q2,omitempty"`
-			Q3         *q3View             `json:"q3,omitempty"`
-			Q4Coverage []runtimeSourceView `json:"q4_coverage,omitempty"`
+			Workload            workloadView        `json:"workload"`
+			Stages              []stageView         `json:"stages"`
+			Scope               toolScope           `json:"scope"`
+			Q1                  *q1View             `json:"q1,omitempty"`
+			Q2                  *q2View             `json:"q2,omitempty"`
+			Q3                  *q3View             `json:"q3,omitempty"`
+			Q4Coverage          []runtimeSourceView `json:"q4_coverage,omitempty"`
+			Q4CoverageTotal     int                 `json:"q4_coverage_total,omitempty"`
+			Q4CoverageTruncated bool                `json:"q4_coverage_truncated"`
 		}{s.Workload, s.Run.Stages, s.toolScope(), s.Q1, s.Q2, s.Q3, func() []runtimeSourceView {
 			if s.Q4 == nil {
 				return nil
 			}
 			return s.Q4.SourceCoverage
-		}()}, nil
+		}(), func() int {
+			if s.Q4 == nil {
+				return 0
+			}
+			return s.Q4.TotalSourceCount
+		}(), s.Q4 != nil && s.Q4.TotalSourceCount > len(s.Q4.SourceCoverage)}, nil
 	case "get_stage_findings":
 		var request struct {
 			Stage string `json:"stage"`
@@ -924,17 +1323,17 @@ func (s safeSnapshot) toolDataRaw(name string, args []byte) (any, error) {
 			if s.Q1 == nil {
 				return map[string]any{"stage": "Q1", "state": "NOT_ANALYZED", "stage_analysis": s.stageSummary("Q1"), "scope": s.toolScope()}, nil
 			}
-			return map[string]any{"stage": "Q1", "stage_analysis": s.stageSummary("Q1"), "findings": s.Q1.Findings, "complete_coverage": s.Q1.CompleteCoverage, "diagnostics": s.Q1.Diagnostics, "scope": s.toolScope()}, nil
+			return map[string]any{"stage": "Q1", "stage_analysis": s.stageSummary("Q1"), "findings": s.Q1.Findings, "total_finding_count": s.Q1.TotalFindingCount, "severity_counts": s.Q1.SeverityCounts, "complete_coverage": s.Q1.CompleteCoverage, "diagnostics": s.Q1.Diagnostics, "scope": s.toolScope()}, nil
 		case "Q2":
 			if s.Q2 == nil {
 				return map[string]any{"stage": "Q2", "state": "NOT_ANALYZED", "stage_analysis": s.stageSummary("Q2"), "scope": s.toolScope()}, nil
 			}
-			return map[string]any{"stage": "Q2", "stage_analysis": s.stageSummary("Q2"), "findings": s.Q2.Findings, "complete_coverage": s.Q2.CompleteCoverage, "diagnostics": s.Q2.Diagnostics, "scope": s.toolScope()}, nil
+			return map[string]any{"stage": "Q2", "stage_analysis": s.stageSummary("Q2"), "findings": s.Q2.Findings, "total_finding_count": s.Q2.FindingCount, "severity_counts": s.Q2.SeverityCounts, "complete_coverage": s.Q2.CompleteCoverage, "diagnostics": s.Q2.Diagnostics, "scope": s.toolScope()}, nil
 		case "Q3":
 			if s.Q3 == nil {
 				return map[string]any{"stage": "Q3", "state": "NOT_ANALYZED", "stage_analysis": s.stageSummary("Q3"), "scope": s.toolScope()}, nil
 			}
-			return map[string]any{"stage": "Q3", "stage_analysis": s.stageSummary("Q3"), "findings": s.Q3.Findings, "complete_coverage": s.Q3.CompleteCoverage, "diagnostics": s.Q3.Diagnostics, "scope": s.toolScope()}, nil
+			return map[string]any{"stage": "Q3", "stage_analysis": s.stageSummary("Q3"), "findings": s.Q3.Findings, "total_finding_count": s.Q3.TotalFindingCount, "severity_counts": s.Q3.SeverityCounts, "effective_permissions": s.Q3.Permissions, "effective_permission_count": s.Q3.EffectivePermissionCount, "network": s.Q3.Network, "complete_coverage": s.Q3.CompleteCoverage, "diagnostics": s.Q3.Diagnostics, "scope": s.toolScope()}, nil
 		default:
 			return nil, errors.New("unsupported stage")
 		}
@@ -952,11 +1351,13 @@ func (s safeSnapshot) toolDataRaw(name string, args []byte) (any, error) {
 			AnalysisWindowStart string              `json:"analysis_window_start"`
 			AnalysisWindowEnd   string              `json:"analysis_window_end"`
 			CompleteCoverage    bool                `json:"complete_coverage"`
+			TotalIncidentCount  int                 `json:"total_incident_count"`
+			TotalSourceCount    int                 `json:"total_source_count"`
 			SourceCoverage      []runtimeSourceView `json:"source_coverage"`
 			Diagnostics         []string            `json:"diagnostics"`
 			Incidents           []incidentView      `json:"incidents"`
 			Scope               toolScope           `json:"scope"`
-		}{s.Q4.AnalysisWindowStart, s.Q4.AnalysisWindowEnd, s.Q4.CompleteCoverage, s.Q4.SourceCoverage, s.Q4.Diagnostics, s.Q4.Incidents, s.toolScope()}, nil
+		}{s.Q4.AnalysisWindowStart, s.Q4.AnalysisWindowEnd, s.Q4.CompleteCoverage, s.Q4.TotalIncidentCount, s.Q4.TotalSourceCount, s.Q4.SourceCoverage, s.Q4.Diagnostics, s.Q4.Incidents, s.toolScope()}, nil
 	case "get_risk_decision_or_gate_diagnostics":
 		if !emptyObject(args) {
 			return nil, errors.New("invalid tool arguments")

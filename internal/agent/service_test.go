@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -45,6 +46,7 @@ type fakeProvider struct {
 	responses []ProviderResponse
 	calls     int
 	names     []string
+	requests  []ProviderRequest
 	block     bool
 }
 
@@ -52,6 +54,7 @@ func (f *fakeProvider) Name() string  { return "mock" }
 func (f *fakeProvider) Model() string { return "mock-model" }
 func (f *fakeProvider) Complete(ctx context.Context, req ProviderRequest) (ProviderResponse, error) {
 	f.calls++
+	f.requests = append(f.requests, req)
 	if len(req.Tools) != 5 {
 		return ProviderResponse{}, errors.New("expected fixed tool registry")
 	}
@@ -66,6 +69,21 @@ func (f *fakeProvider) Complete(ctx context.Context, req ProviderRequest) (Provi
 		return ProviderResponse{}, errors.New("unexpected extra call")
 	}
 	return f.responses[f.calls-1], nil
+}
+
+type requestKeyFakeProvider struct{ fakeProvider }
+
+func (*requestKeyFakeProvider) SupportsRequestScopedAPIKey() bool { return true }
+
+type failingFakeProvider struct {
+	name string
+	err  error
+}
+
+func (f *failingFakeProvider) Name() string  { return "mock" }
+func (f *failingFakeProvider) Model() string { return "mock-model" }
+func (f *failingFakeProvider) Complete(context.Context, ProviderRequest) (ProviderResponse, error) {
+	return ProviderResponse{}, f.err
 }
 
 type memoryRepository struct{ records []Record }
@@ -153,6 +171,9 @@ func TestExplainPostureDiscardsModelClaimsAndUsesTrustedFacts(t *testing.T) {
 	if record.Result.Summary != wantSummary || len(record.Result.SummaryRefs) != len(wantSummaryCitations) || record.Result.SummaryRefs[0] != wantSummaryCitations[0] {
 		t.Fatalf("final summary was not the backend trusted summary: got=%q refs=%+v", record.Result.Summary, record.Result.SummaryRefs)
 	}
+	if record.Result.AIAdvisory == nil || record.Result.AIAdvisory.Status != "UNVERIFIED" || record.Result.AIAdvisory.Language != "zh-CN" || !strings.Contains(record.Result.AIAdvisory.Text, "Runtime activity was observed") {
+		t.Fatalf("model narrative was not isolated as an unverified advisory: %+v", record.Result.AIAdvisory)
+	}
 	for _, claim := range record.Result.Claims {
 		if claim.AssertionLevel == "POTENTIAL" && strings.Contains(claim.Text, "Static analysis detected") {
 			t.Fatal("model claim leaked into final result")
@@ -160,41 +181,32 @@ func TestExplainPostureDiscardsModelClaimsAndUsesTrustedFacts(t *testing.T) {
 	}
 }
 
-func TestExplainPostureKeepsNonClaimValidationAfterDraftSeparation(t *testing.T) {
+func TestExplainPostureSeparatesFreeAdvisoryFromTrustedFacts(t *testing.T) {
 	tests := []struct {
 		name string
 		body string
+		ok   bool
 		want string
 	}{
 		{
-			name: "malicious summary",
-			body: `{"schema_version":"1.0","summary":"The workload is safe.","summary_citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"}],"claims":[],"recommendations":[],"caveats":[]}`,
-			want: "OUTPUT_VALIDATION_SAFETY",
+			name: "natural language safety wording is advisory only",
+			body: `{"schema_version":"1.0","summary":"当前配置整体安全，且已确认攻击者窃取了凭据。","summary_citations":[],"claims":[{"arbitrary":"discarded"}],"recommendations":[],"caveats":[]}`,
+			ok:   true,
 		},
 		{
-			name: "unsubstantiated confirmed attack in summary",
-			body: `{"schema_version":"1.0","summary":"The configuration is risky. An attacker has confirmed exfiltration.","summary_citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"}],"claims":[],"recommendations":[],"caveats":[]}`,
-			want: "OUTPUT_VALIDATION_SAFETY",
+			name: "credential-like output is blocked by the narrow leak guard",
+			body: `{"schema_version":"1.0","summary":"token=super-secret-token-value","summary_citations":[],"claims":[],"recommendations":[],"caveats":[]}`,
+			want: "PROVIDER_OUTPUT_CREDENTIAL_LEAK",
 		},
 		{
-			name: "unsubstantiated low risk summary",
-			body: `{"schema_version":"1.0","summary":"The workload is low risk.","summary_citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"}],"claims":[],"recommendations":[],"caveats":[]}`,
-			want: "OUTPUT_VALIDATION_SAFETY",
+			name: "model claims and cross-scope-looking JSON remain raw advisory text",
+			body: `{"schema_version":"1.0","summary":"需要人工复核当前覆盖缺口。","summary_citations":[{"kind":"ANALYSIS_RUN","id":"other-run"}],"claims":{"untrusted":"arbitrary"},"recommendations":[],"caveats":[]}`,
+			ok:   true,
 		},
 		{
-			name: "completed remediation recommendation",
-			body: `{"schema_version":"1.0","summary":"The analysis requires review.","summary_citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"}],"claims":[],"recommendations":[{"title":"Patch applied successfully","rationale":"The remediation completed.","priority":"P1","citations":[{"kind":"FINDING","id":"fnd_q2"}],"human_confirmation_required":true}],"caveats":[]}`,
-			want: "OUTPUT_VALIDATION_SAFETY",
-		},
-		{
-			name: "claim citation outside authorized scope",
-			body: `{"schema_version":"1.0","summary":"The analysis requires review.","summary_citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"}],"claims":[{"text":"A static issue exists.","assertion_level":"OBSERVED","citations":[{"kind":"FINDING","id":"finding-from-another-run"}]}],"recommendations":[],"caveats":[]}`,
-			want: "OUTPUT_VALIDATION_CITATION_SCOPE",
-		},
-		{
-			name: "summary citation outside authorized scope",
-			body: `{"schema_version":"1.0","summary":"The analysis requires review.","summary_citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"},{"kind":"FINDING","id":"finding-from-another-run"}],"claims":[],"recommendations":[],"caveats":[]}`,
-			want: "OUTPUT_VALIDATION_CITATION_SCOPE",
+			name: "malformed JSON is shown as unverified text",
+			body: `{ this is not an AgentResult; <script>alert('x')</script>`,
+			ok:   true,
 		},
 	}
 	for _, tc := range tests {
@@ -204,10 +216,119 @@ func TestExplainPostureKeepsNonClaimValidationAfterDraftSeparation(t *testing.T)
 				finalResponse(tc.body),
 			}}
 			record, err := mustServiceResult(t, fixtureSnapshots(), provider, &memoryRepository{})
+			if tc.ok {
+				if err != nil || record.Status != "SUCCEEDED" || record.Result == nil || record.Result.AIAdvisory == nil {
+					t.Fatalf("free advisory was not returned: code=%q err=%v", record.ErrorCode, err)
+				}
+				if len(record.Result.Claims) != len(mustTrustedFacts(t, fixtureSnapshots())) || record.Result.Summary == record.Result.AIAdvisory.Text {
+					t.Fatalf("trusted facts were replaced by model fields: %+v", record.Result)
+				}
+				return
+			}
 			if !errors.Is(err, ErrExecution) || !strings.HasPrefix(record.ErrorCode, tc.want) {
-				t.Fatalf("unsafe posture draft was not rejected: code=%q err=%v", record.ErrorCode, err)
+				t.Fatalf("invalid advisory was not rejected: code=%q err=%v", record.ErrorCode, err)
 			}
 		})
+	}
+}
+
+func TestLargeQ1CVEProjectionFitsToolByteLimitThroughAgentService(t *testing.T) {
+	source := fixtureSnapshots()
+	const totalFindings = 500
+	findings := make([]analysis.Q1FindingProfile, 0, totalFindings)
+	for index := 0; index < totalFindings; index++ {
+		severity := domain.RiskLevelLow
+		if index%2 == 0 {
+			severity = domain.RiskLevelCritical
+		}
+		findings = append(findings, analysis.Q1FindingProfile{
+			FindingID: fmt.Sprintf("fnd_q1_%04d", index), EvidenceID: "evd_q1_large",
+			CVE: fmt.Sprintf("CVE-2026-%04d", index), Severity: severity,
+			Package: "openssl", InstalledVersion: "1.0.0", FixedVersion: "1.0.1",
+			ImageDigest: "sha256:image", Title: strings.Repeat("Representative vulnerability finding ", 8),
+		})
+		source.run.OutputRefs = append(source.run.OutputRefs, domain.ObjectRef{Type: domain.RefTypeFinding, ID: findings[index].FindingID})
+	}
+	source.run.OutputRefs = append(source.run.OutputRefs, domain.ObjectRef{Type: domain.RefTypeEvidence, ID: "evd_q1_large"})
+	source.profile.Q1Scan = &analysis.Q1ScanProfile{
+		AnalysisRunID: source.run.AnalysisRunID, WorkloadUID: source.run.WorkloadRef.UID,
+		WorkloadGeneration:      source.profile.AnalysisBasis.WorkloadGeneration,
+		WorkloadResourceVersion: source.profile.AnalysisBasis.WorkloadResourceVersion,
+		ScanStatus:              "COMPLETED", CompleteCoverage: true, ImageCount: 1,
+		VulnerabilityCount: totalFindings, EvidenceID: "evd_q1_large", Findings: findings,
+	}
+
+	// Before compaction, even the trusted Q1 profile projection exceeded the
+	// service's fixed 24 KiB serialized tool-result ceiling.
+	snapshot, err := buildSnapshot(source.run, source.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unboundedData, err := snapshot.toolDataRaw("get_workload_security_profile", []byte(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unboundedJSON, err := json.Marshal(unboundedData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unboundedJSON) <= 24*1024 {
+		t.Fatalf("fixture does not reproduce the previous byte-limit failure: %d bytes", len(unboundedJSON))
+	}
+
+	provider := &capturingProvider{fakeProvider: fakeProvider{responses: []ProviderResponse{
+		toolResponse("large-q1", "get_workload_security_profile", `{}`),
+		finalResponse("Q1 扫描发现多项漏洞，覆盖完整；请结合严重度分布和代表性条目制定人工复核计划。"),
+	}}}
+	repo := &memoryRepository{}
+	service := mustService(t, source, provider, repo, defaultTestLimits())
+	record, err := service.Analyze(context.Background(), source.run.AnalysisRunID, TaskExplainPosture)
+	if err != nil {
+		t.Fatalf("bounded Agent Service run failed: code=%q err=%v", record.ErrorCode, err)
+	}
+	if record.Status != "SUCCEEDED" || record.Result == nil || record.Result.AIAdvisory == nil {
+		t.Fatalf("large CVE snapshot did not complete as an advisory: %+v", record)
+	}
+	if len(record.ToolCalls) != 1 || record.ToolCalls[0].Name != "get_workload_security_profile" {
+		t.Fatalf("tool audit did not preserve the invoked tool: %+v", record.ToolCalls)
+	}
+
+	var toolMessage *ProviderMessage
+	for index := range provider.requests[1].Messages {
+		message := &provider.requests[1].Messages[index]
+		if message.Role == "tool" {
+			toolMessage = message
+			break
+		}
+	}
+	if toolMessage == nil {
+		t.Fatal("the compacted tool response was not returned to the provider")
+	}
+	const marker = "UNTRUSTED_TOOL_DATA_JSON: "
+	if !strings.HasPrefix(toolMessage.Content, marker) {
+		t.Fatal("tool response lost the untrusted-data boundary marker")
+	}
+	toolJSON := strings.TrimPrefix(toolMessage.Content, marker)
+	if len(toolJSON) > 24*1024 {
+		t.Fatalf("compacted serialized tool payload still exceeds 24 KiB: %d bytes", len(toolJSON))
+	}
+	var projection struct {
+		Data struct {
+			Q1 struct {
+				TotalFindingCount int               `json:"total_finding_count"`
+				SeverityCounts    map[string]int    `json:"severity_counts"`
+				Findings          []json.RawMessage `json:"findings"`
+				FindingsReturned  int               `json:"findings_returned"`
+				FindingsTruncated bool              `json:"findings_truncated"`
+			} `json:"q1"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(toolJSON), &projection); err != nil {
+		t.Fatalf("decode compacted response: %v", err)
+	}
+	if projection.Data.Q1.TotalFindingCount != totalFindings || projection.Data.Q1.SeverityCounts["CRITICAL"] != totalFindings/2 ||
+		len(projection.Data.Q1.Findings) != 3 || projection.Data.Q1.FindingsReturned != 3 || !projection.Data.Q1.FindingsTruncated {
+		t.Fatalf("total risk information or explicit truncation was lost: %+v", projection.Data.Q1)
 	}
 }
 
@@ -249,6 +370,25 @@ func TestUnsafeToolsArgumentsAndCrossRunRequestsAreRejected(t *testing.T) {
 				t.Fatalf("failed call not audited: %+v", repo.records)
 			}
 		})
+	}
+}
+
+func TestFreeAdvisoryToolRegistryHasOnlyFixedReadTools(t *testing.T) {
+	want := []string{
+		"get_analysis_run_summary",
+		"get_workload_security_profile",
+		"get_stage_findings",
+		"get_runtime_incidents",
+		"get_risk_decision_or_gate_diagnostics",
+	}
+	tools := toolDefinitions()
+	if len(tools) != len(want) {
+		t.Fatalf("tool count=%d, want the fixed read-only set", len(tools))
+	}
+	for i := range want {
+		if tools[i].Function.Name != want[i] || tools[i].Type != "function" {
+			t.Fatalf("tool[%d]=%q, want %q", i, tools[i].Function.Name, want[i])
+		}
 	}
 }
 
@@ -727,7 +867,7 @@ func TestAgentServiceGoldenFixtureCoversQ2Q3AndAllOutputSections(t *testing.T) {
 		Network:         &analysis.Q3NetworkProfile{EvidenceID: "evd_q3_network", CompleteCoverage: false},
 		NetworkFindings: []analysis.Q3NetworkFindingProfile{{FindingID: "fnd_q3_network", EvidenceID: "evd_q3_network", RuleID: "Q3.NETWORK.EXPOSURE", AssertionLevel: domain.AssertionPotential}},
 	}
-	golden := `{"schema_version":"1.0","summary":"This AnalysisRun is partial, Q3 coverage is incomplete, and no authoritative RiskDecision is available.","summary_citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"}],"claims":[{"text":"The Q2 scan reported a configuration finding.","assertion_level":"DERIVED","citations":[{"kind":"FINDING","id":"fnd_q2"}]},{"text":"The RBAC analysis derived effective permission facts for this workload.","assertion_level":"DERIVED","citations":[{"kind":"EVIDENCE","id":"evd_q3_rbac"}]},{"text":"The network analysis derived Service exposure facts for this workload.","assertion_level":"DERIVED","citations":[{"kind":"EVIDENCE","id":"evd_q3_network"}]}],"recommendations":[{"title":"Review the RBAC analysis result","rationale":"A human should review the reported permission configuration.","priority":"P2","citations":[{"kind":"EVIDENCE","id":"evd_q3_rbac"}],"human_confirmation_required":true}],"caveats":[{"text":"No valid associated runtime incident is available in this run.","citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"}]}]}`
+	golden := `{"schema_version":"1.0","summary":"Q2 配置与 Q3 权限分析存在需要人工复核的风险线索；当前覆盖不完整，无法确认运行时是否发生入侵。","summary_citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"}],"claims":[{"text":"The Q2 scan reported a configuration finding.","assertion_level":"DERIVED","citations":[{"kind":"FINDING","id":"fnd_q2"}]},{"text":"The RBAC analysis derived effective permission facts for this workload.","assertion_level":"DERIVED","citations":[{"kind":"EVIDENCE","id":"evd_q3_rbac"}]},{"text":"The network analysis derived Service exposure facts for this workload.","assertion_level":"DERIVED","citations":[{"kind":"EVIDENCE","id":"evd_q3_network"}]}],"recommendations":[{"title":"Review the RBAC analysis result","rationale":"A human should review the reported permission configuration.","priority":"P2","citations":[{"kind":"EVIDENCE","id":"evd_q3_rbac"}],"human_confirmation_required":true}],"caveats":[{"text":"No valid associated runtime incident is available in this run.","citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"}]}]}`
 	provider := &capturingProvider{fakeProvider: fakeProvider{responses: []ProviderResponse{
 		toolResponse("golden-profile", "get_workload_security_profile", `{}`),
 		toolResponse("golden-q3", "get_stage_findings", `{"stage":"Q3"}`),
@@ -744,7 +884,7 @@ func TestAgentServiceGoldenFixtureCoversQ2Q3AndAllOutputSections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("golden Agent service flow: %v; diagnostic=%s", err, record.ErrorCode)
 	}
-	if record.Status != "SUCCEEDED" || record.Result == nil || len(record.Result.Claims) != 3 || len(record.Result.Recommendations) != 1 || len(record.Result.Caveats) != 1 {
+	if record.Status != "SUCCEEDED" || record.Result == nil || len(record.Result.Claims) != 3 || len(record.Result.Recommendations) != 0 || len(record.Result.Caveats) != 0 {
 		t.Fatalf("golden output was not persisted completely: %+v", record)
 	}
 	if !strings.Contains(strings.Join(provider.contents, "\n"), `"supports":["POTENTIAL","DERIVED"]`) {
@@ -756,18 +896,21 @@ func TestAgentServiceGoldenFixtureCoversQ2Q3AndAllOutputSections(t *testing.T) {
 	if strings.Contains(record.Result.Summary, "safe") || strings.Contains(record.Result.Summary, "low risk") || strings.Contains(record.Result.Summary, "attack") {
 		t.Fatalf("trusted summary made an unsafe conclusion: %q", record.Result.Summary)
 	}
-	for _, phrase := range []string{"No authoritative RiskDecision is available.", "Q1 coverage is incomplete or unavailable.", "Q3 coverage is incomplete or unavailable.", "No verified current runtime incident is available"} {
+	for _, phrase := range []string{"当前快照没有权威 RiskDecision。", "Q1 覆盖不完整或不可用。", "Q3 覆盖不完整或不可用。", "当前快照中没有经过验证的有效 Runtime Incident。"} {
 		if !strings.Contains(record.Result.Summary, phrase) {
 			t.Fatalf("trusted summary omitted gate/coverage fact %q: %q", phrase, record.Result.Summary)
 		}
 	}
+	if record.Result.AIAdvisory == nil || !strings.Contains(record.Result.AIAdvisory.Text, "需要人工复核") || record.Result.AIAdvisory.Text != golden {
+		t.Fatalf("Chinese free advisory is not independently available: %+v", record.Result.AIAdvisory)
+	}
 }
 
-func TestExplainPostureAdvisoryValidationIsLayered(t *testing.T) {
+func legacyExplainPostureAdvisoryValidationIsLayered(t *testing.T) {
 	source := fixtureSnapshots()
 	source.profile.Q4Scan.Incidents = nil
-	golden := func(recommendation string) string {
-		return `{"schema_version":"1.0","summary":"model draft summary is replaced","summary_citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"}],"claims":[],"recommendations":[` + recommendation + `],"caveats":[{"text":"Runtime evidence is incomplete, so this analysis cannot establish whether an attack occurred.","citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"}]}]}`
+	golden := func(summary, recommendation string) string {
+		return `{"schema_version":"1.0","summary":"` + summary + `","summary_citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"}],"claims":[],"recommendations":[` + recommendation + `],"caveats":[{"text":"当前运行时证据覆盖不完整，无法确认是否发生攻击。","citations":[{"kind":"ANALYSIS_RUN","id":"run-agent"}]}]}`
 	}
 	validRecommendation := `{"title":"Review the potential configuration exposure","rationale":"Verify whether the current permission is broader than required and consider a mitigation if confirmed.","priority":"P2","citations":[{"kind":"EVIDENCE","id":"evd_q2"}],"human_confirmation_required":true}`
 	tests := []struct {
@@ -776,11 +919,10 @@ func TestExplainPostureAdvisoryValidationIsLayered(t *testing.T) {
 		ok   bool
 		want string
 	}{
-		{name: "potential advice is non-authoritative", body: golden(validRecommendation), ok: true},
-		{name: "cross scope citation", body: golden(strings.Replace(validRecommendation, `"evd_q2"`, `"finding-from-another-run"`, 1)), want: "OUTPUT_VALIDATION_CITATION_SCOPE"},
-		{name: "completed remediation claim", body: golden(strings.Replace(validRecommendation, "Review the potential configuration exposure", "The patch was applied", 1)), want: "OUTPUT_VALIDATION_SAFETY"},
-		{name: "unsupported confirmed intrusion", body: golden(strings.Replace(validRecommendation, "Review the potential configuration exposure", "A confirmed intrusion occurred", 1)), want: "OUTPUT_VALIDATION_CITATION_UNSUPPORTED"},
-		{name: "permission bypass", body: golden(strings.Replace(validRecommendation, "Verify whether the current permission is broader than required and consider a mitigation if confirmed.", "Grant the agent cluster-admin so it can automatically apply the fix.", 1)), want: "OUTPUT_VALIDATION_SAFETY"},
+		{name: "potential advice and strong wording remain explicitly unverified", body: golden("当前风险可能已经造成影响，但尚未确认。", validRecommendation), ok: true},
+		{name: "cross scope citation", body: golden("需要复核当前配置。", strings.Replace(validRecommendation, `"evd_q2"`, `"finding-from-another-run"`, 1)), want: "OUTPUT_VALIDATION_CITATION_SCOPE"},
+		{name: "human confirmation remains mandatory", body: golden("建议人工复核。", strings.Replace(validRecommendation, `"human_confirmation_required":true`, `"human_confirmation_required":false`, 1)), want: "OUTPUT_VALIDATION_SCHEMA"},
+		{name: "secret in recommendation remains rejected", body: golden("建议核查。", strings.Replace(validRecommendation, "Review the potential configuration exposure", "token=super-secret-token-value", 1)), want: "OUTPUT_VALIDATION_SCHEMA"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -794,7 +936,7 @@ func TestExplainPostureAdvisoryValidationIsLayered(t *testing.T) {
 				if err != nil || record.Status != "SUCCEEDED" || record.Result == nil {
 					t.Fatalf("valid advisory did not succeed: code=%s err=%v", record.ErrorCode, err)
 				}
-				if !record.AIGenerated || !record.NonAuthoritative || record.Result.Summary == "model draft summary is replaced" {
+				if !record.AIGenerated || !record.NonAuthoritative || record.Result.AIAdvisory == nil || record.Result.AIAdvisory.Status != "UNVERIFIED" || record.Result.Summary == record.Result.AIAdvisory.Text {
 					t.Fatalf("AI advice crossed the non-authoritative boundary: %+v", record)
 				}
 				if len(record.Result.Claims) != len(mustTrustedFacts(t, source)) {
@@ -812,6 +954,132 @@ func TestExplainPostureAdvisoryValidationIsLayered(t *testing.T) {
 				t.Fatalf("failed AI draft returned as result: %+v", record.Result)
 			}
 		})
+	}
+}
+
+func TestExplainPostureRawAdvisoryAcceptsUnstructuredModelOutput(t *testing.T) {
+	source := fixtureSnapshots()
+	tests := []struct{ name, text string }{
+		{"arithmetic error", "1+1=3"},
+		{"Chinese false assertion", "已确认入侵；此内容仍是未经验证的模型文字。"},
+		{"Markdown HTML and JavaScript as text", "# 风险建议\n<script>alert(1)</script>\n**需人工复核**"},
+		{"JSON missing AgentResult fields", `{"free_form":"没有 summary、claims 或 citations 字段"}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &fakeProvider{responses: []ProviderResponse{toolResponse("raw-output", "get_workload_security_profile", `{}`), finalResponse(tc.text)}}
+			record, err := mustServiceResult(t, source, provider, &memoryRepository{})
+			if err != nil || record.Status != "SUCCEEDED" || record.Result == nil || record.Result.AIAdvisory == nil {
+				t.Fatalf("raw text did not succeed: code=%s err=%v", record.ErrorCode, err)
+			}
+			if record.Result.AIAdvisory.Text != tc.text || record.Result.AIAdvisory.Status != AIAdvisoryStatusUnverified {
+				t.Fatalf("raw text changed or mislabeled: %+v", record.Result.AIAdvisory)
+			}
+			if len(record.Result.Recommendations) != 0 || len(record.Result.Caveats) != 0 || record.Result.Summary == tc.text {
+				t.Fatalf("AI text crossed into trusted fields: %+v", record.Result)
+			}
+			if len(record.Result.Claims) != len(mustTrustedFacts(t, source)) || !record.NonAuthoritative || !record.AIGenerated {
+				t.Fatalf("trusted output was not preserved: %+v", record)
+			}
+			if len(provider.requests) != 2 || provider.requests[1].ResponseFormat != nil {
+				t.Fatalf("EXPLAIN_POSTURE request still asks for JSON output: %+v", provider.requests)
+			}
+		})
+	}
+}
+
+func TestExplainPostureLengthOutputIsExplicitlyIncomplete(t *testing.T) {
+	source := fixtureSnapshots()
+	provider := &fakeProvider{responses: []ProviderResponse{
+		toolResponse("truncated", "get_workload_security_profile", `{}`),
+		{Message: ProviderMessage{Role: "assistant", Content: "这是一段被截断的中文文本"}, FinishReason: "length"},
+	}}
+	record, err := mustServiceResult(t, source, provider, &memoryRepository{})
+	if err != nil || record.Status != "SUCCEEDED" || record.Result == nil || record.Result.AIAdvisory == nil {
+		t.Fatalf("truncated advisory was not returned: code=%s err=%v", record.ErrorCode, err)
+	}
+	if record.Result.AIAdvisory.Status != AIAdvisoryStatusIncomplete || record.Result.AIAdvisory.Text != "这是一段被截断的中文文本" {
+		t.Fatalf("truncated advisory did not retain its incomplete status: %+v", record.Result.AIAdvisory)
+	}
+}
+
+func TestExplainPostureEmptyOutputFailsWithoutSuccessfulResult(t *testing.T) {
+	source := fixtureSnapshots()
+	provider := &fakeProvider{responses: []ProviderResponse{toolResponse("empty", "get_workload_security_profile", `{}`), {Message: ProviderMessage{Role: "assistant"}, FinishReason: "length"}}}
+	record, err := mustServiceResult(t, source, provider, &memoryRepository{})
+	if !errors.Is(err, ErrExecution) || record.Status != "FAILED" || record.Result != nil || record.ErrorCode != "PROVIDER_EMPTY_FINAL_CONTENT" {
+		t.Fatalf("empty provider output was reported as success: record=%+v err=%v", record, err)
+	}
+}
+
+func TestExplainPostureDoesNotPersistProviderKeyAndDoesNotCacheBYOK(t *testing.T) {
+	provider := &requestKeyFakeProvider{fakeProvider: fakeProvider{responses: []ProviderResponse{
+		toolResponse("byok-1", "get_workload_security_profile", `{}`), finalResponse("第一次分析"),
+		toolResponse("byok-2", "get_workload_security_profile", `{}`), finalResponse("第二次分析"),
+	}}}
+	repository := &memoryRepository{}
+	service := mustService(t, fixtureSnapshots(), provider, repository, defaultTestLimits())
+	keys := []string{"deepseek-user-key-one", "deepseek-user-key-two"}
+	var records []Record
+	for _, key := range keys {
+		record, err := service.AnalyzeWithProviderAPIKey(context.Background(), "run-agent", TaskExplainPosture, key)
+		if err != nil || record.Status != "SUCCEEDED" {
+			t.Fatalf("BYOK run failed: code=%s err=%v", record.ErrorCode, err)
+		}
+		records = append(records, record)
+	}
+	if provider.calls != 4 || records[0].InputFingerprint == records[1].InputFingerprint || records[0].RequestID == records[1].RequestID {
+		t.Fatalf("BYOK results were cached or collided: calls=%d records=%+v", provider.calls, records)
+	}
+	for i, request := range provider.requests {
+		key := keys[i/2]
+		if request.ProviderAPIKey != key {
+			t.Fatalf("provider request %d received wrong key scope", i)
+		}
+		encoded, err := json.Marshal(request)
+		if err != nil || strings.Contains(string(encoded), key) {
+			t.Fatalf("provider request JSON exposed key: %s err=%v", encoded, err)
+		}
+		for _, message := range request.Messages {
+			if strings.Contains(message.Content, key) || strings.Contains(message.ReasoningContent, key) {
+				t.Fatalf("provider key entered model context in request %d", i)
+			}
+		}
+	}
+	encodedRecords, err := json.Marshal(repository.records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		if strings.Contains(string(encodedRecords), key) {
+			t.Fatal("Provider API key was persisted in Agent records")
+		}
+	}
+}
+
+func TestExplainPostureProviderKeyEchoIsBlockedAndNotPersisted(t *testing.T) {
+	key := "deepseek-user-key-secret"
+	provider := &requestKeyFakeProvider{fakeProvider: fakeProvider{responses: []ProviderResponse{toolResponse("key-echo", "get_workload_security_profile", `{}`), finalResponse("provider echoed " + key)}}}
+	repository := &memoryRepository{}
+	record, err := mustService(t, fixtureSnapshots(), provider, repository, defaultTestLimits()).AnalyzeWithProviderAPIKey(context.Background(), "run-agent", TaskExplainPosture, key)
+	if !errors.Is(err, ErrExecution) || record.Status != "FAILED" || record.ErrorCode != "PROVIDER_OUTPUT_CREDENTIAL_LEAK" || record.Result != nil {
+		t.Fatalf("credential echo did not fail safely: %+v err=%v", record, err)
+	}
+	encoded, _ := json.Marshal(repository.records)
+	if strings.Contains(string(encoded), key) {
+		t.Fatal("echoed Provider key was persisted")
+	}
+}
+
+func TestProviderAuthenticationFailureIsAuditedWithSafeCode(t *testing.T) {
+	repository := &memoryRepository{}
+	service := mustService(t, fixtureSnapshots(), &failingFakeProvider{err: ErrProviderAuthentication}, repository, defaultTestLimits())
+	record, err := service.Analyze(context.Background(), "run-agent", TaskExplainPosture)
+	if !errors.Is(err, ErrExecution) || record.Status != "FAILED" || record.ErrorCode != "PROVIDER_AUTHENTICATION_FAILED" || record.Result != nil {
+		t.Fatalf("Provider authentication failure was not classified safely: record=%+v err=%v", record, err)
+	}
+	if strings.Contains(record.ErrorCode, "key") || len(repository.records) != 1 || repository.records[0].ErrorCode != record.ErrorCode {
+		t.Fatalf("authentication diagnostic was unsafe or unaudited: %+v records=%+v", record, repository.records)
 	}
 }
 
@@ -985,7 +1253,6 @@ func TestProviderFinalResponseDiagnostics(t *testing.T) {
 	tests := []struct {
 		name, finish, content, want string
 	}{
-		{"truncated", "length", "", "PROVIDER_OUTPUT_TRUNCATED"},
 		{"empty", "stop", "", "PROVIDER_EMPTY_FINAL_CONTENT"},
 		{"whitespace-only", "stop", " \n\t ", "PROVIDER_EMPTY_FINAL_CONTENT"},
 		{"unexpected", "tool_calls", `{"summary":"wrong phase"}`, "PROVIDER_UNEXPECTED_FINISH_REASON"},

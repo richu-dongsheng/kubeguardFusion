@@ -461,27 +461,27 @@ R1 `ADD_REVIEW_LABEL` 仍由 Policy Gateway 重算风险等级，并要求显式
 
 本地验证覆盖 Operator Token/loopback 隔离、Agent Token 拒绝、固定请求字段、R2/R3 拒绝、R1 Preview TOCTOU、执行恢复、回滚 CAS、SQLite Action payload 冲突/审计、精确 Write Plane API Server 绑定；相关 Go 测试通过。未访问真实 K3s、真实 kubeconfig 或执行 Kubernetes 写操作。Project Owner 需在隔离 Lab 手动配置独立 Write kubeconfig、最小 Role/RoleBinding、`cluster.write_cluster_server`、Deployment UID 白名单、`KGF_OPERATOR_TOKEN` 和两个开关后验收。
 
-## BUGFIX: Q5-002 Agent ��ʼ����ϣ�2026-10-16��
+## BUGFIX: Q5-002 Agent 初始化诊断（2026-10-16）
 
-���ֶ�λ��Agent ����ʱ `AgentConfig.Validate` Ҫ������һ�� token �ɱ��ֶη��㣬ͬʱ Provider �������뾫ȷ���� `provider_allowed_domains`����ǰ `configs/local/app.yaml` ʵ��ȱ����Щ��Чֵ����˳�ʼ��������У��׶�ʧ�ܡ�Bootstrap ԭ�Ƚ�����ʧ��ѹ��ͨ�ô��󲢶�������־�޷��������á�ƾ�ݡ�Provider ���������⡣
+本轮定位：Agent 启用时 `AgentConfig.Validate` 要求至少一个 token 成本字段非零，同时 Provider 域名必须精确列入 `provider_allowed_domains`；当前 `configs/local/app.yaml` 实际缺少这些有效值，因此初始化在配置校验阶段失败。Bootstrap 原先将所有失败压成通用错误并丢弃，日志无法区分配置、凭据、Provider 或依赖问题。
 
-�޸������ӹ̶��Ҳ���������Ϣ�� Agent ��ʼ������룬Bootstrap �ṹ����¼ `AGENT_CONFIG_INVALID`��`AGENT_CREDENTIAL_MISSING`��`AGENT_CREDENTIALS_NOT_INDEPENDENT`��`AGENT_PROVIDER_INVALID`��`AGENT_DEPENDENCY_UNAVAILABLE`��`AGENT_INIT_FAILED`��`/health` ���� Agent ����״̬������롣�ɹ��� Mock Provider ���ó�ʼ������ͨ����ƾ��ȱʧ�������������ͨ����Read Plane/Analysis ���ɶ��� Kubernetes ̽���װ��״̬������� Agent ��������
+修复：增加固定且不含敏感信息的 Agent 初始化诊断码，Bootstrap 结构化记录 `AGENT_CONFIG_INVALID`、`AGENT_CREDENTIAL_MISSING`、`AGENT_CREDENTIALS_NOT_INDEPENDENT`、`AGENT_PROVIDER_INVALID`、`AGENT_DEPENDENCY_UNAVAILABLE`、`AGENT_INIT_FAILED`；`/health` 增加 Agent 可用状态和诊断码。成功的 Mock Provider 配置初始化测试通过；凭据缺失与诊断脱敏测试通过。Read Plane/Analysis 仍由独立 Kubernetes 探针和装配状态表达，不受 Agent 诊断替代。
 
-δ������ʵ API��K3s��kubeconfig ��ƾ�ݣ�Owner ���ڱ��������в��� `provider_allowed_domains`��`input_cost_per_million_micros`��`output_cost_per_million_micros` ���ֶ����顣
+未访问真实 API、K3s、kubeconfig 或凭据；Owner 需在本地配置中补齐 `provider_allowed_domains`、`input_cost_per_million_micros`、`output_cost_per_million_micros` 后手动复验。
 
-## TASK-Q5-002-PATCH: Token Budget ���ѡ Cost Estimation��2026-10-16��
+## TASK-Q5-002-PATCH: Token Budget 与可选 Cost Estimation（2026-10-16）
 
-����ǿ�Ƶĵ�������/�����Run �ۼ� Token�����衢���ߵ��á�Context����ʱ��ȡ���Ž���Provider �������� usage ʱʹ��ʵ�ʼ�����Provider usage ȱʧʱʹ�ñ��ع��㣬���� Agent ��� Usage �б�� `TokenSource=UNKNOWN`������������������
+保留强制的单次输入/输出、Run 累计 Token、步骤、工具调用、Context、超时与取消门禁；Provider 返回完整 usage 时使用实际计量。Provider usage 缺失时使用保守估算，并在 Agent 审计 Usage 中标记 `TokenSource=UNKNOWN`，不按零用量处理。
 
-Cost Estimation ��Ϊ��ѡ��`input_cost_per_million_micros` �� `output_cost_per_million_micros` ��ͬʱΪ 0����ʱ�ɱ�Ϊ 0 ��״̬Ϊ `NOT_CONFIGURED`����ִ�л���Ԥ���Ž���������һ���ۺ�ʹ��΢����/���� Token ��ȷ���Թ��㣬����� `CostStatus=ESTIMATED`��δ�޸� SQLite schema�������ֶ������� JSON ��Ƽ�¼�־û���
+Cost Estimation 改为可选：`input_cost_per_million_micros` 与 `output_cost_per_million_micros` 可同时为 0；此时成本为 0 但状态为 `NOT_CONFIGURED`，不执行货币预算门禁。配置任一单价后使用微货币/百万 Token 的确定性估算，并标记 `CostStatus=ESTIMATED`。未修改 SQLite schema，新增字段随现有 JSON 审计记录持久化。
 
-������ȫ�� Go ���ԡ����� race��go vet��gofmt��git diff --check ��ͨ����δ������ʵ Provider��K3s ��ƾ�ݡ�
+定向与全量 Go 测试、定向 race、go vet、gofmt、git diff --check 已通过；未访问真实 Provider、K3s 或凭据。
 
-## BUGFIX-Q5-AGENT-REAL-001: DeepSeek Tool Calling Э����ݣ�2026-10-16��
+## BUGFIX-Q5-AGENT-REAL-001: DeepSeek Tool Calling 协议兼容（2026-10-16）
 
-Agent ��ֹ�����ϸ��Ϊ `PROVIDER_OUTPUT_TRUNCATED`��`PROVIDER_EMPTY_FINAL_CONTENT`��`PROVIDER_UNEXPECTED_FINISH_REASON`��`PROVIDER_PROTOCOL_ERROR`������ Token/Step/Tool �Ž���`ProviderMessage` ��֧�� DeepSeek/OpenAI-compatible �� `reasoning_content` �� assistant `content:null`������ assistant ��ʷ���������ڴ��������лش� reasoning �ֶΣ����ֶβ����� Agent Record��SQLite ��ƻ��û���Ӧ��
+Agent 终止诊断已细分为 `PROVIDER_OUTPUT_TRUNCATED`、`PROVIDER_EMPTY_FINAL_CONTENT`、`PROVIDER_UNEXPECTED_FINISH_REASON`、`PROVIDER_PROTOCOL_ERROR`，保留 Token/Step/Tool 门禁。`ProviderMessage` 现支持 DeepSeek/OpenAI-compatible 的 `reasoning_content` 与 assistant `content:null`，多轮 assistant 历史会在受限内存上下文中回传 reasoning 字段；该字段不进入 Agent Record、SQLite 审计或用户响应。
 
-Adapter ��ȱʧ������ usage ���� UNKNOWN usage ���塣���� Mock ���� length���� final���쳣 finish��reasoning ���֡�content=null��ͨ���� reasoning Provider ��������Ϣ���־û���ȫ�� Go tests������ race��go vet��gofmt��git diff --check ͨ������ʵ DeepSeek �ľ�����ֹԭ����δ�ɱ��ػ������֣�Owner ���ֶ��ع�ȷ�ϡ�
+Adapter 对缺失或不完整 usage 保留 UNKNOWN usage 语义。新增 Mock 覆盖 length、空 final、异常 finish、reasoning 多轮、content=null、通用无 reasoning Provider 与敏感信息不持久化。全量 Go tests、定向 race、go vet、gofmt、git diff --check 通过。真实 DeepSeek 的具体终止原因尚未由本地环境复现，Owner 需手动回归确认。
 
 
 ## BUGFIX-Q5-AGENT-REAL-002: Structured output diagnostics (2026-10-16)
@@ -502,13 +502,13 @@ Summary assertion classification now handles negated observed/confirmed phrases 
 
 Summary validation now distinguishes scope/coverage summaries from derived static findings and runtime observations. Negated observed/confirmed wording is treated as uncertainty. DERIVED summaries require a DERIVED Finding; OBSERVED/CONFIRMED summaries require authentic OBSERVED/CONFIRMED Evidence or Incident. AnalysisRun references remain mandatory for summary scope and cannot support runtime facts alone. The trusted catalog exposes citation level and authenticity. Golden tests cover analysis state, derived finding, authentic Falco evidence, unsupported stronger claims, negated Chinese/English phrases, no runtime incident, and unsupported citation kinds. Token budget semantics are unchanged: MaxInputTokens and MaxOutputTokens guard each Provider call, MaxTotalTokens guards the Agent run. Full tests, race, vet, gofmt, and diff checks pass; no real provider or cluster was accessed.
 
-## BUGFIX-Q5-AGENT-REAL-005��Claim Assertion �� Citation Contract ������2026-10-17��
+## BUGFIX-Q5-AGENT-REAL-005：Claim Assertion 与 Citation Contract 收敛（2026-10-17）
 
-���ȷ�� Q2/Q3 ���� Finding �ڶ��� Domain ��Ϊ POTENTIAL������Ӧɨ��/���� Evidence Ϊ DERIVED����ǰ Agent Validator �� DERIVED ֻ���� Finding������ģ�����úϷ����� Evidence ʱ���ܾ�����ͳһ�ɷ���� Citation Catalog ���� supports ������DERIVED Finding/Evidence ��֧�� DERIVED ��̬��ʵ��POTENTIAL Q3 Finding ���ᱻ������Q4 ����ʱ Incident �� OBSERVED/CORROBORATED/CONFIRMED ֧����Ҫ�������Դ��AnalysisRun ��֧�ַ�Χ�븲��˵����
+审计确认 Q2/Q3 风险 Finding 在冻结 Domain 中为 POTENTIAL，而对应扫描/分析 Evidence 为 DERIVED；此前 Agent Validator 对 DERIVED 只接受 Finding，导致模型引用合法分析 Evidence 时被拒绝。现统一由服务端 Citation Catalog 生成 supports 能力，DERIVED Finding/Evidence 可支持 DERIVED 静态事实，POTENTIAL Q3 Finding 不会被提升。Q4 运行时 Incident 的 OBSERVED/CORROBORATED/CONFIRMED 支持仍要求可信来源；AnalysisRun 仅支持范围与覆盖说明。
 
-Claim ����Ѱ� Owner ��׼��չΪ���� AssertionLevel �� CORROBORATED����Ҫ����ʵ���� CORROBORATED Incident/Evidence����ͨ OBSERVED ��������Validator ������� validation_stage��field_path��claim_index��claimed_assertion_level��citation_kinds��required_evidence_level��actual_supported_levels��failure_rule_id����Ϊ�̶�ֵ/λ��/ͳ�ƣ�����¼ģ��ԭ�ġ�Citation ID���������ݻ���Կ���������� Agent Service Golden Fixture ��ڶ� Claim ʧ�ܶ�λ���ԡ�
+Claim 输出已按 Owner 批准扩展为冻结 AssertionLevel 的 CORROBORATED，并要求真实可信 CORROBORATED Incident/Evidence；普通 OBSERVED 不可升格。Validator 诊断增加 validation_stage、field_path、claim_index、claimed_assertion_level、citation_kinds、required_evidence_level、actual_supported_levels、failure_rule_id，均为固定值/位置/统计，不记录模型原文、Citation ID、推理内容或密钥。新增完整 Agent Service Golden Fixture 与第二 Claim 失败定位测试。
 
-������֤��`go test -count=1 ./internal/agent`��`go vet ./internal/agent`��`gofmt`��`git diff --check` ͨ����ȫ�� `go test ./...` ������ `internal/adapters/cosign` �� `TestVerifierDistinguishesVerificationAndExecutionResults` �ڻ�����ʱʧ�ܣ������ͨ����δ������ʵ DeepSeek��K3s ��ƾ�ݡ�
+本地验证：`go test -count=1 ./internal/agent`、`go vet ./internal/agent`、`gofmt`、`git diff --check` 通过。全量 `go test ./...` 仅既有 `internal/adapters/cosign` 的 `TestVerifierDistinguishesVerificationAndExecutionResults` 在环境超时失败，其余包通过；未访问真实 DeepSeek、K3s 或凭据。
 
 本轮收敛补充：Q4 Timeline Evidence 保留导入器的 POTENTIAL/未认证语义，不再继承 Incident 的高等级或真实性；OBSERVED/CORROBORATED/CONFIRMED 只可由对应可信 Incident/Evidence 投影支持。重复 Citation 投影若等级、真实性或作用域不一致，将该引用从可用 Catalog 撤销，不按最强等级合并。Claim 的 CORROBORATED 已获 Owner 批准并要求可信 CORROBORATED Incident/Evidence；DERIVED Evidence 可支持 DERIVED 静态说明。缺失/超量 Citation 和语义诊断统一带固定阶段、字段路径、Claim 序号及支持等级元数据。Golden Fixture 已覆盖无有效 Runtime Incident、Q2/Q3 DERIVED Evidence、可信双源 CORROBORATED Incident、跨类型/跨范围/错误 Claim。`go test -p 1 -count=1 ./...` 本轮通过；未访问真实 DeepSeek、K3s 或凭据。
 ## BUGFIX-Q5-AGENT-REAL-006：Claim 自然语言与证据等级一致性（2026-10-17）
@@ -517,18 +517,29 @@ Claim ����Ѱ� Owner ��׼��չΪ���� AssertionLevel �� CORROBORATED����Ҫ����ʵ��
 
 新增完整 Agent Service 语义 Golden 用例：Q1/Q2/Q3 静态事实、NetworkPolicy 潜在路径、可信 Falco OBSERVED、可信双源 CORROBORATED、CONFIRMED、否定/条件/多语句、能力描述与过度断言。`go test -p 1 -count=1 ./...`、Agent/OpenAI 定向 race、`go vet ./...`、gofmt、`git diff --check` 通过；未访问真实 DeepSeek、K3s 或凭据。本次真实失败原始 Claim 未持久化，无法确认具体原句；同类误判路径已离线复现并修复。
 
- # #   T A S K - Q 5 - A G E N T - S T A B I L I Z A T I O N �2 0 2 6 - 1 0 - 1 7 	�
- 
- E X P L A I N _ P O S T U R E   �v  T r u s t e d   F a c t s   1uT�z�N�cCg  A n a l y s i s R u n 0Q 1 - Q 4   P r o f i l e 0E v i d e n c e 0F i n d i n g 0R u n t i m e I n c i d e n t   �T  G a t e   �bq_ub�F a c t   �v  C i t a t i o n 0A s s e r t i o n L e v e l 0A u t h e n t i c i t y 0��V�S  s u p p o r t s   ���R1ug�R�z�Q�[�!j�WN��9e�S  C l a i m s   bub  R i s k D e c i s i o n 0!j�W�~�~�#�  S u m m a r y 0R e c o m m e n d a t i o n s 0C a v e a t s   �TNnx�['`�f�@b	g���Q�~ǏOea�Oo`0C i t a t i o n 0��V�S�[hQ�IN!h��0
- 
- C i t a t i o n   C a t a l o g   �]�f2�{|�W0B\�~0w�['`�T/ecI{�~0Q 2 / Q 3   D E R I V E D   E v i d e n c e   �S/ec  D E R I V E D   Y�`�N�[�*g����  Q 4   T i m e l i n e   E v i d e n c e   �Oc  P O T E N T I A L ��S�O  I n c i d e n t   Mb/ec  O B S E R V E D / C O R R O B O R A T E D / C O N F I R M E D 0�  R u n / W o r k l o a d 0��{|�W�S*g�f2�_(u  f a i l - c l o s e d 0A g e n t   ���Q1Y%��N��U_  F A I L E D �nx�['`  F a c t s   N*Oňbb�R  A I   �~�g0
- 
- �����` g o   t e s t   - p   1   - c o u n t = 1   . / . . . `   �Ǐ�A g e n t   G o l d e n / C i t a t i o n / �[hQKmՋ�Ǐ�*g���w�[  P r o v i d e r 0A P I   K e y 0K 3 s   b  k u b e c o n f i g 0�s�X-N�v  G o   t e l e m e t r y   
-N O�V,g0WCgP��c:yf�JTFONq_�TKmՋ0w�[  D e e p S e e k   �N �  O w n e r   Kb�Rnx�� g�~�ʑ�e,gN���{L�:N0 
- 
- # #   B U G F I X - Q 5 - A G E N T - R E A L - 0 0 7 �T r u s t e d   F a c t s   gbL����6e[e�2 0 2 6 - 1 0 - 1 7 	�
- 
- nx��dkMRw�[1Y%��S�V�E X P L A I N _ P O S T U R E   (W  ` s e r v i c e . g o `   -NHQ�(u  ` d e c o d e R e s u l t ` ��  ` d e c o d e R e s u l t `   O�[  P r o v i d e r   �S�Y  C l a i m s   gbL��[te  A s s e r t i o n / C i t a t i o n   !h���KNTMb���v  ` s n a p s h o t . t r u s t e d F a c t s ` ��Vdk��"N_�v!j�W  C l a i m   �N�SOte*N  A g e n t   R u n   1Y%�0�s�X�R�Q�  A I   D r a f t   Yt�(WqQ�N  V a l i d a t o r   MR��N�[  C l a i m s   ZP�~�gS/ ��V/ C i t a t i o n   X[(W'`�h�g��INI{�~Ǐ�^�v!j�W  C l a i m   ��"N_�vQ�N!j�W  C l a i m   �NN�_�~Ǐ  C i t a t i o n   �[hQ�h�g� g�~lQ _  R e s u l t   �v  C l a i m s   1uT�z  T r u s t e d   F a c t s   ub�v^�Q!k����  T r u s t e d   F a c t   �v�~�gSI{�~N_(u0
- 
- �e�X  S e r v i c e   G o l d e n   KmՋ���v�!j�W  D E R I V E D   �e,gtS�Xf  P O T E N T I A L   �v  C l a i m   N�Q;��e�N�RNNۏeQ g�~�~�g�T�z�~�gS  P O T E N T I A L   F a c t   N1u�e,gsQ.�͋͑�eR�~0�e	g*O �eQ�O0�]gbL�te9e0��Cg  C i t a t i o n 0*g����  R u n t i m e   C O N F I R M E D   ��O�~�~�S�[hQ!h���O�b0` g o   t e s t   . / i n t e r n a l / a g e n t ` 0A g e n t / O p e n A I   r a c e 0` g o   v e t `   �Ǐ�*g���w�[  D e e p S e e k 0K 3 s   b�Qnc0` g i t   d i f f   - - c h e c k `   �N�bJT�]\O:S�S�S  P R O J E C T _ S T A T E   x/ >\��zz}v0 
- 
+## TASK-Q5-AGENT-STABILIZATION（2026-10-17）
+
+EXPLAIN_POSTURE 的 Trusted Facts 由后端从授权 AnalysisRun、Q1-Q4 Profile、Evidence、Finding、RuntimeIncident 和 Gate 投影生成；Fact 的 Citation、AssertionLevel、Authenticity、范围及 supports 能力由服务端决定，模型不能改变 Claims 或生成 RiskDecision。模型继续负责 Summary、Recommendations、Caveats 和不确定性说明，所有输出经过敏感信息、Citation、范围及安全语义校验。
+
+Citation Catalog 已暴露类型、层级、真实性和支持等级。Q2/Q3 DERIVED Evidence 可支持 DERIVED 静态事实；未验证 Q4 Timeline Evidence 保持 POTENTIAL；可信 Incident 才支持 OBSERVED/CORROBORATED/CONFIRMED。跨 Run/Workload、错误类型及未暴露引用 fail-closed。Agent 输出失败仍记录 FAILED，确定性 Facts 不伪装成成功 AI 结果。
+
+验证：`go test -p 1 -count=1 ./...` 通过，Agent Golden/Citation/安全测试通过；未访问真实 Provider、API Key、K3s 或 kubeconfig。环境中的 Go telemetry 上传因本地权限提示警告但不影响测试。真实 DeepSeek 仍需 Owner 手动确认最终解释文本与预算行为。
+
+## BUGFIX-Q5-AGENT-REAL-007：Trusted Facts 执行链路收敛（2026-10-17）
+
+确认此前真实失败原因：EXPLAIN_POSTURE 在 `service.go` 中先调用 `decodeResult`，而 `decodeResult` 会对 Provider 原始 Claims 执行完整 Assertion/Citation 校验，之后才覆盖 `snapshot.trustedFacts`，因此被丢弃的模型 Claim 仍可使整个 Agent Run 失败。现增加内部 AI Draft 处理：在共享 Validator 前，仅对 Claims 做结构化/范围/Citation 存在性检查；语义等级过度的模型 Claim 被丢弃，其他模型 Claim 仍不得绕过 Citation 安全检查；最终公开 Result 的 Claims 由后端 Trusted Facts 生成，并再次验证 Trusted Fact 的结构化等级与引用。
+
+新增 Service Golden 测试覆盖：模型 DERIVED 文本却声明 POTENTIAL 的 Claim 不再阻断任务且不进入最终结果；后端结构化 POTENTIAL Fact 不由文本关键词重新分级。既有伪造入侵、已执行整改、越权 Citation、未验证 Runtime CONFIRMED 负例继续受安全校验保护。`go test ./internal/agent`、Agent/OpenAI race、`go vet` 通过；未访问真实 DeepSeek、K3s 或凭据。`git diff --check` 仍报告工作区历史 PROJECT_STATE 编码/尾随空白。
+
+
+## KGF-FINAL-PRODUCT-HOTFIX (2026-10-20)
+
+- Web 控制台提供 Workload、分析快照、AI 分析和设置导航；当前 Profile 页面以概览及 Q1–Q5 Tab 呈现后端现有投影。Q3 展示 RBAC/Service/NetworkPolicy/Potential Path，Q4 展示源覆盖与归属后的 Incident，Q5 区分权威 RiskDecision 和 Gate Blockers。缺数据及不完整状态显示 UNKNOWN/PARTIAL/FAILED，不据此推断 SAFE。后端既有 Profile API 已包含这些只读投影，无新增 Domain/API/SQLite 数据结构。
+- Profile 404 对应尚无 Profile 的合法状态；前端显示空状态。路由使用既有五段 Workload Profile 路径。服务端仅把存储 not-found 映射为 404，其他存储错误保持服务错误，不再伪装为 Profile 缺失。选择/分析刷新以请求序号和 Workload 身份忽略过期响应。
+- Q1/Q2 Finding、Q3 权限/网络对象、Q4 Incident 时间线、Q5 Blocker、Pod/容器等长列表均设置显示上限，并标明总数；后端 Profile/事实数据不因展示截断而修改。
+- AI 入口常驻主导航。AI 输出显示为独立的 AI-GENERATED / UNVERIFIED / NON-AUTHORITATIVE 纯文本区域；React 文本渲染不执行模型 HTML/JavaScript。可信 Summary、Trusted Facts/Claims 和 Gate 保持独立展示。
+- EXPLAIN_POSTURE 保持只读工具、授权快照、Token/步骤/调用/时间/输出限制及凭据泄露检查；自由 Advisory 不经过旧自然语言/Assertion/Citation 输出 Validator。Provider 失败仍为 FAILED；非空 length 输出标为 INCOMPLETE。
+- Q1 大量 Finding 导致超限的根因是 `service.go` 对 JSON 序列化后的单次工具结果实施固定 24 KiB 字节上限。工具投影现保留总数/严重度分布和显式截断标记，按严重度优先返回有界 Top-N；Service 测试使用 500 条模拟 Q1 Finding 证明压缩结果低于上限且明确记录截断。
+- BYOK 与 Agent Bearer Token 在 React 应用级内存状态中跨 Workload/请求复用；仅设置页输入，可手动清除，刷新页面后需重新输入，不写浏览器存储。Provider Key 随已认证 Agent 请求按请求传递；远端需 HTTPS，明文仅允许 loopback peer 与 localhost/loopback Host。Agent Token 仍是平台接口认证凭据，不是独立登录会话。
+- Q1/Q2 的 null 数组 SSR 用例发现 Q1 空镜像数组的 UNKNOWN 提示被切片结果掩盖；现按原数组是否存在显示 UNKNOWN，并保留真实空数组与 null 的区别。
+- 校验通过：`go test -p 1 -count=1 ./...`、`go test -race ./internal/agent ./internal/adapters/agent/openai`、`go vet ./...`、gofmt、`git diff --check`、Web `npm run lint`、`npm run build` 和 14 个 Profile/控制台 SSR smoke tests。未调用真实 Provider、K3s 或凭据。比赛验收仍需 Owner 手动完成浏览器与真实 Provider 回归。

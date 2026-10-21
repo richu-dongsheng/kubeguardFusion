@@ -23,6 +23,21 @@ func main() {
 		time.Sleep(5 * time.Second)
 	case strings.Contains(target, "/large@"):
 		_, _ = os.Stdout.Write(make([]byte, 2048))
+	case strings.Contains(target, "/envprobe@"):
+		if os.Getenv("HTTP_PROXY") != "http://http-proxy.example:8080" ||
+			os.Getenv("HTTPS_PROXY") != "http://proxy-user:proxy-password@proxy.example:8443" ||
+			os.Getenv("NO_PROXY") != ".cluster.local,localhost" ||
+			os.Getenv("COSIGN_REPOSITORY") != "ghcr.io/kyverno/signatures" ||
+			os.Getenv("KGF_AGENT_API_TOKEN") != "" || os.Getenv("KGF_AGENT_PROVIDER_API_KEY") != "" || os.Getenv("KUBECONFIG") != "" {
+			fmt.Fprintln(os.Stderr, "environment policy check failed")
+			os.Exit(9)
+		}
+	case strings.Contains(target, "/wrongidentity@"):
+		fmt.Fprintln(os.Stderr, "certificate identity mismatch")
+		os.Exit(1)
+	case strings.Contains(target, "/proxyfail@"):
+		fmt.Fprintln(os.Stderr, "proxy http://user:password@proxy.invalid:8080: no such host")
+		os.Exit(1)
 	case strings.Contains(target, "/registry@"):
 		fmt.Fprintln(os.Stderr, "no such host")
 		os.Exit(1)

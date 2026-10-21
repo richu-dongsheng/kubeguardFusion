@@ -78,12 +78,12 @@ func persistenceInputs(runID string) (domain.AnalysisRun, q1module.Outcome) {
 	basis := domain.AnalysisBasis{WorkloadUID: "uid-1", WorkloadGeneration: 2, WorkloadResourceVersion: "17", ImageDigests: []string{"sha256:1111111111111111111111111111111111111111111111111111111111111111"}}
 	image := domain.ImageRef{Registry: "ghcr.io", Repository: "example/api", Digest: basis.ImageDigests[0]}
 	report := &q1module.ImageScanReport{SchemaVersion: 2, ArtifactName: image.Registry + "/" + image.Repository + "@" + image.Digest,
-		RepoDigests: []string{image.Registry + "/" + image.Repository + "@" + image.Digest}, Vulnerabilities: []q1module.Vulnerability{{
+		RepoDigests: []string{image.Registry + "/" + image.Repository + "@" + image.Digest}, ResultCount: 1, VulnerabilityTargetCount: 1, Vulnerabilities: []q1module.Vulnerability{{
 			ID: "CVE-2026-1234", Severity: "HIGH", Package: "liba", InstalledVersion: "1.0", FixedVersion: "1.1",
 		}}}
 	run := domain.AnalysisRun{AnalysisRunID: runID, WorkloadRef: ref, InputBasis: &basis}
 	outcome := q1module.Outcome{AnalysisRunID: runID, WorkloadRef: ref, Basis: basis, Status: q1module.ScanStatusCompleted,
-		CompleteCoverage: true, Scanner: q1module.ScannerMetadata{Version: "0.75.0", DatabaseVersion: "2"},
+		CompleteCoverage: true, Scanner: q1module.ScannerMetadata{Version: "0.75.0", DatabaseVersion: "2", DatabaseUpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)},
 		Images: []q1module.ImageAssessment{{Image: image, RuntimeConfirmed: true, ScanStatus: q1module.ImageScanCompleted,
 			Signature: q1module.SignatureResult{Status: q1module.SignatureVerified, PolicyType: "PUBLIC_KEY"}, Report: report,
 			Occurrences: []q1module.ImageOccurrence{{PodName: "api-0", ContainerName: "api", IdentitySource: "RUNTIME_IMAGE_ID"}}}},

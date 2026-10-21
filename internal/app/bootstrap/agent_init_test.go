@@ -43,6 +43,29 @@ func TestInitAgentWithValidMockProviderConfiguration(t *testing.T) {
 	}
 }
 
+func TestInitAgentWithoutProviderEnvironmentKeyAllowsRequestScopedDeepSeekKey(t *testing.T) {
+	store, err := sqlite.Open(context.Background(), sqlite.Options{Path: filepath.Join(t.TempDir(), "agent.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cfg := config.Default()
+	cfg.Agent.Enabled = true
+	cfg.Agent.ProviderURL = "https://api.deepseek.com"
+	cfg.Agent.ProviderModel = "deepseek-flash"
+	cfg.Agent.ProviderAllowedDomains = []string{"api.deepseek.com"}
+	cfg.Agent.ProviderAPIKeyEnv = ""
+	cfg.Agent.APIBearerTokenEnv = "KGF_TEST_AGENT_TOKEN_BYOK"
+	t.Setenv(cfg.Agent.APIBearerTokenEnv, "01234567890123456789012345678901")
+	app := &App{Config: cfg, Analysis: &analysis.Service{}, SQLite: store}
+	if err := app.initAgent(); err != nil {
+		t.Fatalf("BYOK-only Agent initialization: %v", err)
+	}
+	if app.Agent == nil {
+		t.Fatal("Agent did not initialize with request-scoped Provider credentials")
+	}
+}
+
 func TestInitAgentDiagnosticsDoNotContainSecrets(t *testing.T) {
 	store, err := sqlite.Open(context.Background(), sqlite.Options{Path: filepath.Join(t.TempDir(), "agent.db")})
 	if err != nil {

@@ -133,7 +133,20 @@ func validAgentRecord(record agent.Record) bool {
 	}
 	switch record.Status {
 	case "SUCCEEDED":
-		return record.Result != nil && record.ErrorCode == ""
+		if record.Result == nil || record.ErrorCode != "" {
+			return false
+		}
+		if record.PolicyVersion == agent.PolicyVersion {
+			if record.Task == agent.TaskExplainPosture {
+				advisory := record.Result.AIAdvisory
+				if advisory == nil || (advisory.Status != agent.AIAdvisoryStatusUnverified && advisory.Status != agent.AIAdvisoryStatusIncomplete) || advisory.Language != agent.AIAdvisoryLanguageZhCN || strings.TrimSpace(advisory.Text) == "" || len(advisory.Text) > agent.MaxAIAdvisoryBytes {
+					return false
+				}
+			} else if record.Result.AIAdvisory != nil {
+				return false
+			}
+		}
+		return true
 	case "FAILED":
 		return record.Result == nil && record.ErrorCode != ""
 	default:

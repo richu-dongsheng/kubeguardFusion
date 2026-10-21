@@ -3,6 +3,7 @@ package sqlite_test
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,7 +51,7 @@ func TestAgentAuditPersistsIdempotentlyAndSurvivesRestart(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("read after restart: found=%v err=%v", found, err)
 	}
-	if loaded.AnalysisRunID != runID || loaded.WorkloadUID != record.WorkloadUID || loaded.Result.SummaryRefs[0].ID != "evd_agent" || !loaded.NonAuthoritative {
+	if loaded.AnalysisRunID != runID || loaded.WorkloadUID != record.WorkloadUID || loaded.Result.SummaryRefs[0].ID != "evd_agent" || !loaded.NonAuthoritative || loaded.Result.AIAdvisory == nil || loaded.Result.AIAdvisory.Status != "UNVERIFIED" {
 		t.Fatalf("persisted identity or citation relation changed: %+v", loaded)
 	}
 	if loaded.WorkloadRef.Cluster != "demo-cluster" || loaded.WorkloadRef.UID != record.WorkloadUID {
@@ -78,6 +79,23 @@ func TestAgentAuditFailureDoesNotLeavePartialRow(t *testing.T) {
 	}
 }
 
+func TestAgentAuditStoresIncompleteAdvisoryWithinOutputLimit(t *testing.T) {
+	store := newStore(t)
+	ctx := context.Background()
+	runID := "run_agent_incomplete"
+	saveRunFor(t, store, runID)
+	record := agentRecord(runID, "agent_request_incomplete")
+	record.Result.AIAdvisory.Status = agent.AIAdvisoryStatusIncomplete
+	record.Result.AIAdvisory.Text = strings.Repeat("中", 2000)
+	if _, err := store.AgentRuns().Save(ctx, record); err != nil {
+		t.Fatalf("save incomplete advisory: %v", err)
+	}
+	loaded, found, err := store.AgentRuns().GetByRequestID(ctx, record.RequestID)
+	if err != nil || !found || loaded.Result.AIAdvisory.Status != agent.AIAdvisoryStatusIncomplete || loaded.Result.AIAdvisory.Text != record.Result.AIAdvisory.Text {
+		t.Fatalf("incomplete advisory did not round-trip: found=%v err=%v loaded=%+v", found, err, loaded.Result)
+	}
+}
+
 func agentRecord(runID, requestID string) agent.Record {
 	ref := paymentWorkload()
 	return agent.Record{
@@ -86,6 +104,6 @@ func agentRecord(runID, requestID string) agent.Record {
 		WorkloadUID: ref.UID, Task: agent.TaskExplainPosture, Provider: "mock", Model: "mock-model", PolicyVersion: agent.PolicyVersion,
 		Status: "SUCCEEDED", InputFingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
 		CreatedAt: testTime, AIGenerated: true, NonAuthoritative: true,
-		Result: &agent.Result{SchemaVersion: "1.0", Summary: "Evidence-backed explanation", SummaryRefs: []agent.Citation{{Kind: "EVIDENCE", ID: "evd_agent"}}, Claims: []agent.Claim{}, Recommendations: []agent.Recommendation{}, Caveats: []agent.Caveat{}},
+		Result: &agent.Result{SchemaVersion: "1.0", Summary: "Evidence-backed explanation", SummaryRefs: []agent.Citation{{Kind: "EVIDENCE", ID: "evd_agent"}}, Claims: []agent.Claim{}, Recommendations: []agent.Recommendation{}, Caveats: []agent.Caveat{}, AIAdvisory: &agent.AIAdvisory{Status: "UNVERIFIED", Language: "zh-CN", Text: "请人工复核当前风险线索。"}},
 	}
 }

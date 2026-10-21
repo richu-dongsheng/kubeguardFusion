@@ -569,12 +569,15 @@ func (a *App) initAgent() error {
 	if a.Analysis == nil || a.SQLite == nil {
 		return &agentInitError{code: "AGENT_DEPENDENCY_UNAVAILABLE", reason: "analysis or persistence dependency is unavailable"}
 	}
-	providerKey := os.Getenv(a.Config.Agent.ProviderAPIKeyEnv)
-	apiToken := os.Getenv(a.Config.Agent.APIBearerTokenEnv)
-	if strings.TrimSpace(providerKey) == "" || strings.TrimSpace(apiToken) == "" || len(apiToken) < 32 {
-		return &agentInitError{code: "AGENT_CREDENTIAL_MISSING", reason: "provider and Agent credentials must be configured independently"}
+	providerKey := ""
+	if strings.TrimSpace(a.Config.Agent.ProviderAPIKeyEnv) != "" {
+		providerKey = os.Getenv(a.Config.Agent.ProviderAPIKeyEnv)
 	}
-	if providerKey == apiToken {
+	apiToken := os.Getenv(a.Config.Agent.APIBearerTokenEnv)
+	if strings.TrimSpace(apiToken) == "" || len(apiToken) < 32 {
+		return &agentInitError{code: "AGENT_CREDENTIAL_MISSING", reason: "Agent API bearer credential must be configured"}
+	}
+	if strings.TrimSpace(providerKey) != "" && providerKey == apiToken {
 		return &agentInitError{code: "AGENT_CREDENTIALS_NOT_INDEPENDENT", reason: "provider and Agent credentials must be different"}
 	}
 	provider, err := llmadapter.New(llmadapter.Config{
@@ -1037,7 +1040,11 @@ func (a *App) initQ1Services() (analysis.LiveQ1Scanner, analysis.Q1ResultProcess
 	if err != nil {
 		return nil, nil, fmt.Errorf("bootstrap: initialize Trivy adapter: %w", err)
 	}
-	policy := q1module.TrustPolicy{PublicKeyPath: a.Config.Q1.CosignPublicKeyPath, CertificateIdentity: a.Config.Q1.CertificateIdentity, OIDCIssuer: a.Config.Q1.OIDCIssuer}
+	policy := q1module.TrustPolicy{
+		PublicKeyPath: a.Config.Q1.CosignPublicKeyPath, CertificateIdentity: a.Config.Q1.CertificateIdentity,
+		OIDCIssuer: a.Config.Q1.OIDCIssuer, CosignRepository: a.Config.Q1.CosignRepository,
+		TrustedImageRepositories: append([]string(nil), a.Config.Q1.CosignTrustedImageRepositories...),
+	}
 	var verifier q1module.SignatureVerifier
 	if policy.Configured() && strings.TrimSpace(a.Config.Q1.CosignExecutable) != "" {
 		verifier, _ = cosignadapter.New(cosignadapter.Config{Executable: a.Config.Q1.CosignExecutable, Policy: policy})
@@ -1055,7 +1062,7 @@ type q1ResultProcessorAdapter struct{ service *q1module.ResultService }
 
 func (a q1ResultProcessorAdapter) Process(ctx context.Context, run domain.AnalysisRun, outcome q1module.Outcome) (analysis.Q1PersistedResult, error) {
 	persisted, err := a.service.Process(ctx, run, outcome)
-	return analysis.Q1PersistedResult{Evidence: persisted.Evidence, Findings: persisted.Findings, Outcome: persisted.Outcome, MetadataPersisted: persisted.MetadataPersisted, CompleteCoverage: persisted.CompleteCoverage}, err
+	return analysis.Q1PersistedResult{Evidence: persisted.Evidence, Findings: persisted.Findings, Artifact: persisted.Artifact, Outcome: persisted.Outcome, MetadataPersisted: persisted.MetadataPersisted, CompleteCoverage: persisted.CompleteCoverage}, err
 }
 
 type unavailableLiveQ2Scanner struct {

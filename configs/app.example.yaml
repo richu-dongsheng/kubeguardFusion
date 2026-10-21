@@ -53,6 +53,9 @@ q1:
   cosign_public_key_path: ""
   certificate_identity: ""
   oidc_issuer: ""
+  cosign_repository: ""
+  # Required when a trust policy is configured; exact image registry/repository allowlist.
+  cosign_trusted_image_repositories: []
 
 # Q2 remains disabled unless all three fields are set. Paths are relative to
 # this config file. The scanner is invoked through the fixed Go Adapter API.
@@ -67,14 +70,15 @@ q4:
   runtime_import_dir: "../var/runtime-imports"
 
 # The read-only Agent is disabled by default. When enabled, configure one exact
-# public HTTPS hostname and set the two independent secrets in the process
-# environment: KGF_AGENT_PROVIDER_API_KEY and KGF_AGENT_API_TOKEN.
+# public HTTPS hostname and set the Agent API bearer token in the process
+# environment. Provider keys can be supplied per request by the authenticated
+# user; provider_api_key_env is an optional local compatibility fallback.
 agent:
   enabled: false
   provider_url: ""
   provider_model: ""
   provider_allowed_domains: []
-  provider_api_key_env: "KGF_AGENT_PROVIDER_API_KEY"
+  provider_api_key_env: ""
   api_bearer_token_env: "KGF_AGENT_API_TOKEN"
   request_timeout_seconds: 45
   max_steps: 6

@@ -41,6 +41,7 @@ func (e *ResultPersistenceError) Error() string {
 type PersistedResult struct {
 	Evidence          domain.Evidence
 	Findings          []domain.Finding
+	Artifact          []byte
 	Outcome           Outcome
 	MetadataPersisted bool
 	CompleteCoverage  bool
@@ -87,7 +88,7 @@ func (s *ResultService) Process(ctx context.Context, run domain.AnalysisRun, out
 		}
 		return PersistedResult{}, errors.Join(&ResultPersistenceError{Code: code, CleanupFailed: cleanupErr != nil}, cause, mapErr)
 	}
-	result := PersistedResult{Evidence: mapped.Evidence, Findings: mapped.Findings, Outcome: outcome, MetadataPersisted: true, CompleteCoverage: outcome.CompleteCoverage && mapErr == nil}
+	result := PersistedResult{Evidence: mapped.Evidence, Findings: mapped.Findings, Artifact: append([]byte(nil), mapped.Artifact...), Outcome: outcome, MetadataPersisted: true, CompleteCoverage: outcome.CompleteCoverage && mapErr == nil}
 	return result, mapErr
 }
 

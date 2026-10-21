@@ -10,6 +10,10 @@ import (
 	workloadcontext "github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/context"
 )
 
+// DefaultVulnerabilityFreshnessMaxAge is the approved default used by Q1 and
+// Q5 for current vulnerability assessments and their Trivy database snapshot.
+const DefaultVulnerabilityFreshnessMaxAge = 24 * time.Hour
+
 const (
 	ScanStatusCompleted = "COMPLETED"
 	ScanStatusPartial   = "PARTIAL"
@@ -26,23 +30,27 @@ const (
 )
 
 const (
-	DiagnosticIdentityUnresolved  = "IMAGE_IDENTITY_UNRESOLVED"
-	DiagnosticDeclaredDigestOnly  = "RUNTIME_IDENTITY_UNCONFIRMED"
-	DiagnosticRepositoryUnknown   = "IMAGE_REPOSITORY_UNKNOWN"
-	DiagnosticNoRunningImages     = "NO_RUNNING_IMAGES"
-	DiagnosticScannerUnavailable  = "TRIVY_UNAVAILABLE"
-	DiagnosticScanFailed          = "TRIVY_SCAN_FAILED"
-	DiagnosticDatabaseUnavailable = "TRIVY_DB_UNAVAILABLE"
-	DiagnosticRegistryUnavailable = "REGISTRY_UNAVAILABLE"
-	DiagnosticScanTimeout         = "TRIVY_TIMEOUT"
-	DiagnosticScanOutputTooLarge  = "TRIVY_OUTPUT_LIMIT"
-	DiagnosticTrustNotConfigured  = "COSIGN_TRUST_NOT_CONFIGURED"
-	DiagnosticSignatureFailed     = "COSIGN_VERIFY_FAILED"
-	DiagnosticCosignUnavailable   = "COSIGN_UNAVAILABLE"
-	DiagnosticCosignToolError     = "COSIGN_TOOL_ERROR"
-	DiagnosticInvalidSeverity     = "TRIVY_INVALID_SEVERITY"
-	DiagnosticUnknownSeverity     = "UNKNOWN_SEVERITY"
-	DiagnosticBasisMismatch       = "ANALYSIS_BASIS_MISMATCH"
+	DiagnosticIdentityUnresolved      = "IMAGE_IDENTITY_UNRESOLVED"
+	DiagnosticDeclaredDigestOnly      = "RUNTIME_IDENTITY_UNCONFIRMED"
+	DiagnosticRepositoryUnknown       = "IMAGE_REPOSITORY_UNKNOWN"
+	DiagnosticNoRunningImages         = "NO_RUNNING_IMAGES"
+	DiagnosticScannerUnavailable      = "TRIVY_UNAVAILABLE"
+	DiagnosticScanFailed              = "TRIVY_SCAN_FAILED"
+	DiagnosticDatabaseUnavailable     = "TRIVY_DB_UNAVAILABLE"
+	DiagnosticRegistryUnavailable     = "REGISTRY_UNAVAILABLE"
+	DiagnosticScanTimeout             = "TRIVY_TIMEOUT"
+	DiagnosticScanOutputTooLarge      = "TRIVY_OUTPUT_LIMIT"
+	DiagnosticTrustNotConfigured      = "COSIGN_TRUST_NOT_CONFIGURED"
+	DiagnosticTrustScopeMismatch      = "COSIGN_TRUST_SCOPE_MISMATCH"
+	DiagnosticSignatureFailed         = "COSIGN_VERIFY_FAILED"
+	DiagnosticCosignUnavailable       = "COSIGN_UNAVAILABLE"
+	DiagnosticCosignToolError         = "COSIGN_TOOL_ERROR"
+	DiagnosticInvalidSeverity         = "TRIVY_INVALID_SEVERITY"
+	DiagnosticUnknownSeverity         = "UNKNOWN_SEVERITY"
+	DiagnosticBasisMismatch           = "ANALYSIS_BASIS_MISMATCH"
+	DiagnosticNoVulnerabilityTargets  = "TRIVY_NO_VULNERABILITY_TARGETS"
+	DiagnosticDatabaseMetadataMissing = "TRIVY_DB_METADATA_MISSING"
+	DiagnosticDatabaseStale           = "TRIVY_DB_STALE"
 )
 
 // ScannerMetadata is collected from the configured Trivy binary before image scans.
@@ -80,11 +88,13 @@ func isUnknownSeverity(value string) bool {
 // ImageScanReport contains a strict allow-list projection of Trivy JSON.
 // Raw CLI output and diagnostics never cross this boundary.
 type ImageScanReport struct {
-	SchemaVersion   int
-	ArtifactName    string
-	ArtifactType    string
-	RepoDigests     []string
-	Vulnerabilities []Vulnerability
+	SchemaVersion            int
+	ArtifactName             string
+	ArtifactType             string
+	RepoDigests              []string
+	ResultCount              int
+	VulnerabilityTargetCount int
+	Vulnerabilities          []Vulnerability
 }
 
 type ImageScanner interface {
@@ -93,13 +103,29 @@ type ImageScanner interface {
 }
 
 type TrustPolicy struct {
-	PublicKeyPath       string
-	CertificateIdentity string
-	OIDCIssuer          string
+	PublicKeyPath            string
+	CertificateIdentity      string
+	OIDCIssuer               string
+	CosignRepository         string
+	TrustedImageRepositories []string
 }
 
 func (p TrustPolicy) Configured() bool {
-	return p.PublicKeyPath != "" || (p.CertificateIdentity != "" && p.OIDCIssuer != "")
+	return len(p.TrustedImageRepositories) > 0 &&
+		(p.PublicKeyPath != "" || (p.CertificateIdentity != "" && p.OIDCIssuer != ""))
+}
+
+func (p TrustPolicy) AppliesTo(image domain.ImageRef) bool {
+	if !p.Configured() {
+		return false
+	}
+	repository := image.Registry + "/" + image.Repository
+	for _, trusted := range p.TrustedImageRepositories {
+		if strings.EqualFold(strings.TrimSpace(trusted), repository) {
+			return true
+		}
+	}
+	return false
 }
 
 type SignatureResult struct {

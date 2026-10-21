@@ -15,13 +15,20 @@ import (
 )
 
 var (
-	ErrInvalidRequest = errors.New("agent: invalid request")
-	ErrUnavailable    = errors.New("agent: service unavailable")
-	ErrRunUnavailable = errors.New("agent: analysis run unavailable")
-	ErrScopeMismatch  = errors.New("agent: analysis scope mismatch")
-	ErrExecution      = errors.New("agent: bounded analysis failed")
-	ErrPersistence    = errors.New("agent: audit persistence failed")
+	ErrInvalidRequest             = errors.New("agent: invalid request")
+	ErrUnavailable                = errors.New("agent: service unavailable")
+	ErrRunUnavailable             = errors.New("agent: analysis run unavailable")
+	ErrScopeMismatch              = errors.New("agent: analysis scope mismatch")
+	ErrExecution                  = errors.New("agent: bounded analysis failed")
+	ErrPersistence                = errors.New("agent: audit persistence failed")
+	ErrProviderAuthentication     = errors.New("agent: provider authentication failed")
+	ErrProviderCredentialsMissing = errors.New("agent: provider credentials are missing")
+	ErrProviderCredentialLeak     = errors.New("agent: provider response contained credential material")
 )
+
+type requestScopedCredentialProvider interface {
+	SupportsRequestScopedAPIKey() bool
+}
 
 type Service struct {
 	snapshots  SnapshotReader
@@ -46,6 +53,27 @@ func NewService(snapshots SnapshotReader, provider Provider, repository Reposito
 }
 
 func (s *Service) Analyze(ctx context.Context, runID string, task Task) (Record, error) {
+	return s.analyze(ctx, runID, task, "")
+}
+
+// AnalyzeWithProviderAPIKey performs one bounded Agent run using a caller-owned
+// Provider credential. The key is held only in this call's stack and request
+// values; it is not included in fingerprints, messages, audit records, or logs.
+func (s *Service) AnalyzeWithProviderAPIKey(ctx context.Context, runID string, task Task, providerAPIKey string) (Record, error) {
+	if s == nil || s.provider == nil {
+		return Record{}, ErrUnavailable
+	}
+	if strings.TrimSpace(providerAPIKey) == "" || len(providerAPIKey) > 8192 || strings.ContainsAny(providerAPIKey, "\r\n\x00") {
+		return Record{}, ErrInvalidRequest
+	}
+	capability, ok := s.provider.(requestScopedCredentialProvider)
+	if !ok || !capability.SupportsRequestScopedAPIKey() {
+		return Record{}, ErrInvalidRequest
+	}
+	return s.analyze(ctx, runID, task, providerAPIKey)
+}
+
+func (s *Service) analyze(ctx context.Context, runID string, task Task, providerAPIKey string) (Record, error) {
 	if s == nil || s.snapshots == nil || s.provider == nil || s.repository == nil {
 		return Record{}, ErrUnavailable
 	}
@@ -71,17 +99,24 @@ func (s *Service) Analyze(ctx context.Context, runID string, task Task) (Record,
 	if err != nil {
 		return Record{}, ErrExecution
 	}
-	existing, found, err := s.repository.FindSuccessful(ctx, runID, fingerprint, s.provider.Name(), s.provider.Model())
-	if err != nil {
-		return Record{}, ErrPersistence
-	}
-	if found {
-		return existing, nil
-	}
-
 	requestID, err := newRequestID()
 	if err != nil {
 		return Record{}, ErrExecution
+	}
+	if providerAPIKey == "" {
+		existing, found, err := s.repository.FindSuccessful(ctx, runID, fingerprint, s.provider.Name(), s.provider.Model())
+		if err != nil {
+			return Record{}, ErrPersistence
+		}
+		if found {
+			return existing, nil
+		}
+	} else {
+		// BYOK requests must neither reuse another caller's result nor collide
+		// with the successful-result idempotency index. A per-run random request
+		// nonce separates the audit row without deriving anything from the key.
+		sum := sha256.Sum256([]byte(fingerprint + "\x00byok\x00" + requestID))
+		fingerprint = hex.EncodeToString(sum[:])
 	}
 	base := Record{
 		RequestID: requestID, Scope: "ANALYSIS_RUN_SNAPSHOT", AnalysisRunID: runID,
@@ -89,7 +124,7 @@ func (s *Service) Analyze(ctx context.Context, runID string, task Task) (Record,
 		WorkloadUID: snapshot.Workload.UID, Task: task, Provider: s.provider.Name(), Model: s.provider.Model(), PolicyVersion: PolicyVersion,
 		InputFingerprint: fingerprint, CreatedAt: started, ToolCalls: []ToolCallSummary{}, AIGenerated: true, NonAuthoritative: true,
 	}
-	result, tools, usage, code := s.execute(ctx, snapshot, task, requestID)
+	result, tools, usage, code := s.execute(ctx, snapshot, task, requestID, providerAPIKey)
 	base.DurationMS = s.now().Sub(started).Milliseconds()
 	base.ToolCalls = tools
 	base.Usage = usage
@@ -116,10 +151,10 @@ func (s *Service) Analyze(ctx context.Context, runID string, task Task) (Record,
 	return stored, nil
 }
 
-func (s *Service) execute(ctx context.Context, snapshot safeSnapshot, task Task, requestID string) (Result, []ToolCallSummary, Usage, string) {
+func (s *Service) execute(ctx context.Context, snapshot safeSnapshot, task Task, requestID, providerAPIKey string) (Result, []ToolCallSummary, Usage, string) {
 	messages := []ProviderMessage{
 		{Role: "system", Content: systemInstruction},
-		{Role: "user", Content: "Agent request ID: " + requestID + "\nAuthorized AnalysisRun ID: " + snapshot.Run.AnalysisRunID + "\nAuthorized Workload UID: " + snapshot.Workload.UID + "\nTask: " + taskInstruction(task) + "\nUse read-only tools before answering. Return exactly one JSON object matching this schema: " + schemaResultDescription()},
+		{Role: "user", Content: "Agent request ID: " + requestID + "\nAuthorized AnalysisRun ID: " + snapshot.Run.AnalysisRunID + "\nAuthorized Workload UID: " + snapshot.Workload.UID + "\nTask: " + taskInstruction(task) + agentOutputInstruction(task)},
 	}
 	tools := toolDefinitions()
 	callCounts := map[string]int{}
@@ -133,7 +168,10 @@ func (s *Service) execute(ctx context.Context, snapshot safeSnapshot, task Task,
 	toolCount := 0
 	calledTool := false
 	for step := 0; step < s.limits.MaxSteps; step++ {
-		providerRequest := ProviderRequest{Model: s.provider.Model(), Messages: messages, Tools: tools, ToolChoice: "auto", MaxTokens: s.limits.MaxOutputTokens, ResponseFormat: map[string]string{"type": "json_object"}}
+		providerRequest := ProviderRequest{Model: s.provider.Model(), Messages: messages, Tools: tools, ToolChoice: "auto", MaxTokens: s.limits.MaxOutputTokens, ProviderAPIKey: providerAPIKey}
+		if task != TaskExplainPosture {
+			providerRequest.ResponseFormat = map[string]string{"type": "json_object"}
+		}
 		requestBytes, err := json.Marshal(providerRequest)
 		if err != nil {
 			return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "REQUEST_ENCODING_FAILED"
@@ -152,6 +190,15 @@ func (s *Service) execute(ctx context.Context, snapshot safeSnapshot, task Task,
 		if err != nil {
 			if ctx.Err() != nil {
 				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "CANCELLED_OR_TIMEOUT"
+			}
+			if errors.Is(err, ErrProviderAuthentication) {
+				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_AUTHENTICATION_FAILED"
+			}
+			if errors.Is(err, ErrProviderCredentialsMissing) {
+				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_CREDENTIALS_MISSING"
+			}
+			if errors.Is(err, ErrProviderCredentialLeak) {
+				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_OUTPUT_CREDENTIAL_LEAK"
 			}
 			return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_FAILED"
 		}
@@ -189,38 +236,47 @@ func (s *Service) execute(ctx context.Context, snapshot safeSnapshot, task Task,
 			if !calledTool {
 				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_PROTOCOL_ERROR"
 			}
-			if response.FinishReason == "length" {
+			if response.FinishReason == "length" && task != TaskExplainPosture {
 				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_OUTPUT_TRUNCATED"
 			}
-			if response.FinishReason != "stop" && response.FinishReason != "" {
+			if response.FinishReason != "stop" && response.FinishReason != "" && !(task == TaskExplainPosture && response.FinishReason == "length") {
 				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_UNEXPECTED_FINISH_REASON"
 			}
 			if strings.TrimSpace(response.Message.Content) == "" {
 				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_EMPTY_FINAL_CONTENT"
 			}
-			content := response.Message.Content
 			if task == TaskExplainPosture {
-				var draftErr error
-				content, draftErr = aiDraftWithoutClaims(content, snapshot)
-				if draftErr != nil {
-					return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, ValidationDiagnostic(draftErr)
+				if len(response.Message.Content) > MaxAIAdvisoryBytes {
+					return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_OUTPUT_SIZE_EXCEEDED"
 				}
-			}
-			var result Result
-			var err error
-			if task == TaskExplainPosture {
-				result, err = decodeTrustedPostureResult(content, snapshot)
-			} else {
-				result, err = decodeResult(content, snapshot)
-			}
-			if err != nil {
-				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, ValidationDiagnostic(err)
-			}
-			if task == TaskExplainPosture {
+				if (providerAPIKey != "" && strings.Contains(response.Message.Content, providerAPIKey)) || hasSensitiveText(response.Message.Content) {
+					return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "PROVIDER_OUTPUT_CREDENTIAL_LEAK"
+				}
 				if err := validateTrustedFacts(snapshot); err != nil {
 					return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, ValidationDiagnostic(err)
 				}
-				result.Claims = append([]Claim(nil), snapshot.trustedFacts...)
+				status := AIAdvisoryStatusUnverified
+				if response.FinishReason == "length" {
+					status = AIAdvisoryStatusIncomplete
+				}
+				summary, citations := trustedPostureSummary(snapshot)
+				result := Result{
+					SchemaVersion:   resultSchemaVersion,
+					Summary:         summary,
+					SummaryRefs:     citations,
+					Claims:          append([]Claim{}, snapshot.trustedFacts...),
+					Recommendations: []Recommendation{},
+					Caveats:         []Caveat{},
+					AIAdvisory:      &AIAdvisory{Status: status, Language: AIAdvisoryLanguageZhCN, Text: response.Message.Content},
+				}
+				return result, summaries(callCounts, toolOrder, requestID, snapshot), usage, ""
+			}
+			content := response.Message.Content
+			var result Result
+			var err error
+			result, err = decodeResult(content, snapshot)
+			if err != nil {
+				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, ValidationDiagnostic(err)
 			}
 			return result, summaries(callCounts, toolOrder, requestID, snapshot), usage, ""
 		}
@@ -248,18 +304,28 @@ func (s *Service) execute(ctx context.Context, snapshot safeSnapshot, task Task,
 			if err != nil {
 				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "TOOL_REJECTED"
 			}
+			// Record the bounded read-only tool invocation before validating the
+			// serialized output size. If the hard output cap is exceeded, the
+			// failure audit must identify which authorized tool produced it.
+			if _, ok := callCounts[call.Function.Name]; !ok {
+				toolOrder = append(toolOrder, call.Function.Name)
+			}
+			callCounts[call.Function.Name]++
 			toolOutput, err := json.Marshal(data)
 			if err != nil || len(toolOutput) > 24*1024 {
 				return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "TOOL_OUTPUT_LIMIT_EXCEEDED"
 			}
 			messages = append(messages, ProviderMessage{Role: "tool", Name: call.Function.Name, ToolCallID: call.ID, Content: "UNTRUSTED_TOOL_DATA_JSON: " + string(toolOutput)})
-			if _, ok := callCounts[call.Function.Name]; !ok {
-				toolOrder = append(toolOrder, call.Function.Name)
-			}
-			callCounts[call.Function.Name]++
 		}
 	}
 	return Result{}, summaries(callCounts, toolOrder, requestID, snapshot), usage, "STEP_BUDGET_EXCEEDED"
+}
+
+func agentOutputInstruction(task Task) string {
+	if task == TaskExplainPosture {
+		return "\n请先使用本次授权范围内的只读工具，再用简体中文直接撰写完整报告。最终回答为自由文本，可使用段落或 Markdown；不要声称平台已验证模型文字。模型文字仅作为 UNVERIFIED / NON-AUTHORITATIVE Advisory 展示。"
+	}
+	return "\nUse read-only tools before answering. Return exactly one JSON object matching this schema: " + schemaResultDescription()
 }
 
 func estimateTokens(value []byte) int {
@@ -269,140 +335,28 @@ func estimateTokens(value []byte) int {
 	return (len(value) + 3) / 4
 }
 
-// aiDraftWithoutClaims validates the model-owned safety-fact section only as an
-// untrusted draft, then removes it before the shared result validator runs.
-// EXPLAIN_POSTURE claims are supplied only by the trusted snapshot projection;
-// model assertion wording must therefore never participate in the final fact
-// validation. Reference scope, citation kind, exposure, shape and sensitive
-// text are still checked before the draft is discarded.
-func aiDraftWithoutClaims(raw string, snapshot safeSnapshot) (string, error) {
-	if len(raw) == 0 || len(raw) > 24*1024 {
-		return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA"}
-	}
-	rawBytes := []byte(raw)
-	if !json.Valid(rawBytes) {
-		// Let decodeResult report the normal JSON diagnostic for malformed model
-		// output; this helper only owns the draft Claims boundary.
-		return raw, nil
-	}
-	if err := rejectDuplicateJSONKeys(rawBytes); err != nil {
-		return raw, &validationErr{code: "OUTPUT_VALIDATION_DUPLICATE_KEYS"}
-	}
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(rawBytes, &object); err != nil {
-		return raw, nil
-	}
-	if object == nil {
-		return raw, nil
-	}
-	if err := validateAIDraftSummary(object, snapshot); err != nil {
-		return raw, err
-	}
-	var claims []Claim
-	if rawClaims, ok := object["claims"]; ok {
-		// Decode the discarded section strictly so model supplied fields cannot
-		// smuggle unknown data through the trusted-facts replacement path.
-		if err := decodeStrict(rawClaims, &claims); err != nil {
-			return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=claims"}
-		}
-	}
-	if len(claims) > 16 {
-		return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=claims"}
-	}
-	for i, claim := range claims {
-		if strings.TrimSpace(claim.Text) == "" || len(claim.Text) > 1200 || len(claim.Citations) == 0 || len(claim.Citations) > 12 || hasSensitiveText(claim.Text) {
-			return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=claims=claim_index=" + itoa(i)}
-		}
-		if !validAssertionLevel(claim.AssertionLevel) {
-			return raw, &validationErr{code: "OUTPUT_VALIDATION_SEMANTICS", detail: "field_path=claims.assertion_level=claim_index=" + itoa(i) + "=claimed_assertion_level=UNSUPPORTED"}
-		}
-		// Validate references at the weakest level solely to enforce existence,
-		// kind, exposure and run/workload scope. Do not infer a level from the
-		// model's wording: this entire section is discarded below.
-		if err := validateCitationsDetailed(claim.Citations, snapshot, "POTENTIAL", "claims.citations", i); err != nil {
-			return raw, err
-		}
-	}
-	// Keep the public result shape stable while ensuring no model claim reaches
-	// decodeResult. Trusted facts are installed only after that validation
-	// succeeds in execute(). Summary is also a backend-owned posture statement:
-	// a model's mixed natural-language summary cannot safely be assigned one
-	// assertion level by the generic validator.
-	object["claims"] = json.RawMessage("[]")
-	trustedSummary, trustedSummaryCitations := trustedPostureSummary(snapshot)
-	encodedSummary, err := json.Marshal(trustedSummary)
-	if err != nil {
-		return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=summary"}
-	}
-	encodedSummaryCitations, err := json.Marshal(trustedSummaryCitations)
-	if err != nil {
-		return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=summary_citations"}
-	}
-	object["summary"] = encodedSummary
-	object["summary_citations"] = encodedSummaryCitations
-	encoded, err := json.Marshal(object)
-	if err != nil {
-		return raw, &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=claims"}
-	}
-	return string(encoded), nil
-}
-
-func validateAIDraftSummary(object map[string]json.RawMessage, snapshot safeSnapshot) error {
-	rawSummary, ok := object["summary"]
-	if !ok {
-		return &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=summary"}
-	}
-	var summary string
-	if err := decodeStrict(rawSummary, &summary); err != nil {
-		return &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=summary"}
-	}
-	if strings.TrimSpace(summary) == "" || len(summary) > 1600 || hasSensitiveText(summary) {
-		return &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=summary"}
-	}
-	if safeConclusionWords.MatchString(summary) || containsUnsupportedConfirmedAssertion(summary) {
-		return &validationErr{code: "OUTPUT_VALIDATION_SAFETY", detail: "field_path=summary"}
-	}
-	if (snapshot.Q5 == nil || !snapshot.Q5.Authoritative) && lowRiskWords.MatchString(summary) {
-		return &validationErr{code: "OUTPUT_VALIDATION_SAFETY", detail: "field_path=summary"}
-	}
-	rawCitations, ok := object["summary_citations"]
-	if !ok {
-		return &validationErr{code: "OUTPUT_VALIDATION_CITATION_REQUIRED", detail: "field_path=summary_citations"}
-	}
-	var citations []Citation
-	if err := decodeStrict(rawCitations, &citations); err != nil {
-		return &validationErr{code: "OUTPUT_VALIDATION_SCHEMA", detail: "field_path=summary_citations"}
-	}
-	if len(citations) == 0 || !hasCitation(citations, "ANALYSIS_RUN", snapshot.Run.AnalysisRunID) {
-		return &validationErr{code: "OUTPUT_VALIDATION_CITATION_REQUIRED", detail: "field_path=summary_citations"}
-	}
-	// The model summary is an untrusted draft. Validate only citation scope,
-	// kind and exposure here; its words are never assigned an assertion level.
-	return validateCitationsDetailed(citations, snapshot, "POTENTIAL", "summary_citations")
-}
-
 // trustedPostureSummary is intentionally a small, deterministic projection of
 // the authorized snapshot. It describes state and coverage only; it does not
 // infer runtime compromise or a risk level from prose. The AnalysisRun
 // citation is the canonical reference for these run-scoped facts.
 func trustedPostureSummary(snapshot safeSnapshot) (string, []Citation) {
-	parts := []string{"Authorized AnalysisRun status is " + snapshot.Run.Status + "."}
+	parts := []string{"授权 AnalysisRun 的状态为 " + string(snapshot.Run.Status) + "。"}
 	if snapshot.Q5 == nil || !snapshot.Q5.Authoritative {
-		parts = append(parts, "No authoritative RiskDecision is available.")
+		parts = append(parts, "当前快照没有权威 RiskDecision。")
 	}
 	if snapshot.Q1 == nil || !snapshot.Q1.CompleteCoverage || snapshot.Q1.ScanStatus == "FAILED" {
-		parts = append(parts, "Q1 coverage is incomplete or unavailable.")
+		parts = append(parts, "Q1 覆盖不完整或不可用。")
 	}
 	if snapshot.Q2 == nil || !snapshot.Q2.CompleteCoverage || snapshot.Q2.ScannerStatus == "FAILED" {
-		parts = append(parts, "Q2 coverage is incomplete or unavailable.")
+		parts = append(parts, "Q2 覆盖不完整或不可用。")
 	}
 	if snapshot.Q3 == nil || !snapshot.Q3.CompleteCoverage || !snapshot.Q3.RBACCompleteCoverage || (snapshot.Q3.Network != nil && !snapshot.Q3.Network.CompleteCoverage) {
-		parts = append(parts, "Q3 coverage is incomplete or unavailable.")
+		parts = append(parts, "Q3 覆盖不完整或不可用。")
 	}
 	if !hasTrustedRuntimeIncident(snapshot) {
-		parts = append(parts, "No verified current runtime incident is available in this snapshot.")
+		parts = append(parts, "当前快照中没有经过验证的有效 Runtime Incident。")
 	} else {
-		parts = append(parts, "The authorized snapshot includes verified current runtime incident records.")
+		parts = append(parts, "当前快照包含经过验证的 Runtime Incident 记录。")
 	}
 	return strings.Join(parts, " "), []Citation{{Kind: "ANALYSIS_RUN", ID: snapshot.Run.AnalysisRunID}}
 }
@@ -417,10 +371,6 @@ func hasTrustedRuntimeIncident(snapshot safeSnapshot) bool {
 		}
 	}
 	return false
-}
-
-func decodeTrustedPostureResult(raw string, snapshot safeSnapshot) (Result, error) {
-	return validateResult([]byte(strings.TrimSpace(raw)), snapshot, true)
 }
 
 func validateTrustedFacts(snapshot safeSnapshot) error {

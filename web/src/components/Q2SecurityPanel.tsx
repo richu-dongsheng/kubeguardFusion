@@ -2,10 +2,9 @@ import type {
   AnalysisRunResponse,
   ProfileSkeleton,
   Q2ScanProfile,
-  StageAnalysisState,
   WorkloadSummary,
 } from '../api/types'
-import { riskLevelLabel, stageStateLabel } from '../format'
+import { riskLevelLabel, stageStateClass, stageStateFromRunStatus, stageStateLabel } from '../format'
 
 interface Props {
   workload: WorkloadSummary
@@ -17,10 +16,25 @@ interface Props {
 const q2StageName = 'Q2'
 
 export function Q2SecurityPanel({ workload, run, profile, analyzing }: Props) {
-  const savedStage = profile?.stage_analysis.find((stage) => stage.stage === q2StageName)
-  const runningStage = run?.stage_statuses.find((stage) => stage.stage === q2StageName)
-  const stageState = (savedStage?.state ?? runningStage?.status ?? (analyzing ? 'RUNNING' : 'NOT_ANALYZED')) as StageAnalysisState
+  const profileStages = Array.isArray(profile?.stage_analysis) ? profile.stage_analysis : undefined
+  const runStages = Array.isArray(run?.stage_statuses) ? run.stage_statuses : undefined
+  const savedStage = profileStages?.find((stage) => stage.stage === q2StageName)
+  const runningStage = runStages?.find((stage) => stage.stage === q2StageName)
+  const runningState = stageStateFromRunStatus(runningStage?.status)
+  const stageState = (() => {
+    if (savedStage) return savedStage.state
+    if (runningState !== 'UNKNOWN') return runningState
+    if (analyzing) return 'RUNNING'
+    if (run) return run.status === 'PENDING' || run.status === 'RUNNING' ? run.status : 'UNKNOWN'
+    return profile ? 'UNKNOWN' : 'NOT_ANALYZED'
+  })()
   const scan = profile?.q2_scan
+  const findings = Array.isArray(scan?.findings) ? scan.findings : undefined
+  const skippedResources = Array.isArray(scan?.skipped_resources) ? scan.skipped_resources : undefined
+  const diagnostics = Array.isArray(scan?.diagnostics) ? scan.diagnostics : undefined
+  const visibleFindings = (findings ?? []).slice(0, 10)
+  const visibleSkippedResources = (skippedResources ?? []).slice(0, 10)
+  const visibleDiagnostics = (diagnostics ?? []).slice(0, 12)
   const currentUID = workload.uid || workload.workload_ref.uid
   const basisUID = scan?.workload_uid || profile?.analysis_basis?.workload_uid
   const identityChanged = Boolean(currentUID && basisUID && currentUID !== basisUID)
@@ -30,7 +44,7 @@ export function Q2SecurityPanel({ workload, run, profile, analyzing }: Props) {
       <div className="row row-between">
         <h3 id="q2-security-title">Q2 部署安全 Deployment Security</h3>
         <div className="row row-wrap">
-          <span className={`badge ${stageBadgeClass(stageState)}`}>
+          <span className={`badge ${stageStateClass(stageState)}`}>
             阶段：{stageStateLabel(stageState)}
           </span>
           {scan && <span className={`badge ${scannerStatusClass(scan)}`}>扫描器：{scan.scanner_status}</span>}
@@ -64,7 +78,7 @@ export function Q2SecurityPanel({ workload, run, profile, analyzing }: Props) {
             <dt>扫描器 Finding 数</dt>
             <dd>{scan.finding_count}（其中 UNKNOWN Severity：{scan.unknown_severity_count}）</dd>
             <dt>Fusion Finding 数</dt>
-            <dd>{scan.findings.length}</dd>
+            <dd>{findings ? findings.length : '未知'}</dd>
             <dt>绑定 Workload UID</dt>
             <dd className="mono small">{scan.workload_uid}</dd>
             <dt>Generation / ResourceVersion</dt>
@@ -73,37 +87,45 @@ export function Q2SecurityPanel({ workload, run, profile, analyzing }: Props) {
 
           <ScanConclusion scan={scan} />
 
-          {scan.skipped_resources.length > 0 && (
+          {skippedResources === undefined ? (
+            <p className="warn-text">未覆盖资源列表未返回（UNKNOWN）；覆盖缺口需复核。</p>
+          ) : skippedResources.length > 0 && (
             <div className="q2-diagnostics">
               <strong>未覆盖资源</strong>
               <ul>
-                {scan.skipped_resources.map((item, index) => (
+                {visibleSkippedResources.map((item, index) => (
                   <li key={`${item.kind ?? 'resource'}-${item.namespace ?? ''}-${item.name ?? index}`}>
                     {item.kind || '资源'} {item.namespace && `${item.namespace}/`}{item.name || ''}：{item.reason}
                   </li>
                 ))}
               </ul>
+              {skippedResources.length > visibleSkippedResources.length && <p className="muted small">仅显示前 {visibleSkippedResources.length} / {skippedResources.length} 个未覆盖资源。</p>}
             </div>
           )}
 
-          {scan.diagnostics.length > 0 && (
+          {diagnostics === undefined ? (
+            <p className="warn-text">Q2 诊断列表未返回（UNKNOWN）；覆盖状态需复核。</p>
+          ) : diagnostics.length > 0 && (
             <div className="q2-diagnostics">
               <strong>安全诊断</strong>
               <ul>
-                {scan.diagnostics.map((item, index) => (
+                {visibleDiagnostics.map((item, index) => (
                   <li key={`${item.source}-${item.code}-${index}`}>
                     <span className="mono">{item.code}</span>：{item.message}
                     {item.count ? `（${item.count} 条）` : ''}
                   </li>
                 ))}
               </ul>
+              {diagnostics.length > visibleDiagnostics.length && <p className="muted small">仅显示前 {visibleDiagnostics.length} / {diagnostics.length} 条诊断。</p>}
             </div>
           )}
 
-          {scan.findings.length > 0 ? (
+          {findings === undefined ? (
+            <p className="warn-text">Q2 Fusion Finding 列表未返回（UNKNOWN）；不能据此判断 Finding 数量。</p>
+          ) : findings.length > 0 ? (
             <div className="q2-findings">
               <h4>发现的风险条件 Findings（不是最终风险决策）</h4>
-              {scan.findings.map((finding) => (
+              {visibleFindings.map((finding) => (
                 <article className="q2-finding" key={finding.finding_id}>
                   <div className="row row-wrap">
                     <span className={`badge ${severityClass(finding.severity)}`}>
@@ -125,6 +147,7 @@ export function Q2SecurityPanel({ workload, run, profile, analyzing }: Props) {
                   <p className="muted small">Finding {finding.finding_id} ↔ Evidence {finding.evidence_id}</p>
                 </article>
               ))}
+              {findings.length > visibleFindings.length && <p className="muted small">仅展示前 {visibleFindings.length} / {findings.length} 条 Finding；已保留总数与覆盖结论。</p>}
             </div>
           ) : scan.finding_count > 0 ? (
             <p className="warn-text">
@@ -136,6 +159,8 @@ export function Q2SecurityPanel({ workload, run, profile, analyzing }: Props) {
         <p className="muted">Q2 尚未运行（NOT_ANALYZED）。这不代表安全。</p>
       ) : stageState === 'PENDING' || stageState === 'RUNNING' ? (
         <p className="muted">正在读取 Deployment 并运行 KubeGuard-Lite…</p>
+      ) : stageState === 'UNKNOWN' ? (
+        <p className="warn-text">Q2 阶段状态未知且没有可展示的扫描证据；不能据此判断覆盖或安全。</p>
       ) : (
         <p className="error-text">
           Q2 未能产生可展示的扫描证据。{savedStage?.note || runningStage?.error || '不能据此判断为无风险。'}
@@ -169,13 +194,6 @@ function scannerStatusClass(scan: Q2ScanProfile): string {
   if (scan.scanner_status === 'FAILED') return 'badge-bad'
   if (scan.scanner_status === 'PARTIAL' || !scan.complete_coverage || scan.unknown_severity_count > 0) return 'badge-warn'
   return 'badge-ok'
-}
-
-function stageBadgeClass(state: StageAnalysisState): string {
-  if (state === 'SUCCEEDED') return 'badge-ok'
-  if (state === 'FAILED') return 'badge-bad'
-  if (state === 'STALE') return 'badge-warn'
-  return 'badge-neutral'
 }
 
 function severityClass(severity: string): string {

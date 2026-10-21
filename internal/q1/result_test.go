@@ -23,7 +23,7 @@ func mapperInputs(vulnerabilities ...Vulnerability) (domain.AnalysisRun, Outcome
 	basis := domain.AnalysisBasis{WorkloadUID: "uid-1", WorkloadGeneration: 2, WorkloadResourceVersion: "17", ImageDigests: []string{mapperDigest}}
 	image := domain.ImageRef{Registry: "ghcr.io", Repository: "example/api", Digest: mapperDigest}
 	report := &ImageScanReport{SchemaVersion: 2, ArtifactName: "ghcr.io/example/api@" + mapperDigest,
-		RepoDigests: []string{"ghcr.io/example/api@" + mapperDigest}, Vulnerabilities: vulnerabilities}
+		RepoDigests: []string{"ghcr.io/example/api@" + mapperDigest}, ResultCount: 1, VulnerabilityTargetCount: 1, Vulnerabilities: vulnerabilities}
 	unknown := 0
 	for _, vulnerability := range vulnerabilities {
 		if isUnknownSeverity(vulnerability.Severity) {
@@ -39,7 +39,7 @@ func mapperInputs(vulnerabilities ...Vulnerability) (domain.AnalysisRun, Outcome
 	run := domain.AnalysisRun{AnalysisRunID: "run-test-1", WorkloadRef: ref, InputBasis: &basis}
 	outcome := Outcome{
 		AnalysisRunID: run.AnalysisRunID, WorkloadRef: ref, Basis: basis, Status: status,
-		CompleteCoverage: complete, Scanner: ScannerMetadata{Version: "0.75.0", DatabaseVersion: "2"},
+		CompleteCoverage: complete, Scanner: ScannerMetadata{Version: "0.75.0", DatabaseVersion: "2", DatabaseUpdatedAt: "2026-10-12T09:00:00Z"},
 		Images: []ImageAssessment{{Image: image, RuntimeConfirmed: true, ScanStatus: ImageScanCompleted,
 			Signature: SignatureResult{Status: SignatureVerified, PolicyType: "PUBLIC_KEY"}, Report: report,
 			Occurrences: []ImageOccurrence{{PodName: "api-0", ContainerName: "api", IdentitySource: "RUNTIME_IMAGE_ID"}}}},
@@ -158,5 +158,36 @@ func TestInvalidSeverityFailsMappingWithoutEvidence(t *testing.T) {
 	run, outcome := mapperInputs(Vulnerability{ID: "CVE-2026-1234", Severity: "SEVERE", Package: "invalid"})
 	if _, err := mapper.Map(run, outcome); !errors.Is(err, ErrInvalidSeverity) {
 		t.Fatalf("Map() error = %v, want ErrInvalidSeverity", err)
+	}
+}
+
+func TestResultMapperRejectsCompleteCoverageWithoutVulnerabilityTarget(t *testing.T) {
+	mapper, _ := NewResultMapper(&testIDs{})
+	run, outcome := mapperInputs()
+	outcome.Images[0].Report.ResultCount = 0
+	outcome.Images[0].Report.VulnerabilityTargetCount = 0
+	if _, err := mapper.Map(run, outcome); !errors.Is(err, ErrInvalidOutcome) {
+		t.Fatalf("Map() error = %v, want ErrInvalidOutcome", err)
+	}
+}
+
+func TestDatabaseFreshnessDiagnosticDistinguishesMissingInvalidAndExpired(t *testing.T) {
+	at := time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name     string
+		metadata ScannerMetadata
+		want     string
+	}{
+		{name: "missing", metadata: ScannerMetadata{DatabaseVersion: "2"}, want: DiagnosticDatabaseMetadataMissing},
+		{name: "invalid timestamp", metadata: ScannerMetadata{DatabaseVersion: "2", DatabaseUpdatedAt: "not-a-time"}, want: DiagnosticDatabaseMetadataMissing},
+		{name: "expired", metadata: ScannerMetadata{DatabaseVersion: "2", DatabaseUpdatedAt: at.Add(-DefaultVulnerabilityFreshnessMaxAge - time.Second).Format(time.RFC3339Nano)}, want: DiagnosticDatabaseStale},
+		{name: "fresh", metadata: ScannerMetadata{DatabaseVersion: "2", DatabaseUpdatedAt: at.Add(-time.Hour).Format(time.RFC3339Nano)}, want: ""},
+		{name: "Trivy CLI timestamp", metadata: ScannerMetadata{DatabaseVersion: "2", DatabaseUpdatedAt: at.Add(-time.Hour).Format("2006-01-02 15:04:05.999999999 -0700 MST")}, want: ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := DatabaseFreshnessDiagnostic(tt.metadata, at); got != tt.want {
+				t.Fatalf("diagnostic=%q want=%q", got, tt.want)
+			}
+		})
 	}
 }

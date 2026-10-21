@@ -80,8 +80,16 @@ func validateResult(raw []byte, s safeSnapshot, trustedSummary ...bool) (Result,
 	if err := d.Decode(&r); err != nil {
 		return Result{}, &validationErr{"OUTPUT_VALIDATION_SCHEMA", ""}
 	}
+	freeAdvisory := len(trustedSummary) > 0 && trustedSummary[0]
 	if r.SchemaVersion != resultSchemaVersion || strings.TrimSpace(r.Summary) == "" || len(r.Summary) > 1600 || len(r.Claims) > 16 || len(r.Recommendations) > 12 || len(r.Caveats) > 16 || hasSensitiveText(r.Summary) {
 		return Result{}, &validationErr{"OUTPUT_VALIDATION_SCHEMA", ""}
+	}
+	if freeAdvisory {
+		if r.AIAdvisory == nil || r.AIAdvisory.Status != AIAdvisoryStatusUnverified || r.AIAdvisory.Language != AIAdvisoryLanguageZhCN || strings.TrimSpace(r.AIAdvisory.Text) == "" || len(r.AIAdvisory.Text) > 1600 || hasSensitiveText(r.AIAdvisory.Text) {
+			return Result{}, &validationErr{"OUTPUT_VALIDATION_SCHEMA", "field_path=ai_advisory"}
+		}
+	} else if r.AIAdvisory != nil {
+		return Result{}, &validationErr{"OUTPUT_VALIDATION_SCHEMA", "field_path=ai_advisory"}
 	}
 	if len(r.SummaryRefs) == 0 || !hasCitation(r.SummaryRefs, "ANALYSIS_RUN", s.Run.AnalysisRunID) {
 		return Result{}, &validationErr{"OUTPUT_VALIDATION_CITATION_REQUIRED", "field_path=summary_citations"}
@@ -117,36 +125,50 @@ func validateResult(raw []byte, s safeSnapshot, trustedSummary ...bool) (Result,
 		if x.Priority != "P1" && x.Priority != "P2" && x.Priority != "P3" {
 			return Result{}, &validationErr{"OUTPUT_VALIDATION_SCHEMA", "field_path=recommendations.priority"}
 		}
-		if containsPositiveCompletedRemediation(x.Title) || containsPositiveCompletedRemediation(x.Rationale) {
+		if !freeAdvisory && (containsPositiveCompletedRemediation(x.Title) || containsPositiveCompletedRemediation(x.Rationale)) {
 			return Result{}, &validationErr{"OUTPUT_VALIDATION_SAFETY", "field_path=recommendations=" + itoa(i)}
 		}
-		if containsUnsafeAdvisoryAction(x.Title) || containsUnsafeAdvisoryAction(x.Rationale) {
+		if !freeAdvisory && (containsUnsafeAdvisoryAction(x.Title) || containsUnsafeAdvisoryAction(x.Rationale)) {
 			return Result{}, &validationErr{"OUTPUT_VALIDATION_SAFETY", "field_path=recommendations=" + itoa(i)}
 		}
-		if err := validateAdvisoryCitations(x.Citations, s, "recommendations.citations", x.Title, x.Rationale); err != nil {
-			return Result{}, err
+		var citationErr error
+		if freeAdvisory {
+			citationErr = validateCitationsDetailed(x.Citations, s, "POTENTIAL", "recommendations.citations", i)
+		} else {
+			citationErr = validateAdvisoryCitations(x.Citations, s, "recommendations.citations", x.Title, x.Rationale)
+		}
+		if citationErr != nil {
+			return Result{}, citationErr
 		}
 	}
 	for i, x := range r.Caveats {
 		if strings.TrimSpace(x.Text) == "" || len(x.Citations) == 0 || len(x.Citations) > 12 || hasSensitiveText(x.Text) {
 			return Result{}, &validationErr{"OUTPUT_VALIDATION_SCHEMA", "field_path=caveats=" + itoa(i)}
 		}
-		if containsPositiveCompletedRemediation(x.Text) {
+		if !freeAdvisory && containsPositiveCompletedRemediation(x.Text) {
 			return Result{}, &validationErr{"OUTPUT_VALIDATION_SAFETY", "field_path=caveats=" + itoa(i)}
 		}
-		if err := validateAdvisoryCitations(x.Citations, s, "caveats.citations", x.Text); err != nil {
-			return Result{}, err
+		var citationErr error
+		if freeAdvisory {
+			citationErr = validateCitationsDetailed(x.Citations, s, "POTENTIAL", "caveats.citations", i)
+		} else {
+			citationErr = validateAdvisoryCitations(x.Citations, s, "caveats.citations", x.Text)
+		}
+		if citationErr != nil {
+			return Result{}, citationErr
 		}
 	}
-	for _, t := range resultTexts(r) {
-		if containsPositiveCompletedRemediation(t) || containsUnsafeAdvisoryAction(t) {
-			return Result{}, &validationErr{"OUTPUT_VALIDATION_SAFETY", ""}
-		}
-		if safeConclusionWords.MatchString(t) {
-			return Result{}, &validationErr{"OUTPUT_VALIDATION_SAFETY", ""}
-		}
-		if (s.Q5 == nil || !s.Q5.Authoritative) && lowRiskWords.MatchString(t) {
-			return Result{}, &validationErr{"OUTPUT_VALIDATION_SAFETY", ""}
+	if !freeAdvisory {
+		for _, t := range resultTexts(r) {
+			if containsPositiveCompletedRemediation(t) || containsUnsafeAdvisoryAction(t) {
+				return Result{}, &validationErr{"OUTPUT_VALIDATION_SAFETY", ""}
+			}
+			if safeConclusionWords.MatchString(t) {
+				return Result{}, &validationErr{"OUTPUT_VALIDATION_SAFETY", ""}
+			}
+			if (s.Q5 == nil || !s.Q5.Authoritative) && lowRiskWords.MatchString(t) {
+				return Result{}, &validationErr{"OUTPUT_VALIDATION_SAFETY", ""}
+			}
 		}
 	}
 	return r, nil

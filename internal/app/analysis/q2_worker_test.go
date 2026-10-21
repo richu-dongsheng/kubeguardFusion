@@ -410,6 +410,36 @@ func TestAnalysisRunWorkerWithoutScannerLeavesQ2Unanalyzed(t *testing.T) {
 	}
 }
 
+func TestAnalysisRunExposesOnlyAllowlistedQ1FailureDiagnostic(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		diagnostics []q1module.Diagnostic
+		want        string
+	}{
+		{name: "specific safe diagnostic", diagnostics: []q1module.Diagnostic{{Code: q1module.DiagnosticRegistryUnavailable}}, want: "Q1 scan failed: REGISTRY_UNAVAILABLE"},
+		{name: "unknown diagnostic falls back", diagnostics: []q1module.Diagnostic{{Code: "proxy=http://user:password@private.invalid"}}, want: "Trivy scan returned FAILED"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			scanner := &controlledQ1Scanner{status: q1module.ScanStatusFailed, diagnostics: test.diagnostics}
+			results := &controlledQ1Results{}
+			h := newHarnessWithQ1(t, 1, 8, scanner, results)
+			created, err := h.service.Create(context.Background(), analysis.CreateRequest{Ref: testRef()})
+			if err != nil {
+				t.Fatalf("Create(): %v", err)
+			}
+			run, _ := h.waitForStatus(t, created.AnalysisRunID, domain.RunStatusFailed)
+			if !strings.Contains(run.Error, test.want) {
+				t.Fatalf("AnalysisRun error = %q, want %q", run.Error, test.want)
+			}
+			for _, forbidden := range []string{"user:password", "private.invalid", "proxy="} {
+				if strings.Contains(run.Error, forbidden) {
+					t.Fatalf("AnalysisRun error leaked untrusted diagnostic content: %q", run.Error)
+				}
+			}
+		})
+	}
+}
+
 func TestAnalysisRunWorkerCancellationSettlesRun(t *testing.T) {
 	started := make(chan struct{}, 1)
 	scanner, results := newControlledQ2(kubeguard.StatusCompleted)

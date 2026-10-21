@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	q1module "github.com/richu-dongsheng/kubeguard-fusion/internal/q1"
 	q4incident "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/incident"
 	q4runtime "github.com/richu-dongsheng/kubeguard-fusion/internal/q4/runtime"
 )
@@ -15,7 +16,7 @@ const (
 	EngineVersion      = "0.1.0"
 	PolicyVersion      = "risk-policy-v1"
 	CalibrationVersion = "heuristic-v1.0.0"
-	Q1MaxAge           = 24 * time.Hour
+	Q1MaxAge           = q1module.DefaultVulnerabilityFreshnessMaxAge
 	maxAmplification   = 20
 )
 
@@ -64,6 +65,7 @@ type Q1Context struct {
 	ScanStatus       string
 	CompleteCoverage bool
 	Images           []Q1Image
+	Artifact         []byte
 }
 
 type PodSecurityFacts struct {
