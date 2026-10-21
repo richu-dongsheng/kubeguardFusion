@@ -69,6 +69,21 @@ q2:
 q4:
   runtime_import_dir: "../var/runtime-imports"
 
+# Optional read-only Hubble historical Flow source. The default local setup is
+# disabled. Non-loopback Relay addresses require TLS with normal certificate
+# verification; do not set insecure-skip-verify.
+hubble:
+  enabled: false
+  relay_address: "127.0.0.1:4245"
+  window_seconds: 300
+  timeout_seconds: 10
+  max_flows: 500
+  tls: false
+  ca_file: ""
+  client_cert_file: ""
+  client_key_file: ""
+  server_name: ""
+
 # The read-only Agent is disabled by default. When enabled, configure one exact
 # public HTTPS hostname and set the Agent API bearer token in the process
 # environment. Provider keys can be supplied per request by the authenticated

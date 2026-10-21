@@ -1,6 +1,10 @@
 package cluster
 
-import "github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+import (
+	"time"
+
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+)
 
 // The network snapshots below are a deliberately small, read-only projection
 // of Kubernetes objects. They omit annotations, arbitrary metadata and all
@@ -63,6 +67,8 @@ type NetworkPodSnapshot struct {
 	ResourceVersion string                 `json:"resource_version,omitempty"`
 	Labels          map[string]string      `json:"labels,omitempty"`
 	PodIP           string                 `json:"pod_ip,omitempty"`
+	NodeName        string                 `json:"node_name,omitempty"`
+	CreatedAt       time.Time              `json:"created_at,omitempty"`
 	OwnerRefs       []OwnerRefSnapshot     `json:"owner_refs,omitempty"`
 	ContainerPorts  []NetworkContainerPort `json:"container_ports,omitempty"`
 }

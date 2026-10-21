@@ -500,6 +500,15 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_response_action_audit_action ON response_action_audit(action_id, audit_id)`,
 		},
 	},
+	{
+		Version: 14,
+		Name:    "q3_hubble_flow_evidence_once_per_analysis_run",
+		Statements: []string{
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_q3_hubble_analysis_run
+				ON evidence (analysis_run_id)
+				WHERE source = 'HUBBLE' AND analysis_run_id IS NOT NULL`,
+		},
+	},
 }
 
 // SchemaVersion is the schema version this build expects after migration.

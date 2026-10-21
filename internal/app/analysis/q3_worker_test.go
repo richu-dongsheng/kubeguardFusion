@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
@@ -35,6 +36,7 @@ func (s *controlledQ3Scanner) ScanQ3(_ context.Context, _ analysis.Q3ScanRequest
 type controlledQ3Processor struct {
 	complete           bool
 	additionalEvidence []domain.Evidence
+	outputOnlyEvidence []domain.Evidence
 	calls              int
 	basisSeen          bool
 	mu                 sync.Mutex
@@ -49,8 +51,17 @@ func (p *controlledQ3Processor) ProcessQ3(_ context.Context, run domain.Analysis
 	additional := append([]domain.Evidence(nil), p.additionalEvidence...)
 	for i := range additional {
 		additional[i].AnalysisRunID = run.AnalysisRunID
+		additional[i].SubjectRef = domain.Subject{Kind: domain.SubjectKindWorkload, Workload: &run.WorkloadRef}
 	}
-	return analysis.Q3PersistedResult{Evidence: domain.Evidence{EvidenceID: "evd_q3_test", Source: "RBAC_ANALYZER", AnalysisRunID: run.AnalysisRunID}, AdditionalEvidence: additional, Findings: []domain.Finding{finding}, MetadataPersisted: true, CompleteCoverage: p.complete}, nil
+	outputOnly := append([]domain.Evidence(nil), p.outputOnlyEvidence...)
+	for i := range outputOnly {
+		outputOnly[i].AnalysisRunID = run.AnalysisRunID
+		if outputOnly[i].Source == "HUBBLE" {
+			outputOnly[i].SubjectRef = domain.Subject{Kind: domain.SubjectKindWorkload, Workload: &run.WorkloadRef}
+			outputOnly[i].RawRef = "q3-hubble/" + run.AnalysisRunID + "/" + outputOnly[i].EvidenceID + ".json"
+		}
+	}
+	return analysis.Q3PersistedResult{Evidence: domain.Evidence{EvidenceID: "evd_q3_test", Source: "RBAC_ANALYZER", AnalysisRunID: run.AnalysisRunID, SubjectRef: domain.Subject{Kind: domain.SubjectKindWorkload, Workload: &run.WorkloadRef}}, AdditionalEvidence: additional, OutputOnlyEvidence: outputOnly, Findings: []domain.Finding{finding}, MetadataPersisted: true, CompleteCoverage: p.complete}, nil
 }
 
 func TestAnalysisRunWorkerRunsQ3AndPersistsBasisBeforeResult(t *testing.T) {
@@ -116,6 +127,49 @@ func TestAnalysisRunWorkerKeepsQ3CoverageGapExplicit(t *testing.T) {
 	}
 	if profileStage(profile, "Q3").Note == "" {
 		t.Fatal("Q3 coverage gap missing from safe profile note")
+	}
+}
+
+func TestAnalysisRunLinksHubbleOutputEvidenceWithoutPassingItToQ5(t *testing.T) {
+	scanner, processor := newQ3WorkerFakes(true)
+	networkEvidenceID := "evd_q3_network_hubble_test"
+	hubbleEvidenceID := "evd_q3_hubble_test"
+	workload := testRef()
+	processor.additionalEvidence = []domain.Evidence{{EvidenceID: networkEvidenceID, Source: "NETWORK_ANALYZER", AnalysisRunID: "placeholder", SubjectRef: domain.Subject{Kind: domain.SubjectKindWorkload, Workload: &workload}}}
+	processor.outputOnlyEvidence = []domain.Evidence{{
+		SchemaVersion: domain.SchemaVersion, EvidenceID: hubbleEvidenceID, Source: "HUBBLE", EvidenceType: "NETWORK_FLOW",
+		SubjectRef: domain.Subject{Kind: domain.SubjectKindWorkload, Workload: &workload}, AssertionLevel: domain.AssertionObserved,
+		Redacted: true, CollectedAt: time.Now().UTC(), Producer: "KUBEGUARD_FUSION_Q3_HUBBLE", ProducerVersion: "1",
+		Attributes: map[string]any{"hubble_evidence_id": hubbleEvidenceID, "network_evidence_id": networkEvidenceID},
+	}}
+	runs := newMemoryRuns()
+	finalizer := &capturingQ5Finalizer{runs: runs}
+	h := newHarnessWithScannersAndRunRepository(t, 1, 8, nil, nil, nil, nil, scanner, processor, runs, runs,
+		harnessExtras{q5RuntimeEvidence: emptyQ5RuntimeEvidence{}, q5Finalizer: finalizer})
+	created, err := h.service.Create(context.Background(), analysis.CreateRequest{Ref: testRef()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, _ := h.waitForStatus(t, created.AnalysisRunID, domain.RunStatusPartial, domain.RunStatusFailed)
+	if stageStatus(run, domain.StageQ3) != domain.StageStatusSucceeded {
+		t.Fatalf("Hubble output evidence must not fail Q3 result assembly: %+v", run)
+	}
+	linked := false
+	for _, output := range run.OutputRefs {
+		if output.Type == domain.RefTypeEvidence && output.ID == hubbleEvidenceID {
+			linked = true
+		}
+	}
+	if !linked {
+		t.Fatalf("Hubble Evidence was not linked from AnalysisRun.OutputRefs: %+v", run.OutputRefs)
+	}
+	finalizer.mu.Lock()
+	defer finalizer.mu.Unlock()
+	if !finalizer.called || finalizer.profile.Q5Risk == nil || !finalizer.profile.Q5Risk.Evaluated {
+		t.Fatalf("Q5 evaluation was not completed: called=%v risk=%+v", finalizer.called, finalizer.profile.Q5Risk)
+	}
+	if hasQ5Blocker(finalizer.profile.Q5Risk.Blockers, "EVIDENCE_SOURCE_UNSUPPORTED") {
+		t.Fatalf("Hubble Evidence leaked into the frozen Q5 Evidence source contract: %+v", finalizer.profile.Q5Risk.Blockers)
 	}
 }
 

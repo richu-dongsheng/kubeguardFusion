@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"sort"
 	"strings"
@@ -28,7 +29,13 @@ type NetworkReader interface {
 	GetNetworkSnapshot(context.Context, domain.WorkloadRef) (cluster.NetworkSnapshot, error)
 }
 
-type NetworkAnalyzer struct{ Reader NetworkReader }
+type NetworkAnalyzer struct {
+	Reader       NetworkReader
+	HubbleSource HubbleSource
+	HubbleOwners HubbleWorkloadResolver
+	Hubble       HubbleOptions
+	Logger       *slog.Logger
+}
 
 type PortAssessment struct {
 	ServicePort        int32  `json:"service_port"`
@@ -112,6 +119,7 @@ type NetworkOutcome struct {
 	WorkloadResourceVersion string                              `json:"workload_resource_version"`
 	Complete                bool                                `json:"complete_coverage"`
 	HubbleObserved          bool                                `json:"hubble_observed"`
+	Hubble                  *HubbleCapture                      `json:"hubble,omitempty"`
 	CiliumPolicyCount       int                                 `json:"cilium_policy_count"`
 	ReadStatus              []cluster.NetworkResourceReadStatus `json:"read_status"`
 	Diagnostics             []string                            `json:"diagnostics,omitempty"`
@@ -128,9 +136,10 @@ type NetworkOutcome struct {
 }
 
 type NetworkRequest struct {
-	Ref   domain.WorkloadRef
-	Basis domain.AnalysisBasis
-	RBAC  *Outcome
+	Ref           domain.WorkloadRef
+	Basis         domain.AnalysisBasis
+	RBAC          *Outcome
+	CollectHubble bool
 }
 
 func (a NetworkAnalyzer) Analyze(ctx context.Context, request NetworkRequest) (NetworkOutcome, error) {
@@ -152,7 +161,7 @@ func (a NetworkAnalyzer) Analyze(ctx context.Context, request NetworkRequest) (N
 	out.ResourceVersions = append(out.ResourceVersions, resourceVersion(request.Ref.Cluster, request.Ref.Namespace, "Deployment", "apps/v1", request.Ref.Name, request.Ref.UID, request.Basis.WorkloadGeneration, request.Basis.WorkloadResourceVersion))
 	if a.Reader == nil {
 		out.incomplete("NETWORK_READER_UNAVAILABLE")
-		out.addDiagnostic("HUBBLE_FLOW_EVIDENCE_UNAVAILABLE")
+		out.setHubbleUnavailable(a, request, "HUBBLE_NETWORK_SNAPSHOT_UNAVAILABLE")
 		for _, resource := range []string{"deployment", "namespace", "namespaces", "pods", "replicasets", "services", "endpointslices", "networkpolicies", "cilium_policies"} {
 			out.ReadStatus = append(out.ReadStatus, cluster.NetworkResourceReadStatus{Resource: resource, Complete: false, Code: "NETWORK_READER_UNAVAILABLE"})
 		}
@@ -164,7 +173,7 @@ func (a NetworkAnalyzer) Analyze(ctx context.Context, request NetworkRequest) (N
 			return NetworkOutcome{}, ctx.Err()
 		}
 		out.incomplete("NETWORK_SNAPSHOT_READ_FAILED")
-		out.addDiagnostic("HUBBLE_FLOW_EVIDENCE_UNAVAILABLE")
+		out.setHubbleUnavailable(a, request, "HUBBLE_NETWORK_SNAPSHOT_UNAVAILABLE")
 		for _, resource := range []string{"deployment", "namespace", "namespaces", "pods", "replicasets", "services", "endpointslices", "networkpolicies", "cilium_policies"} {
 			out.ReadStatus = append(out.ReadStatus, cluster.NetworkResourceReadStatus{Resource: resource, Complete: false, Code: "NETWORK_SNAPSHOT_READ_FAILED"})
 		}
@@ -185,7 +194,7 @@ func (a NetworkAnalyzer) Analyze(ctx context.Context, request NetworkRequest) (N
 	}
 	if snapshot.Workload == nil {
 		out.incomplete("NETWORK_DEPLOYMENT_UNAVAILABLE")
-		out.addDiagnostic("HUBBLE_FLOW_EVIDENCE_UNAVAILABLE")
+		out.setHubbleUnavailable(a, request, "HUBBLE_NETWORK_SNAPSHOT_UNAVAILABLE")
 		return out, nil
 	}
 	workload := snapshot.Workload
@@ -260,10 +269,20 @@ func (a NetworkAnalyzer) Analyze(ctx context.Context, request NetworkRequest) (N
 	if out.CiliumPolicyCount > 0 {
 		out.incomplete("CILIUM_POLICY_UNSUPPORTED")
 	}
-	// Hubble evidence is intentionally kept separate from the completeness of
-	// the Kubernetes API snapshot. Absence of observations limits path claims,
-	// but does not make a complete static configuration read incomplete.
-	out.addDiagnostic("HUBBLE_FLOW_EVIDENCE_UNAVAILABLE")
+	// Hubble is an optional observed-flow source. Its status and any captured
+	// events remain separate from static Kubernetes configuration coverage.
+	capture, observed, diagnostics := a.collectHubble(ctx, request, snapshot, targetPods)
+	if err := ctx.Err(); err != nil {
+		return NetworkOutcome{}, err
+	}
+	a.logHubbleCapture(request, capture)
+	if request.CollectHubble || a.Hubble.Enabled {
+		out.Hubble = &capture
+	}
+	out.HubbleObserved = observed
+	for _, code := range diagnostics {
+		out.addDiagnostic(code)
+	}
 
 	for _, service := range snapshot.Services {
 		if service.Type != "ClusterIP" && service.Type != "NodePort" && service.Type != "LoadBalancer" && service.Type != "ExternalName" {
@@ -312,6 +331,37 @@ func (a NetworkAnalyzer) Analyze(ctx context.Context, request NetworkRequest) (N
 	sort.Slice(out.Paths, func(i, j int) bool { return out.Paths[i].Nodes[1].LogicalKey < out.Paths[j].Nodes[1].LogicalKey })
 	sort.Strings(out.Diagnostics)
 	return out, nil
+}
+
+func (a NetworkAnalyzer) logHubbleCapture(request NetworkRequest, capture HubbleCapture) {
+	if a.Logger == nil || (!request.CollectHubble && !a.Hubble.Enabled) {
+		return
+	}
+	attrs := []any{"status", capture.Status, "flow_count", capture.FlowCount, "lost_events", capture.LostEvents, "truncated", capture.Truncated}
+	if len(capture.DiagnosticCodes) > 0 {
+		attrs = append(attrs, "diagnostic_codes", capture.DiagnosticCodes)
+	}
+	switch capture.Status {
+	case HubbleStatusObserved:
+		a.Logger.Info("Q3 Hubble Flow collection completed", attrs...)
+	case HubbleStatusEmpty:
+		a.Logger.Debug("Q3 Hubble query returned no Flow", attrs...)
+	case HubbleStatusPartial, HubbleStatusUnavailable, HubbleStatusTimeout:
+		a.Logger.Warn("Q3 Hubble Flow collection is incomplete", attrs...)
+	}
+}
+
+func (o *NetworkOutcome) setHubbleUnavailable(analyzer NetworkAnalyzer, request NetworkRequest, code string) {
+	if !analyzer.Hubble.Enabled {
+		o.addDiagnostic("HUBBLE_FLOW_EVIDENCE_UNAVAILABLE")
+		return
+	}
+	if request.CollectHubble {
+		capture := newHubbleCapture(HubbleStatusUnavailable)
+		capture.DiagnosticCodes = []string{code}
+		o.Hubble = &capture
+		o.addDiagnostic(code)
+	}
 }
 
 func (o *NetworkOutcome) incomplete(code string) {

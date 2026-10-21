@@ -51,6 +51,30 @@ func TestDefaultsAreUsable(t *testing.T) {
 	if cfg.Agent.Enabled {
 		t.Error("Agent provider calls must be disabled by default")
 	}
+	if cfg.Hubble.Enabled {
+		t.Error("Hubble collection must be disabled by default")
+	}
+}
+
+func TestHubbleRelayConfigurationRequiresTLSOffLoopbackAndBoundsQuery(t *testing.T) {
+	cfg := config.Default()
+	cfg.Hubble.Enabled = true
+	cfg.Hubble.RelayAddress = "127.0.0.1:4245"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("loopback development Relay config rejected: %v", err)
+	}
+	cfg.Hubble.RelayAddress = "192.0.2.10:4245"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("non-loopback Relay without TLS passed validation")
+	}
+	cfg.Hubble.TLS = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("non-loopback Relay with TLS rejected: %v", err)
+	}
+	cfg.Hubble.MaxFlows = 5001
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("unbounded Hubble Flow limit passed validation")
+	}
 }
 
 func TestAgentRequiresExactPublicHTTPSDomainAndIndependentEnvironmentNames(t *testing.T) {

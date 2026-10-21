@@ -328,7 +328,7 @@ func networkWorkloadSnapshot(clusterName string, d *appsv1.Deployment) *cluster.
 }
 
 func networkPodSnapshot(clusterName string, pod *corev1.Pod) cluster.NetworkPodSnapshot {
-	out := cluster.NetworkPodSnapshot{Cluster: clusterName, Namespace: pod.Namespace, Name: pod.Name, UID: string(pod.UID), ResourceVersion: pod.ResourceVersion, Labels: copyLabels(pod.Labels), PodIP: pod.Status.PodIP, OwnerRefs: ownerRefs(pod.OwnerReferences), ContainerPorts: []cluster.NetworkContainerPort{}}
+	out := cluster.NetworkPodSnapshot{Cluster: clusterName, Namespace: pod.Namespace, Name: pod.Name, UID: string(pod.UID), ResourceVersion: pod.ResourceVersion, Labels: copyLabels(pod.Labels), PodIP: pod.Status.PodIP, NodeName: pod.Spec.NodeName, CreatedAt: safeTime(pod.CreationTimestamp), OwnerRefs: ownerRefs(pod.OwnerReferences), ContainerPorts: []cluster.NetworkContainerPort{}}
 	for _, c := range append(append([]corev1.Container(nil), pod.Spec.InitContainers...), pod.Spec.Containers...) {
 		for _, p := range c.Ports {
 			out.ContainerPorts = append(out.ContainerPorts, cluster.NetworkContainerPort{Name: p.Name, Port: p.ContainerPort, Protocol: string(defaultProtocol(p.Protocol))})

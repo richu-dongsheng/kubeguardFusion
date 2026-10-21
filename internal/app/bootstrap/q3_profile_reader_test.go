@@ -91,6 +91,139 @@ func TestQ3ProfileReaderReturnsVerifiedPermissionsAndPotentialFindings(t *testin
 	}
 }
 
+func TestQ3FakeHubbleSourceFlowsThroughSQLiteAndProfile(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	db, err := sqlite.Open(ctx, sqlite.Options{Path: filepath.Join(t.TempDir(), "q3-hubble-profile.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ref := domain.WorkloadRef{SchemaVersion: domain.SchemaVersion, Cluster: "demo", Namespace: "payments", Kind: "Deployment", Name: "api", UID: "deployment-uid", APIVersion: "apps/v1"}
+	sa := q3ProfileVersion(ref.Cluster, ref.Namespace, "ServiceAccount", "v1", "runtime", "sa-uid", "sa-rv")
+	basis := domain.AnalysisBasis{WorkloadUID: ref.UID, WorkloadGeneration: 3, WorkloadResourceVersion: "workload-rv", ServiceAccount: &sa, CollectedAt: now}
+	run := domain.AnalysisRun{SchemaVersion: domain.SchemaVersion, AnalysisRunID: "run_q3_hubble_profile", RunType: domain.RunTypeFullAnalysis, WorkloadRef: ref, StartedAt: now, Status: domain.RunStatusRunning, RequestedBy: "TEST", StageStatuses: []domain.StageRunStatus{{Stage: domain.StageQ3, Status: domain.StageStatusRunning, Freshness: domain.FreshnessFresh}}, InputBasis: &basis, OutputRefs: []domain.ObjectRef{}}
+	if err := db.Repositories().AnalysisRuns.Save(ctx, run); err != nil {
+		t.Fatalf("save run: %v", err)
+	}
+
+	snapshot := cluster.NetworkSnapshot{
+		Workload: &cluster.NetworkWorkloadSnapshot{Ref: ref, Generation: basis.WorkloadGeneration, ResourceVersion: basis.WorkloadResourceVersion,
+			TemplateLabels: map[string]string{"app": "api"}, PodSelector: cluster.LabelSelectorSnapshot{MatchLabels: map[string]string{"app": "api"}}},
+		Namespace:   &cluster.NamespaceSnapshot{Cluster: ref.Cluster, Name: ref.Namespace, UID: "ns-uid", ResourceVersion: "ns-rv", CreatedAt: now.Add(-time.Hour)},
+		Namespaces:  []cluster.NamespaceSnapshot{{Cluster: ref.Cluster, Name: ref.Namespace, UID: "ns-uid", ResourceVersion: "ns-rv", CreatedAt: now.Add(-time.Hour)}},
+		ReplicaSets: []cluster.ReplicaSetSnapshot{{Cluster: ref.Cluster, Namespace: ref.Namespace, Name: "api-rs", UID: "rs-uid", ResourceVersion: "rs-rv", OwnerRefs: []cluster.OwnerRefSnapshot{{Kind: "Deployment", Name: ref.Name, UID: ref.UID, Controller: true}}}},
+		Pods:        []cluster.NetworkPodSnapshot{{Cluster: ref.Cluster, Namespace: ref.Namespace, Name: "api-0", UID: "pod-uid", ResourceVersion: "pod-rv", Labels: map[string]string{"app": "api"}, PodIP: "10.1.0.9", NodeName: "node-a", CreatedAt: now.Add(-time.Hour), OwnerRefs: []cluster.OwnerRefSnapshot{{Kind: "ReplicaSet", Name: "api-rs", UID: "rs-uid", Controller: true}}}},
+		Services:    []cluster.NetworkServiceSnapshot{}, EndpointSlices: []cluster.NetworkEndpointSliceSnapshot{}, Policies: []cluster.NetworkPolicySnapshot{}, CiliumPolicies: []cluster.CiliumPolicySnapshot{},
+		ReadStatus: []cluster.NetworkResourceReadStatus{{Resource: "deployment", Complete: true}, {Resource: "namespace", Complete: true}, {Resource: "namespaces", Complete: true}, {Resource: "pods", Complete: true}, {Resource: "replicasets", Complete: true}, {Resource: "services", Complete: true}, {Resource: "endpointslices", Complete: true}, {Resource: "networkpolicies", Complete: true}, {Resource: "cilium_policies", Complete: true}},
+	}
+	port := uint32(8080)
+	flow := q3module.HubbleFlow{UUID: "hubble-flow-1", ObservedAt: now.Add(-time.Second), NodeName: "node-a", Protocol: "TCP", Verdict: q3module.HubbleVerdictForwarded,
+		Source:      q3module.HubbleEndpoint{IP: "10.2.0.4", Namespace: "client", PodName: "client-0", Port: &port},
+		Destination: q3module.HubbleEndpoint{IP: "10.1.0.9", Namespace: ref.Namespace, PodName: "api-0", Port: &port}}
+	hubbleSource := &profileFakeHubbleSource{result: q3module.HubbleCollection{Flows: []q3module.HubbleFlow{flow}, Nodes: []q3module.HubbleNodeStatus{{NodeName: "node-a", Status: "AVAILABLE"}}}}
+	owners := &profileFakeHubbleOwners{ref: ref}
+	analyzer := q3module.NetworkAnalyzer{Reader: profileNetworkReader{snapshot: snapshot}, HubbleSource: hubbleSource, HubbleOwners: owners,
+		Hubble: q3module.HubbleOptions{Enabled: true, Window: time.Minute, Timeout: time.Second, MaxFlows: 50, Clock: profileHubbleClock(now)}}
+	outcome, err := analyzer.Analyze(ctx, q3module.NetworkRequest{Ref: ref, Basis: basis, CollectHubble: true})
+	if err != nil {
+		t.Fatalf("analyze fake Hubble Source: %v", err)
+	}
+	if !outcome.Complete || !outcome.HubbleObserved || outcome.Hubble == nil || outcome.Hubble.FlowCount != 1 || outcome.Hubble.Flows[0].TargetPodUIDs[0] != "pod-uid" {
+		t.Fatalf("fake Source result did not carry an observed, UID-bound Flow: %+v", outcome)
+	}
+	basis.NetworkPolicies, basis.Services = outcome.NetworkPolicies, outcome.Services
+	basis.EndpointSlices, basis.Namespaces = outcome.EndpointSlices, outcome.Namespaces
+	run.InputBasis = &basis
+	if err := db.Repositories().AnalysisRuns.Update(ctx, run); err != nil {
+		t.Fatalf("update persisted AnalysisBasis: %v", err)
+	}
+	raw, err := evidence.New(evidence.Options{Root: filepath.Join(t.TempDir(), "q3-hubble-evidence"), MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	processor := q3module.NetworkResultService{Mapper: q3module.NetworkResultMapper{IDs: idgen.New(clock.System{}), Clock: clock.System{}}, Raw: raw, Writer: db}
+	persisted, err := processor.Process(ctx, run, outcome)
+	if err != nil {
+		t.Fatalf("persist fake Hubble result: %v", err)
+	}
+	if persisted.HubbleEvidence == nil || persisted.HubbleEvidence.Source != "HUBBLE" || persisted.HubbleEvidence.AssertionLevel != domain.AssertionObserved {
+		t.Fatalf("expected workload-scoped Hubble Evidence: %+v", persisted.HubbleEvidence)
+	}
+	rows, err := db.Repositories().Evidence.ListByAnalysisRun(ctx, run.AnalysisRunID)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("network/Hubble Evidence transaction incomplete: rows=%d err=%v", len(rows), err)
+	}
+	profile := analysis.ProfileSkeleton{AnalysisRunID: run.AnalysisRunID, Profile: domain.WorkloadSecurityProfile{WorkloadRef: ref}, AnalysisBasis: &basis}
+	reader := q3ProfileReaderAdapter{evidence: db.Repositories().Evidence, findings: db.Repositories().Findings, raw: raw}
+	projection, err := reader.ReadQ3Profile(ctx, profile)
+	if err != nil {
+		t.Fatalf("read Q3 Profile: %v", err)
+	}
+	if projection == nil || projection.Network == nil || !projection.Network.HubbleObserved || projection.Network.Hubble == nil || projection.Network.Hubble.FlowCount != 1 || projection.Network.Hubble.EvidenceID != persisted.HubbleEvidence.EvidenceID || projection.Network.Hubble.Flows[0].TargetPodUIDs[0] != "pod-uid" {
+		t.Fatalf("Profile did not project the verified Hubble capture: %+v", projection)
+	}
+
+	// A same-name Flow with a stale/different Pod IP remains visible as
+	// UNRESOLVED inside the signed Network Artifact, without workload-scoped
+	// OBSERVED Evidence.
+	runUnresolved := run
+	runUnresolved.AnalysisRunID = "run_q3_hubble_unresolved"
+	runUnresolved.OutputRefs = []domain.ObjectRef{}
+	if err := db.Repositories().AnalysisRuns.Save(ctx, runUnresolved); err != nil {
+		t.Fatalf("save unresolved-flow run: %v", err)
+	}
+	unresolvedFlow := flow
+	unresolvedFlow.UUID = "hubble-flow-old-pod"
+	unresolvedFlow.Destination.IP = "10.1.0.99"
+	unresolvedSource := &profileFakeHubbleSource{result: q3module.HubbleCollection{Flows: []q3module.HubbleFlow{unresolvedFlow}, Nodes: []q3module.HubbleNodeStatus{{NodeName: "node-a", Status: "AVAILABLE"}}}}
+	unresolvedAnalyzer := q3module.NetworkAnalyzer{Reader: profileNetworkReader{snapshot: snapshot}, HubbleSource: unresolvedSource, HubbleOwners: owners,
+		Hubble: q3module.HubbleOptions{Enabled: true, Window: time.Minute, Timeout: time.Second, MaxFlows: 50, Clock: profileHubbleClock(now)}}
+	unresolvedOutcome, err := unresolvedAnalyzer.Analyze(ctx, q3module.NetworkRequest{Ref: ref, Basis: basis, CollectHubble: true})
+	if err != nil || unresolvedOutcome.HubbleObserved || unresolvedOutcome.Hubble.Flows[0].Destination.Assignment != q3module.HubbleAssignmentUnresolved {
+		t.Fatalf("stale Pod Flow was not kept explicitly unresolved: outcome=%+v err=%v", unresolvedOutcome.Hubble, err)
+	}
+	unresolvedProcessor := q3module.NetworkResultService{Mapper: q3module.NetworkResultMapper{IDs: idgen.New(clock.System{}), Clock: clock.System{}}, Raw: raw, Writer: db}
+	unresolvedPersisted, err := unresolvedProcessor.Process(ctx, runUnresolved, unresolvedOutcome)
+	if err != nil || unresolvedPersisted.HubbleEvidence != nil {
+		t.Fatalf("unresolved Flow must not produce workload-scoped Evidence: persisted=%+v err=%v", unresolvedPersisted, err)
+	}
+	unresolvedProfile := analysis.ProfileSkeleton{AnalysisRunID: runUnresolved.AnalysisRunID, Profile: domain.WorkloadSecurityProfile{WorkloadRef: ref}, AnalysisBasis: &basis}
+	unresolvedProjection, err := reader.ReadQ3Profile(ctx, unresolvedProfile)
+	if err != nil {
+		t.Fatalf("read unresolved Flow Profile: %v", err)
+	}
+	if unresolvedProjection == nil || unresolvedProjection.Network == nil || unresolvedProjection.Network.HubbleObserved || unresolvedProjection.Network.Hubble == nil || unresolvedProjection.Network.Hubble.EvidenceID != "" || unresolvedProjection.Network.Hubble.Flows[0].Destination.Assignment != string(q3module.HubbleAssignmentUnresolved) {
+		t.Fatalf("Profile lost unresolved source evidence or attributed it to the workload: %+v", unresolvedProjection)
+	}
+}
+
+type profileNetworkReader struct{ snapshot cluster.NetworkSnapshot }
+
+func (r profileNetworkReader) GetNetworkSnapshot(context.Context, domain.WorkloadRef) (cluster.NetworkSnapshot, error) {
+	return r.snapshot, nil
+}
+
+type profileFakeHubbleSource struct{ result q3module.HubbleCollection }
+
+func (s *profileFakeHubbleSource) CollectFlows(context.Context, q3module.HubbleQuery) (q3module.HubbleCollection, error) {
+	return s.result, nil
+}
+
+type profileFakeHubbleOwners struct{ ref domain.WorkloadRef }
+
+func (r *profileFakeHubbleOwners) Refresh(context.Context, string) error { return nil }
+func (r *profileFakeHubbleOwners) Resolve(_ context.Context, pod cluster.PodSnapshot) (domain.WorkloadRef, error) {
+	if pod.UID != "pod-uid" || len(pod.OwnerRefs) != 1 || pod.OwnerRefs[0].UID != "rs-uid" || !pod.OwnerRefs[0].Controller {
+		return domain.WorkloadRef{}, errors.New("unexpected Pod owner chain")
+	}
+	return r.ref, nil
+}
+
+type profileHubbleClock time.Time
+
+func (c profileHubbleClock) Now() time.Time { return time.Time(c) }
+
 func q3ProfileVersion(clusterName, namespace, kind, apiVersion, name, uid, rv string) domain.ResourceVersion {
 	return domain.ResourceVersion{Ref: &domain.K8sResourceRef{Cluster: clusterName, Namespace: namespace, Kind: kind, Name: name, UID: uid, APIVersion: apiVersion}, UID: uid, ResourceVersion: rv}
 }

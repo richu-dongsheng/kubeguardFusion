@@ -798,7 +798,9 @@ func (a *App) initQ3Services() (analysis.LiveQ3Scanner, analysis.Q3ResultProcess
 		return unavailableLiveQ3Scanner{code: "RBAC_READ_UNAVAILABLE"}, q3ResultProcessorAdapter{service: results}, nil
 	}
 	networkReader, _ := a.Cluster.(cluster.NetworkReader)
-	return q3ScannerAdapter{analyzer: q3module.Analyzer{Reader: reader}, networkAnalyzer: q3module.NetworkAnalyzer{Reader: networkReader}, clock: a.Clock}, q3ResultProcessorAdapter{service: results, networkService: networkResults}, nil
+	hubbleOptions := q3module.HubbleOptions{Enabled: a.Config.Hubble.Enabled, Window: time.Duration(a.Config.Hubble.WindowSeconds) * time.Second, Timeout: time.Duration(a.Config.Hubble.TimeoutSeconds) * time.Second, MaxFlows: a.Config.Hubble.MaxFlows, Clock: a.Clock}
+	networkAnalyzer := q3module.NetworkAnalyzer{Reader: networkReader, HubbleOwners: a.OwnerResolver, Hubble: hubbleOptions, Logger: a.Logger}
+	return q3ScannerAdapter{analyzer: q3module.Analyzer{Reader: reader}, networkAnalyzer: networkAnalyzer, clock: a.Clock}, q3ResultProcessorAdapter{service: results, networkService: networkResults}, nil
 }
 
 type unavailableLiveQ3Scanner struct{ code string }
@@ -838,7 +840,7 @@ func (a q3ScannerAdapter) ScanQ3(ctx context.Context, request analysis.Q3ScanReq
 		code := "CONTEXT_CANCELLED"
 		return analysis.Q3ScanOutcome{Failure: &analysis.Q3ScanFailure{Code: code}}
 	}
-	network, networkErr := a.networkAnalyzer.Analyze(ctx, q3module.NetworkRequest{Ref: request.Ref, Basis: request.Basis, RBAC: &outcome})
+	network, networkErr := a.networkAnalyzer.Analyze(ctx, q3module.NetworkRequest{Ref: request.Ref, Basis: request.Basis, RBAC: &outcome, CollectHubble: a.networkAnalyzer.Hubble.Enabled})
 	if networkErr != nil {
 		code := "NETWORK_ANALYSIS_FAILED"
 		if errors.Is(networkErr, q3module.ErrNetworkBasisMismatch) {
@@ -959,6 +961,9 @@ func (a q3ResultProcessorAdapter) ProcessQ3(ctx context.Context, run domain.Anal
 	}
 	if networkPersisted.MetadataPersisted {
 		combined.AdditionalEvidence = []domain.Evidence{networkPersisted.Evidence}
+		if networkPersisted.HubbleEvidence != nil {
+			combined.OutputOnlyEvidence = append(combined.OutputOnlyEvidence, *networkPersisted.HubbleEvidence)
+		}
 		combined.Findings = append(combined.Findings, networkPersisted.Findings...)
 	}
 	if networkErr != nil {

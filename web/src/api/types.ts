@@ -309,12 +309,55 @@ export interface Q3PotentialPath {
   sensitive_rule: string;
 }
 
+export interface Q3HubbleEndpointProfile {
+  ip?: string;
+  namespace?: string;
+  pod_name?: string;
+  node_name?: string;
+  port?: number | null;
+  workload_uid?: string;
+  assignment: 'RESOLVED' | 'UNRESOLVED' | 'OUTSIDE_ANALYSIS_SCOPE' | string;
+}
+
+export interface Q3HubbleFlowProfile {
+  flow_id: string;
+  uuid?: string;
+  observed_at?: string;
+  node_name?: string;
+  source: Q3HubbleEndpointProfile;
+  destination: Q3HubbleEndpointProfile;
+  protocol?: string;
+  verdict: 'FORWARDED' | 'DROPPED' | 'UNKNOWN' | string;
+  drop_reason?: string;
+  target_pod_uids?: string[] | null;
+}
+
+export interface Q3HubbleCaptureProfile {
+  status: 'DISABLED' | 'NOT_REQUESTED' | 'OBSERVED' | 'EMPTY' | 'UNAVAILABLE' | 'TIMEOUT' | 'PARTIAL' | string;
+  window_start?: string;
+  window_end?: string;
+  collected_at?: string;
+  requested_limit?: number;
+  received_count: number;
+  flow_count: number;
+  deduplicated_count: number;
+  out_of_scope_count: number;
+  lost_events: number;
+  truncated: boolean;
+  nodes: Array<{ node_name: string; status: string; code?: string }> | null;
+  target_pods: Array<{ namespace: string; pod_name: string; pod_uid: string; pod_ip: string; created_at: string }> | null;
+  flows: Q3HubbleFlowProfile[] | null;
+  diagnostic_codes: string[] | null;
+  evidence_id?: string;
+}
+
 export interface Q3NetworkProfile {
   complete_coverage: boolean;
   evidence_id: string;
   evidence_summary: string;
   artifact_schema_version: string;
   hubble_observed: boolean;
+  hubble?: Q3HubbleCaptureProfile | null;
   cilium_policy_count: number;
   diagnostics: string[] | null;
   read_status: Array<{ resource: string; complete: boolean; code?: string }> | null;

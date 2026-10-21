@@ -27,6 +27,9 @@ type Q3ScanOutcome struct {
 type Q3PersistedResult struct {
 	Evidence           domain.Evidence
 	AdditionalEvidence []domain.Evidence
+	// OutputOnlyEvidence is persisted and linked from AnalysisRun.OutputRefs,
+	// but is intentionally excluded from the frozen Q5 Evidence input contract.
+	OutputOnlyEvidence []domain.Evidence
 	Findings           []domain.Finding
 	RiskContext        risk.Q3Context
 	MetadataPersisted  bool

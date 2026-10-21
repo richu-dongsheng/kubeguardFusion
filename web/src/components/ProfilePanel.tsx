@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { AnalysisRunResponse, ProfileSkeleton, StageAnalysisState, WorkloadSummary } from '../api/types'
+import type { AnalysisRunResponse, ProfileSkeleton, Q3HubbleCaptureProfile, Q3HubbleEndpointProfile, StageAnalysisState, WorkloadSummary } from '../api/types'
 import {
   NO_RISK_CONCLUSION,
   NO_RISK_CONCLUSION_NOTE,
@@ -269,6 +269,7 @@ export function Q3Details({ profile, state }: { profile?: ProfileSkeleton; state
               <Metric label="Service" value={services ? String(services.length) : '未知'} />
               <Metric label="Potential Path" value={paths ? String(paths.length) : '未知'} />
             </div>
+            <HubbleFlowPanel capture={network.hubble} observed={network.hubble_observed} />
             {readStatus && readStatus.length > 0 && <div className="chip-list">{visibleReadStatus.map((item) => <span className="badge badge-neutral" key={item.resource}>{item.resource}: {item.complete ? '已读取' : item.code || '不完整'}</span>)}</div>}
             {readStatus && readStatus.length > visibleReadStatus.length && <p className="muted small">仅显示前 {visibleReadStatus.length} / {readStatus.length} 项资源读取状态。</p>}
             {policies ? policies.length === 0 ? <p className="muted">本次投影未列出 NetworkPolicy；请结合网络覆盖状态判断，列表为空不代表网络隔离有效。</p> : <>
@@ -304,6 +305,45 @@ export function Q3Details({ profile, state }: { profile?: ProfileSkeleton; state
         </section>
       </>}
     </div>
+  )
+}
+
+function HubbleFlowPanel({ capture, observed }: { capture?: Q3HubbleCaptureProfile | null; observed: boolean }) {
+  const flows = Array.isArray(capture?.flows) ? capture.flows : undefined
+  const nodes = Array.isArray(capture?.nodes) ? capture.nodes : undefined
+  const diagnostics = Array.isArray(capture?.diagnostic_codes) ? capture.diagnostic_codes : undefined
+  const visibleFlows = (flows ?? []).slice(0, 20)
+  const endpointLabel = (endpoint: Q3HubbleEndpointProfile) => {
+    const pod = endpoint.pod_name ? `${endpoint.namespace ? `${endpoint.namespace}/` : ''}${endpoint.pod_name}` : 'Pod 未解析'
+    const port = endpoint.port ? `:${endpoint.port}` : ''
+    return `${pod} (${endpoint.ip || 'IP 未知'}${port}) · ${endpoint.assignment}`
+  }
+
+  return (
+    <section className="nested-card" aria-label="Hubble 流量观测">
+      <div className="row row-between row-wrap"><h4>Hubble 实际流量观测</h4><span className="badge badge-neutral">状态：{capture?.status ?? (observed ? 'OBSERVED' : 'UNKNOWN')}</span></div>
+      {!capture ? <p className="muted">本次没有 Hubble 采集投影；这不代表没有流量或策略安全。</p> : <>
+        <div className="metric-grid">
+          <Metric label="Flow 数量" value={String(capture.flow_count)} />
+          <Metric label="丢失事件" value={String(capture.lost_events)} />
+          <Metric label="去重数量" value={String(capture.deduplicated_count)} />
+          <Metric label="范围外事件" value={String(capture.out_of_scope_count)} />
+        </div>
+        {capture.window_start && capture.window_end && <p className="muted small">查询窗口：{capture.window_start} 至 {capture.window_end}{capture.truncated ? ' · 结果已截断' : ''}</p>}
+        {nodes && nodes.length > 0 && <div className="chip-list">{nodes.slice(0, 20).map((node) => <span className="badge badge-neutral" key={node.node_name}>{node.node_name}: {node.status}{node.code ? ` · ${node.code}` : ''}</span>)}</div>}
+        {diagnostics && diagnostics.length > 0 && <DiagnosticList title="Hubble 采集诊断" values={diagnostics} />}
+        {!flows ? <UnknownPanel message="Flow 列表未返回；不能据此判断网络安全。" /> : flows.length === 0 ? <p className="muted">该时间窗口没有返回可展示的 Flow；空结果不代表策略允许或网络安全。</p> : <>
+          <div className="table-scroll"><table className="table"><thead><tr><th>时间</th><th>来源</th><th>目标</th><th>协议</th><th>Verdict</th></tr></thead><tbody>
+            {visibleFlows.map((flow) => <tr key={flow.flow_id}>
+              <td>{flow.observed_at || '时间未知'}</td><td>{endpointLabel(flow.source)}</td><td>{endpointLabel(flow.destination)}</td>
+              <td>{flow.protocol || '未知'}</td><td>{flow.verdict}{flow.drop_reason ? ` · ${flow.drop_reason}` : ''}</td>
+            </tr>)}
+          </tbody></table></div>
+          {flows.length > visibleFlows.length && <p className="muted small">仅显示前 {visibleFlows.length} / {flows.length} 条 Flow。</p>}
+        </>}
+        <p className="muted small">FORWARDED / DROPPED 仅描述对应的实测 Flow，不代表全局策略结论。UNRESOLVED 事件不会绑定到当前 Workload。</p>
+      </>}
+    </section>
   )
 }
 

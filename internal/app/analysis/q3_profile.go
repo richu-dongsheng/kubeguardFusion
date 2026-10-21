@@ -1,6 +1,8 @@
 package analysis
 
 import (
+	"time"
+
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
 )
 
@@ -31,17 +33,76 @@ type Q3ScanProfile struct {
 }
 
 type Q3NetworkProfile struct {
-	CompleteCoverage      bool                  `json:"complete_coverage"`
-	EvidenceID            string                `json:"evidence_id"`
-	EvidenceSummary       string                `json:"evidence_summary"`
-	ArtifactSchemaVersion string                `json:"artifact_schema_version"`
-	HubbleObserved        bool                  `json:"hubble_observed"`
-	CiliumPolicyCount     int                   `json:"cilium_policy_count"`
-	Diagnostics           []string              `json:"diagnostics"`
-	ReadStatus            []Q3NetworkReadStatus `json:"read_status"`
-	Services              []Q3NetworkService    `json:"services"`
-	Policies              []Q3NetworkPolicy     `json:"policies"`
-	PotentialPaths        []Q3PotentialPath     `json:"potential_paths"`
+	CompleteCoverage      bool                    `json:"complete_coverage"`
+	EvidenceID            string                  `json:"evidence_id"`
+	EvidenceSummary       string                  `json:"evidence_summary"`
+	ArtifactSchemaVersion string                  `json:"artifact_schema_version"`
+	HubbleObserved        bool                    `json:"hubble_observed"`
+	Hubble                *Q3HubbleCaptureProfile `json:"hubble,omitempty"`
+	CiliumPolicyCount     int                     `json:"cilium_policy_count"`
+	Diagnostics           []string                `json:"diagnostics"`
+	ReadStatus            []Q3NetworkReadStatus   `json:"read_status"`
+	Services              []Q3NetworkService      `json:"services"`
+	Policies              []Q3NetworkPolicy       `json:"policies"`
+	PotentialPaths        []Q3PotentialPath       `json:"potential_paths"`
+}
+
+// These Hubble DTOs are a read-only Profile projection; canonical normalized
+// collection types remain owned by Q3 to avoid an App <-> Q3 import cycle.
+type Q3HubbleCaptureProfile struct {
+	Status            string                `json:"status"`
+	WindowStart       time.Time             `json:"window_start,omitempty,omitzero"`
+	WindowEnd         time.Time             `json:"window_end,omitempty,omitzero"`
+	CollectedAt       time.Time             `json:"collected_at,omitempty,omitzero"`
+	RequestedLimit    int                   `json:"requested_limit,omitempty"`
+	ReceivedCount     int                   `json:"received_count"`
+	FlowCount         int                   `json:"flow_count"`
+	DeduplicatedCount int                   `json:"deduplicated_count"`
+	OutOfScopeCount   int                   `json:"out_of_scope_count"`
+	LostEvents        uint64                `json:"lost_events"`
+	Truncated         bool                  `json:"truncated"`
+	Nodes             []Q3HubbleNodeProfile `json:"nodes"`
+	TargetPods        []Q3HubblePodProfile  `json:"target_pods"`
+	Flows             []Q3HubbleFlowProfile `json:"flows"`
+	DiagnosticCodes   []string              `json:"diagnostic_codes"`
+	EvidenceID        string                `json:"evidence_id,omitempty"`
+}
+
+type Q3HubbleNodeProfile struct {
+	NodeName string `json:"node_name"`
+	Status   string `json:"status"`
+	Code     string `json:"code,omitempty"`
+}
+
+type Q3HubblePodProfile struct {
+	Namespace string    `json:"namespace"`
+	PodName   string    `json:"pod_name"`
+	PodUID    string    `json:"pod_uid"`
+	PodIP     string    `json:"pod_ip"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type Q3HubbleFlowProfile struct {
+	FlowID        string                  `json:"flow_id"`
+	UUID          string                  `json:"uuid,omitempty"`
+	ObservedAt    time.Time               `json:"observed_at,omitempty,omitzero"`
+	NodeName      string                  `json:"node_name,omitempty"`
+	Source        Q3HubbleEndpointProfile `json:"source"`
+	Destination   Q3HubbleEndpointProfile `json:"destination"`
+	Protocol      string                  `json:"protocol,omitempty"`
+	Verdict       string                  `json:"verdict"`
+	DropReason    string                  `json:"drop_reason,omitempty"`
+	TargetPodUIDs []string                `json:"target_pod_uids,omitempty"`
+}
+
+type Q3HubbleEndpointProfile struct {
+	IP          string  `json:"ip,omitempty"`
+	Namespace   string  `json:"namespace,omitempty"`
+	PodName     string  `json:"pod_name,omitempty"`
+	NodeName    string  `json:"node_name,omitempty"`
+	Port        *uint32 `json:"port,omitempty"`
+	WorkloadUID string  `json:"workload_uid,omitempty"`
+	Assignment  string  `json:"assignment"`
 }
 
 type Q3NetworkReadStatus struct {

@@ -883,6 +883,20 @@ func appendPersistedQ3Outputs(run *domain.AnalysisRun, analysisRunID string, res
 		}
 		evidenceByID[evidence.EvidenceID] = evidence
 	}
+	outputOnlyIDs := map[string]bool{}
+	for _, evidence := range result.OutputOnlyEvidence {
+		networkID, linked := evidence.Attributes["network_evidence_id"].(string)
+		networkEvidence, found := evidenceByID[networkID]
+		if !linked || !found || !validQ3OutputOnlyEvidence(evidence, result.Evidence, networkEvidence, analysisRunID) {
+			outputErr = errors.Join(outputErr, errors.New("Q3 output-only Evidence identity is inconsistent"))
+			continue
+		}
+		if _, duplicate := evidenceByID[evidence.EvidenceID]; duplicate || outputOnlyIDs[evidence.EvidenceID] {
+			outputErr = errors.Join(outputErr, errors.New("Q3 persisted result repeats an Evidence ID"))
+			continue
+		}
+		outputOnlyIDs[evidence.EvidenceID] = true
+	}
 	findingsByEvidence := map[string][]domain.Finding{}
 	seenFindings := map[string]bool{}
 	for _, finding := range result.Findings {
@@ -904,7 +918,28 @@ func appendPersistedQ3Outputs(run *domain.AnalysisRun, analysisRunID string, res
 			appendQ3OutputRefs(run, Q3PersistedResult{Evidence: stored, Findings: findingsByEvidence[stored.EvidenceID]})
 		}
 	}
+	for _, evidence := range result.OutputOnlyEvidence {
+		if outputOnlyIDs[evidence.EvidenceID] {
+			appendQ3OutputRefs(run, Q3PersistedResult{Evidence: evidence})
+		}
+	}
 	return outputErr
+}
+
+func validQ3OutputOnlyEvidence(evidence, q3Evidence, networkEvidence domain.Evidence, analysisRunID string) bool {
+	workload, networkWorkload := evidence.SubjectRef.Workload, networkEvidence.SubjectRef.Workload
+	q3Workload := q3Evidence.SubjectRef.Workload
+	if evidence.SchemaVersion != domain.SchemaVersion || evidence.EvidenceID == "" || evidence.Source != "HUBBLE" || evidence.EvidenceType != "NETWORK_FLOW" ||
+		evidence.AnalysisRunID != analysisRunID || evidence.SubjectRef.Kind != domain.SubjectKindWorkload || workload == nil || q3Evidence.SubjectRef.Kind != domain.SubjectKindWorkload || q3Workload == nil ||
+		networkEvidence.Source != "NETWORK_ANALYZER" || networkEvidence.AnalysisRunID != analysisRunID || networkEvidence.SubjectRef.Kind != domain.SubjectKindWorkload || networkWorkload == nil ||
+		!sameWorkloadIdentity(*workload, *networkWorkload) || evidence.AssertionLevel != domain.AssertionObserved || evidence.Sensitive || !evidence.Redacted ||
+		evidence.Producer != "KUBEGUARD_FUSION_Q3_HUBBLE" || evidence.ProducerVersion != "1" || evidence.CollectedAt.IsZero() ||
+		evidence.RawRef != "q3-hubble/"+analysisRunID+"/"+evidence.EvidenceID+".json" || !sameWorkloadIdentity(*workload, *q3Workload) {
+		return false
+	}
+	linkedNetworkID, networkOK := evidence.Attributes["network_evidence_id"].(string)
+	linkedHubbleID, hubbleOK := evidence.Attributes["hubble_evidence_id"].(string)
+	return networkOK && linkedNetworkID == networkEvidence.EvidenceID && hubbleOK && linkedHubbleID == evidence.EvidenceID
 }
 
 func appendQ4IncidentOutputRefs(run *domain.AnalysisRun, result q4incident.Analysis) {
@@ -1311,6 +1346,11 @@ func appendQ3OutputRefs(run *domain.AnalysisRun, result Q3PersistedResult) {
 	}
 	add(domain.ObjectRef{Type: domain.RefTypeEvidence, ID: result.Evidence.EvidenceID})
 	for _, evidence := range result.AdditionalEvidence {
+		if evidence.EvidenceID != "" {
+			add(domain.ObjectRef{Type: domain.RefTypeEvidence, ID: evidence.EvidenceID})
+		}
+	}
+	for _, evidence := range result.OutputOnlyEvidence {
 		if evidence.EvidenceID != "" {
 			add(domain.ObjectRef{Type: domain.RefTypeEvidence, ID: evidence.EvidenceID})
 		}

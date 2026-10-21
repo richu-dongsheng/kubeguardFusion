@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage"
@@ -56,7 +57,7 @@ func (s *Store) SaveQ3Result(ctx context.Context, evidence domain.Evidence, find
 // SaveQ3NetworkResult inserts one network Evidence and its Findings atomically.
 // The v7 source-scoped unique index allows the same AnalysisRun to retain its
 // independent RBAC result from migration v6.
-func (s *Store) SaveQ3NetworkResult(ctx context.Context, evidence domain.Evidence, findings []domain.Finding) error {
+func (s *Store) SaveQ3NetworkResult(ctx context.Context, evidence domain.Evidence, hubbleEvidence *domain.Evidence, findings []domain.Finding) error {
 	if err := requireContext(ctx); err != nil {
 		return err
 	}
@@ -65,6 +66,18 @@ func (s *Store) SaveQ3NetworkResult(ctx context.Context, evidence domain.Evidenc
 	}
 	if err := validateQ3NetworkResult(evidence, findings); err != nil {
 		return err
+	}
+	if hubbleEvidence != nil {
+		hubbleEvidenceID, _ := evidence.Attributes["hubble_evidence_id"].(string)
+		hubbleObserved, _ := evidence.Attributes["hubble_observed"].(bool)
+		if !hubbleObserved || hubbleEvidenceID != hubbleEvidence.EvidenceID {
+			return fmt.Errorf("%w: Q3 network Evidence does not authorize linked Hubble Evidence", storage.ErrInvalidArgument)
+		}
+		if err := validateQ3HubbleEvidence(*hubbleEvidence, evidence); err != nil {
+			return err
+		}
+	} else if hubbleEvidenceID, _ := evidence.Attributes["hubble_evidence_id"].(string); hubbleEvidenceID != "" {
+		return fmt.Errorf("%w: Q3 network Evidence references missing Hubble Evidence", storage.ErrInvalidArgument)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -76,6 +89,14 @@ func (s *Store) SaveQ3NetworkResult(ctx context.Context, evidence domain.Evidenc
 	}
 	if err := insertEvidence(ctx, tx, evidence); err != nil {
 		return err
+	}
+	if hubbleEvidence != nil {
+		if err := validateQ3AnalysisRunBinding(ctx, tx, *hubbleEvidence); err != nil {
+			return err
+		}
+		if err := insertEvidence(ctx, tx, *hubbleEvidence); err != nil {
+			return err
+		}
 	}
 	for _, finding := range findings {
 		if err := insertFinding(ctx, tx, finding); err != nil {
@@ -106,7 +127,7 @@ func validateQ3AnalysisRunBinding(ctx context.Context, tx *sql.Tx, e domain.Evid
 		return errors.New("sqlite: decode persisted Q3 AnalysisBasis")
 	}
 	ref := e.SubjectRef.Workload
-	if persistedRun.AnalysisRunID != e.AnalysisRunID || persistedRun.WorkloadRef.Kind != "Deployment" || persistedRun.WorkloadRef.APIVersion != "apps/v1" || ref.Cluster == "" || ref.Namespace == "" || !sameWorkloadRef(&persistedRun.WorkloadRef, ref) || ref.UID == "" || ref.UID != persistedBasis.WorkloadUID || persistedRun.InputBasis == nil || !sameQ3Basis(*persistedRun.InputBasis, persistedBasis) || (e.Source == "NETWORK_ANALYZER" && !sameQ3NetworkBasis(*persistedRun.InputBasis, persistedBasis)) {
+	if persistedRun.AnalysisRunID != e.AnalysisRunID || persistedRun.WorkloadRef.Kind != "Deployment" || persistedRun.WorkloadRef.APIVersion != "apps/v1" || ref.Cluster == "" || ref.Namespace == "" || !sameWorkloadRef(&persistedRun.WorkloadRef, ref) || ref.UID == "" || ref.UID != persistedBasis.WorkloadUID || persistedRun.InputBasis == nil || !sameQ3Basis(*persistedRun.InputBasis, persistedBasis) || ((e.Source == "NETWORK_ANALYZER" || e.Source == "HUBBLE") && !sameQ3NetworkBasis(*persistedRun.InputBasis, persistedBasis)) {
 		return fmt.Errorf("%w: Q3 Evidence workload identity mismatch", storage.ErrConflict)
 	}
 	if !validQ3Basis(persistedBasis, *ref) {
@@ -124,7 +145,7 @@ func validateQ3AnalysisRunBinding(ctx context.Context, tx *sql.Tx, e domain.Evid
 	if err := json.Unmarshal(encoded, &evidenceBasis); err != nil {
 		return fmt.Errorf("%w: invalid Q3 Evidence basis", storage.ErrInvalidArgument)
 	}
-	if !sameQ3Basis(evidenceBasis, persistedBasis) || (e.Source == "NETWORK_ANALYZER" && !sameQ3NetworkBasis(evidenceBasis, persistedBasis)) {
+	if !sameQ3Basis(evidenceBasis, persistedBasis) || ((e.Source == "NETWORK_ANALYZER" || e.Source == "HUBBLE") && !sameQ3NetworkBasis(evidenceBasis, persistedBasis)) {
 		return fmt.Errorf("%w: Q3 Evidence basis does not match persisted AnalysisBasis", storage.ErrConflict)
 	}
 	if e.Source == "NETWORK_ANALYZER" {
@@ -141,6 +162,20 @@ func validateQ3AnalysisRunBinding(ctx context.Context, tx *sql.Tx, e domain.Evid
 			if err := json.Unmarshal([]byte(document), &rbacEvidence); err != nil || !sameWorkloadRef(rbacEvidence.SubjectRef.Workload, e.SubjectRef.Workload) {
 				return fmt.Errorf("%w: Q3 network Evidence references unrelated RBAC Evidence", storage.ErrConflict)
 			}
+		}
+	}
+	if e.Source == "HUBBLE" {
+		networkEvidenceID, ok := e.Attributes["network_evidence_id"].(string)
+		if !ok || networkEvidenceID == "" {
+			return fmt.Errorf("%w: Hubble Evidence network link is invalid", storage.ErrConflict)
+		}
+		var document string
+		if err := tx.QueryRowContext(ctx, `SELECT doc FROM evidence WHERE evidence_id=? AND analysis_run_id=? AND source='NETWORK_ANALYZER'`, networkEvidenceID, e.AnalysisRunID).Scan(&document); err != nil {
+			return fmt.Errorf("%w: Hubble Evidence references missing network Evidence", storage.ErrConflict)
+		}
+		var networkEvidence domain.Evidence
+		if err := json.Unmarshal([]byte(document), &networkEvidence); err != nil || !sameWorkloadRef(networkEvidence.SubjectRef.Workload, e.SubjectRef.Workload) {
+			return fmt.Errorf("%w: Hubble Evidence references unrelated network Evidence", storage.ErrConflict)
 		}
 	}
 	return nil
@@ -323,7 +358,15 @@ func validateQ3NetworkResult(e domain.Evidence, findings []domain.Finding) error
 	if _, err := hex.DecodeString(digest); err != nil {
 		return fmt.Errorf("%w: Q3 network Evidence digest invalid", storage.ErrInvalidArgument)
 	}
-	allowed := map[string]bool{"artifact_schema_version": true, "artifact_sha256": true, "analysis_basis": true, "finding_count": true, "complete_coverage": true, "diagnostic_codes": true, "cilium_policy_count": true, "hubble_observed": true, "rbac_evidence_id": true}
+	hubbleEvidenceID, ok := e.Attributes["hubble_evidence_id"].(string)
+	if !ok || (hubbleEvidenceID != "" && strings.ContainsAny(hubbleEvidenceID, "\x00\r\n")) {
+		return fmt.Errorf("%w: Q3 network Hubble Evidence reference invalid", storage.ErrInvalidArgument)
+	}
+	hubbleObserved, ok := e.Attributes["hubble_observed"].(bool)
+	if !ok || hubbleObserved != (hubbleEvidenceID != "") {
+		return fmt.Errorf("%w: Q3 network Hubble observation link is inconsistent", storage.ErrInvalidArgument)
+	}
+	allowed := map[string]bool{"artifact_schema_version": true, "artifact_sha256": true, "analysis_basis": true, "finding_count": true, "complete_coverage": true, "diagnostic_codes": true, "cilium_policy_count": true, "hubble_observed": true, "rbac_evidence_id": true, "hubble_evidence_id": true}
 	if len(e.Attributes) != len(allowed) {
 		return fmt.Errorf("%w: invalid Q3 network Evidence attributes", storage.ErrInvalidArgument)
 	}
@@ -347,6 +390,99 @@ func validateQ3NetworkResult(e domain.Evidence, findings []domain.Finding) error
 		}
 	}
 	return nil
+}
+
+func validateQ3HubbleEvidence(e, network domain.Evidence) error {
+	if e.SchemaVersion != domain.SchemaVersion || e.EvidenceID == "" || e.Source != "HUBBLE" || e.EvidenceType != "NETWORK_FLOW" || e.AnalysisRunID != network.AnalysisRunID || e.RawRef != "q3-hubble/"+e.AnalysisRunID+"/"+e.EvidenceID+".json" || e.SubjectRef.Kind != domain.SubjectKindWorkload || !sameWorkloadRef(e.SubjectRef.Workload, network.SubjectRef.Workload) || e.SubjectRef.Image != nil || e.SubjectRef.Resource != nil || e.AssertionLevel != domain.AssertionObserved || e.Sensitive || !e.Redacted || e.CollectedAt.IsZero() || e.Producer != "KUBEGUARD_FUSION_Q3_HUBBLE" || e.ProducerVersion != "1" {
+		return fmt.Errorf("%w: invalid Q3 Hubble Evidence", storage.ErrInvalidArgument)
+	}
+	sha, ok := e.Attributes["artifact_sha256"].(string)
+	if !ok || len(sha) != 64 {
+		return fmt.Errorf("%w: Q3 Hubble artifact digest missing", storage.ErrInvalidArgument)
+	}
+	if _, err := hex.DecodeString(sha); err != nil {
+		return fmt.Errorf("%w: Q3 Hubble artifact digest invalid", storage.ErrInvalidArgument)
+	}
+	allowed := map[string]bool{"artifact_sha256": true, "analysis_basis": true, "capture_status": true, "window_start": true, "window_end": true, "flow_count": true, "forwarded_count": true, "dropped_count": true, "lost_events": true, "truncated": true, "hubble_evidence_id": true, "network_evidence_id": true}
+	if len(e.Attributes) != len(allowed) {
+		return fmt.Errorf("%w: invalid Q3 Hubble Evidence attributes", storage.ErrInvalidArgument)
+	}
+	for key := range e.Attributes {
+		if !allowed[key] {
+			return fmt.Errorf("%w: invalid Q3 Hubble Evidence attributes", storage.ErrInvalidArgument)
+		}
+	}
+	if e.Attributes["hubble_evidence_id"] != e.EvidenceID || e.Attributes["network_evidence_id"] != network.EvidenceID {
+		return fmt.Errorf("%w: Q3 Hubble Evidence links are inconsistent", storage.ErrInvalidArgument)
+	}
+	if _, ok := e.Attributes["analysis_basis"]; !ok {
+		return fmt.Errorf("%w: Q3 Hubble AnalysisBasis missing", storage.ErrInvalidArgument)
+	}
+	captureStatus, ok := e.Attributes["capture_status"].(string)
+	if !ok || (captureStatus != "OBSERVED" && captureStatus != "PARTIAL") {
+		return fmt.Errorf("%w: Q3 Hubble capture status invalid", storage.ErrInvalidArgument)
+	}
+	windowStart, ok := e.Attributes["window_start"].(time.Time)
+	if !ok || windowStart.IsZero() {
+		return fmt.Errorf("%w: Q3 Hubble window start invalid", storage.ErrInvalidArgument)
+	}
+	windowEnd, ok := e.Attributes["window_end"].(time.Time)
+	if !ok || !windowStart.Before(windowEnd) || windowEnd.After(e.CollectedAt) {
+		return fmt.Errorf("%w: Q3 Hubble window end invalid", storage.ErrInvalidArgument)
+	}
+	flowCount, ok := evidenceInt(e.Attributes["flow_count"])
+	if !ok || flowCount <= 0 || flowCount > 5000 {
+		return fmt.Errorf("%w: Q3 Hubble flow count invalid", storage.ErrInvalidArgument)
+	}
+	forwardedCount, ok := evidenceInt(e.Attributes["forwarded_count"])
+	if !ok || forwardedCount > flowCount {
+		return fmt.Errorf("%w: Q3 Hubble forwarded count invalid", storage.ErrInvalidArgument)
+	}
+	droppedCount, ok := evidenceInt(e.Attributes["dropped_count"])
+	if !ok || droppedCount > flowCount || forwardedCount+droppedCount > flowCount {
+		return fmt.Errorf("%w: Q3 Hubble dropped count invalid", storage.ErrInvalidArgument)
+	}
+	if _, ok := evidenceUint(e.Attributes["lost_events"]); !ok {
+		return fmt.Errorf("%w: Q3 Hubble lost event count invalid", storage.ErrInvalidArgument)
+	}
+	if _, ok := e.Attributes["truncated"].(bool); !ok {
+		return fmt.Errorf("%w: Q3 Hubble truncation marker invalid", storage.ErrInvalidArgument)
+	}
+	return nil
+}
+
+func evidenceInt(value any) (int64, bool) {
+	switch v := value.(type) {
+	case int:
+		return int64(v), v >= 0
+	case int32:
+		return int64(v), v >= 0
+	case int64:
+		return v, v >= 0
+	case float64:
+		return int64(v), v >= 0 && float64(int64(v)) == v
+	default:
+		return 0, false
+	}
+}
+
+func evidenceUint(value any) (uint64, bool) {
+	switch v := value.(type) {
+	case uint:
+		return uint64(v), true
+	case uint32:
+		return uint64(v), true
+	case uint64:
+		return v, true
+	case int:
+		return uint64(v), v >= 0
+	case int64:
+		return uint64(v), v >= 0
+	case float64:
+		return uint64(v), v >= 0 && float64(uint64(v)) == v
+	default:
+		return 0, false
+	}
 }
 func sameWorkloadRef(a, b *domain.WorkloadRef) bool {
 	return a != nil && b != nil && a.Cluster == b.Cluster && a.Namespace == b.Namespace && a.Kind == b.Kind && a.Name == b.Name && a.UID == b.UID && a.APIVersion == b.APIVersion

@@ -50,6 +50,7 @@ type Config struct {
 	EvidenceStore EvidenceStoreConfig `yaml:"evidence_store"`
 	Q2            Q2Config            `yaml:"q2"`
 	Q1            Q1Config            `yaml:"q1"`
+	Hubble        HubbleConfig        `yaml:"hubble"`
 	Q4            Q4Config            `yaml:"q4"`
 	Agent         AgentConfig         `yaml:"agent"`
 	Response      ResponseConfig      `yaml:"response"`
@@ -154,6 +155,24 @@ type Q4Config struct {
 	RuntimeImportDir string `yaml:"runtime_import_dir"`
 }
 
+// HubbleConfig bounds the optional read-only historical Relay query. Phase A
+// wires this configuration and source contract; the official gRPC transport
+// is installed separately once its dependency is approved.
+type HubbleConfig struct {
+	Enabled        bool   `yaml:"enabled"`
+	RelayAddress   string `yaml:"relay_address"`
+	WindowSeconds  int    `yaml:"window_seconds"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+	MaxFlows       int    `yaml:"max_flows"`
+	TLS            bool   `yaml:"tls"`
+	CAFile         string `yaml:"ca_file"`
+	ClientCertFile string `yaml:"client_cert_file"`
+	ClientKeyFile  string `yaml:"client_key_file"`
+	ServerName     string `yaml:"server_name"`
+}
+
+func (c HubbleConfig) Configured() bool { return c.Enabled }
+
 // AgentConfig enables the explicitly opt-in, read-only LLM assistant. Secret
 // values are read only from the named environment variables at bootstrap.
 type AgentConfig struct {
@@ -232,7 +251,8 @@ func Default() Config {
 		EvidenceStore: EvidenceStoreConfig{
 			MaxBytes: DefaultEvidenceMaxBytes,
 		},
-		Q4: Q4Config{RuntimeImportDir: "./var/runtime-imports"},
+		Q4:     Q4Config{RuntimeImportDir: "./var/runtime-imports"},
+		Hubble: HubbleConfig{WindowSeconds: 300, TimeoutSeconds: 10, MaxFlows: 500},
 		Agent: AgentConfig{
 			ProviderAPIKeyEnv:     "KGF_AGENT_PROVIDER_API_KEY",
 			APIBearerTokenEnv:     "KGF_AGENT_API_TOKEN",
@@ -369,6 +389,9 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.Q4.RuntimeImportDir) == "" || strings.ContainsRune(c.Q4.RuntimeImportDir, '\x00') {
 		return errors.New("config: q4.runtime_import_dir must be a valid directory path")
 	}
+	if err := c.Hubble.validate(); err != nil {
+		return err
+	}
 	if (strings.TrimSpace(c.Q1.CertificateIdentity) == "") != (strings.TrimSpace(c.Q1.OIDCIssuer) == "") ||
 		(strings.TrimSpace(c.Q1.CosignPublicKeyPath) != "" && strings.TrimSpace(c.Q1.CertificateIdentity) != "") {
 		return errors.New("config: q1 requires exactly one complete Cosign trust policy")
@@ -466,6 +489,54 @@ func validEnvName(value string) bool {
 		}
 	}
 	return true
+}
+
+func (c HubbleConfig) validate() error {
+	if c.WindowSeconds < 1 || c.WindowSeconds > 3600 || c.TimeoutSeconds < 1 || c.TimeoutSeconds > 120 || c.MaxFlows < 1 || c.MaxFlows > 5000 {
+		return errors.New("config: hubble window, timeout, or flow limit is outside supported bounds")
+	}
+	if strings.ContainsAny(c.RelayAddress+c.ServerName, "\x00\r\n") || strings.ContainsRune(c.CAFile, '\x00') || strings.ContainsRune(c.ClientCertFile, '\x00') || strings.ContainsRune(c.ClientKeyFile, '\x00') {
+		return errors.New("config: hubble settings contain an invalid character")
+	}
+	certConfigured := strings.TrimSpace(c.ClientCertFile) != ""
+	keyConfigured := strings.TrimSpace(c.ClientKeyFile) != ""
+	if certConfigured != keyConfigured {
+		return errors.New("config: hubble client certificate and key must be configured together")
+	}
+	if !c.Enabled && strings.TrimSpace(c.RelayAddress) == "" {
+		if c.TLS || strings.TrimSpace(c.CAFile+c.ClientCertFile+c.ClientKeyFile+c.ServerName) != "" {
+			return errors.New("config: hubble TLS options require a relay_address")
+		}
+		return nil
+	}
+	host, port, err := net.SplitHostPort(strings.TrimSpace(c.RelayAddress))
+	if err != nil || strings.TrimSpace(host) == "" || port == "" {
+		return errors.New("config: hubble.relay_address must be an explicit host:port")
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return errors.New("config: hubble.relay_address port is invalid")
+	}
+	local := strings.EqualFold(host, "localhost")
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		local = true
+	}
+	if c.Enabled && !local && !c.TLS {
+		return errors.New("config: non-loopback Hubble Relay requires TLS")
+	}
+	if !c.TLS && (strings.TrimSpace(c.CAFile) != "" || certConfigured || strings.TrimSpace(c.ServerName) != "") {
+		return errors.New("config: hubble TLS options require tls: true")
+	}
+	for _, path := range []string{c.CAFile, c.ClientCertFile, c.ClientKeyFile} {
+		if strings.TrimSpace(path) == "" {
+			continue
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil || info.IsDir() {
+			return errors.New("config: configured Hubble TLS file is unavailable")
+		}
+	}
+	return nil
 }
 
 func validDNSName(value string) bool {
@@ -611,6 +682,9 @@ func (c *Config) resolvePaths() error {
 	}
 	c.Q1.CosignPublicKeyPath = resolveOptionalPath(baseDir, c.Q1.CosignPublicKeyPath)
 	c.Q4.RuntimeImportDir = resolvePath(baseDir, c.Q4.RuntimeImportDir)
+	c.Hubble.CAFile = resolveOptionalPath(baseDir, c.Hubble.CAFile)
+	c.Hubble.ClientCertFile = resolveOptionalPath(baseDir, c.Hubble.ClientCertFile)
+	c.Hubble.ClientKeyFile = resolveOptionalPath(baseDir, c.Hubble.ClientKeyFile)
 
 	if c.EvidenceStore.MaxBytes == 0 {
 		c.EvidenceStore.MaxBytes = DefaultEvidenceMaxBytes
@@ -662,6 +736,11 @@ func (c Config) Redacted() Config {
 	out.Q1.CertificateIdentity = redactIfSet(c.Q1.CertificateIdentity)
 	out.Q1.OIDCIssuer = redactIfSet(c.Q1.OIDCIssuer)
 	out.Q4.RuntimeImportDir = redactIfSet(c.Q4.RuntimeImportDir)
+	out.Hubble.RelayAddress = redactIfSet(c.Hubble.RelayAddress)
+	out.Hubble.CAFile = redactIfSet(c.Hubble.CAFile)
+	out.Hubble.ClientCertFile = redactIfSet(c.Hubble.ClientCertFile)
+	out.Hubble.ClientKeyFile = redactIfSet(c.Hubble.ClientKeyFile)
+	out.Hubble.ServerName = redactIfSet(c.Hubble.ServerName)
 	out.Agent.ProviderURL = redactIfSet(c.Agent.ProviderURL)
 	out.Agent.ProviderModel = redactIfSet(c.Agent.ProviderModel)
 	out.Agent.ProviderAllowedDomains = nil

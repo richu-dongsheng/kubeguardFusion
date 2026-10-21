@@ -114,7 +114,7 @@ type Q3ResultWriter interface {
 // Q3NetworkResultWriter persists the network sub-result independently from
 // RBAC while retaining the same AnalysisRun identity and SQLite transaction.
 type Q3NetworkResultWriter interface {
-	SaveQ3NetworkResult(ctx context.Context, evidence domain.Evidence, findings []domain.Finding) error
+	SaveQ3NetworkResult(ctx context.Context, networkEvidence domain.Evidence, hubbleEvidence *domain.Evidence, findings []domain.Finding) error
 }
 
 // Repositories bundles the repositories this layer owns.

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/cluster"
@@ -198,6 +199,63 @@ func TestQ3NetworkPersistenceRejectsMissingRBACEvidenceLink(t *testing.T) {
 	}
 }
 
+func TestQ3HubbleEvidenceAndNetworkEvidenceRollbackTogether(t *testing.T) {
+	ctx := context.Background()
+	db := openQ3Store(t, ctx)
+	ref, run, _, _ := q3PersistenceFixture(t, db)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	snapshot := networkSnapshotFor(ref, 4, "workload-rv")
+	snapshot.Pods[0].CreatedAt = now.Add(-10 * time.Minute)
+	flow := fakeFlow("hubble-rollback-flow", now.Add(-time.Second), HubbleVerdictDropped)
+	flow.Destination.Namespace = ref.Namespace
+	flow.Destination.PodName = snapshot.Pods[0].Name
+	flow.Destination.IP = snapshot.Pods[0].PodIP
+	source := &fakeHubbleSource{collection: HubbleCollection{Flows: []HubbleFlow{flow}, Nodes: []HubbleNodeStatus{{NodeName: "node-1", Status: "AVAILABLE"}}}}
+	owners := &fakeHubbleOwners{ref: ref}
+	analyzer := NetworkAnalyzer{Reader: fixedNetworkReader{snapshot: snapshot}, HubbleSource: source, HubbleOwners: owners,
+		Hubble: HubbleOptions{Enabled: true, Window: time.Minute, Timeout: time.Second, MaxFlows: 10, Clock: fixedHubbleClock(now)}}
+	outcome, err := analyzer.Analyze(ctx, NetworkRequest{Ref: ref, Basis: *run.InputBasis, CollectHubble: true})
+	if err != nil || !outcome.HubbleObserved {
+		t.Fatalf("prepare observed fake Hubble result: outcome=%+v err=%v", outcome, err)
+	}
+	basis := *run.InputBasis
+	basis.NetworkPolicies, basis.Services = outcome.NetworkPolicies, outcome.Services
+	basis.EndpointSlices, basis.Namespaces = outcome.EndpointSlices, outcome.Namespaces
+	run.InputBasis = &basis
+	if err := db.Repositories().AnalysisRuns.Update(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB().ExecContext(ctx, `CREATE TRIGGER fail_hubble_insert BEFORE INSERT ON evidence WHEN NEW.source='HUBBLE' BEGIN SELECT RAISE(ABORT, 'injected Hubble insert failure'); END`); err != nil {
+		t.Fatalf("install rollback trigger: %v", err)
+	}
+	raw, err := evidence.New(evidence.Options{Root: filepath.Join(t.TempDir(), "hubble-rollback-evidence"), MaxBytes: 1 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := NetworkResultService{Mapper: NetworkResultMapper{IDs: idgen.New(clock.System{}), Clock: clock.System{}}, Raw: raw, Writer: db}
+	if _, err := service.Process(ctx, run, outcome); !errors.Is(err, ErrPersistence) {
+		t.Fatalf("Process error=%v, want persistence failure", err)
+	}
+	rows, err := db.Repositories().Evidence.ListByAnalysisRun(ctx, run.AnalysisRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findings, err := db.Repositories().Findings.ListByAnalysisRun(ctx, run.AnalysisRunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := 0
+	_ = filepath.Walk(raw.Root(), func(_ string, info os.FileInfo, walkErr error) error {
+		if walkErr == nil && !info.IsDir() {
+			files++
+		}
+		return nil
+	})
+	if len(rows) != 0 || len(findings) != 0 || files != 0 {
+		t.Fatalf("Hubble subresult failure left partial transaction or artifact: evidence=%d findings=%d files=%d", len(rows), len(findings), files)
+	}
+}
+
 func TestQ3NetworkMapperPreservesReadFailureAndRejectsBasisMismatch(t *testing.T) {
 	ref := networkTestRef()
 	basis := domain.AnalysisBasis{WorkloadUID: ref.UID, WorkloadGeneration: 1, WorkloadResourceVersion: "d-rv"}
@@ -217,6 +275,10 @@ func TestQ3NetworkMapperPreservesReadFailureAndRejectsBasisMismatch(t *testing.T
 	}
 	if mapped.CompleteCoverage || mapped.Evidence.Source != "NETWORK_ANALYZER" || strings.Contains(string(mapped.Artifact), "private endpoint") || strings.Contains(string(mapped.Artifact), "credential detail") {
 		t.Fatalf("network failure evidence lost explicit safe semantics: %+v", mapped)
+	}
+	legacyArtifactBytes := []byte(strings.Replace(string(mapped.Artifact), `"artifact_schema_version":"1.1"`, `"artifact_schema_version":"1.0"`, 1))
+	if legacyArtifact, legacyErr := DecodeNetworkArtifact(legacyArtifactBytes); legacyErr != nil || legacyArtifact.SchemaVersion != "1.0" {
+		t.Fatalf("existing 1.0 network artifacts must remain readable: artifact=%+v err=%v", legacyArtifact, legacyErr)
 	}
 	unsafeDiagnostic := outcome
 	unsafeDiagnostic.Diagnostics = []string{"private endpoint token value"}

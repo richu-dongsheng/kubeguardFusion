@@ -9,6 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
+	"strings"
+	"time"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/cluster"
@@ -16,7 +19,10 @@ import (
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/storage"
 )
 
-const networkArtifactSchemaVersion = "1.0"
+const (
+	previousNetworkArtifactSchemaVersion = "1.0"
+	networkArtifactSchemaVersion         = "1.1"
+)
 
 var ErrInvalidNetworkResult = errors.New("q3: invalid network result")
 var ErrNetworkDuplicateResult = errors.New("q3: AnalysisRun already has a network result")
@@ -29,6 +35,7 @@ type NetworkArtifact struct {
 	ResourceVersions  []domain.ResourceVersion            `json:"source_resource_versions"`
 	Complete          bool                                `json:"complete_coverage"`
 	HubbleObserved    bool                                `json:"hubble_observed"`
+	Hubble            *HubbleCapture                      `json:"hubble,omitempty"`
 	CiliumPolicyCount int                                 `json:"cilium_policy_count"`
 	ReadStatus        []cluster.NetworkResourceReadStatus `json:"read_status"`
 	Diagnostics       []string                            `json:"diagnostics,omitempty"`
@@ -41,8 +48,10 @@ type NetworkArtifact struct {
 
 type MappedNetworkResult struct {
 	Evidence         domain.Evidence
+	HubbleEvidence   *domain.Evidence
 	Findings         []domain.Finding
 	Artifact         []byte
+	HubbleArtifact   []byte
 	CompleteCoverage bool
 }
 
@@ -85,6 +94,10 @@ func (m NetworkResultMapper) Map(run domain.AnalysisRun, outcome NetworkOutcome)
 	evidenceID, err := m.IDs.NewID(domain.PrefixEvidence)
 	if err != nil {
 		return MappedNetworkResult{}, errors.New("q3: generate network evidence id")
+	}
+	hubbleCapture, hubbleEvidence, hubbleArtifact, err := mapHubbleCapture(m.IDs, evidenceID, run, inputBasis, outcome)
+	if err != nil {
+		return MappedNetworkResult{}, err
 	}
 	paths := clonePotentialPaths(outcome.Paths)
 	if len(paths) > 0 && outcome.RBACEvidenceID == "" {
@@ -158,7 +171,7 @@ func (m NetworkResultMapper) Map(run domain.AnalysisRun, outcome NetworkOutcome)
 	artifactModel := NetworkArtifact{
 		SchemaVersion: networkArtifactSchemaVersion, AnalysisRunID: run.AnalysisRunID, Workload: cleanWorkloadRef(run.WorkloadRef),
 		Basis: basis, ResourceVersions: append([]domain.ResourceVersion(nil), outcome.ResourceVersions...), Complete: outcome.Complete,
-		HubbleObserved: outcome.HubbleObserved, CiliumPolicyCount: outcome.CiliumPolicyCount,
+		HubbleObserved: outcome.HubbleObserved, Hubble: hubbleCapture, CiliumPolicyCount: outcome.CiliumPolicyCount,
 		ReadStatus: append([]cluster.NetworkResourceReadStatus(nil), outcome.ReadStatus...), Diagnostics: append([]string(nil), outcome.Diagnostics...),
 		Services: append([]ServiceExposure(nil), outcome.ServiceAssessments...), Policies: append([]PolicyAssessment(nil), outcome.Policies...),
 		Risks: append([]NetworkRisk(nil), outcome.Risks...), Paths: paths, RBACEvidenceID: outcome.RBACEvidenceID,
@@ -178,9 +191,10 @@ func (m NetworkResultMapper) Map(run domain.AnalysisRun, outcome NetworkOutcome)
 			"artifact_schema_version": networkArtifactSchemaVersion, "artifact_sha256": hex.EncodeToString(digest[:]), "analysis_basis": basis,
 			"finding_count": len(findings), "complete_coverage": outcome.Complete, "diagnostic_codes": append([]string(nil), outcome.Diagnostics...),
 			"cilium_policy_count": outcome.CiliumPolicyCount, "hubble_observed": outcome.HubbleObserved, "rbac_evidence_id": outcome.RBACEvidenceID,
+			"hubble_evidence_id": hubbleEvidenceID(hubbleEvidence),
 		},
 	}
-	return MappedNetworkResult{Evidence: evidence, Findings: findings, Artifact: artifact, CompleteCoverage: outcome.Complete}, nil
+	return MappedNetworkResult{Evidence: evidence, HubbleEvidence: hubbleEvidence, Findings: findings, Artifact: artifact, HubbleArtifact: hubbleArtifact, CompleteCoverage: outcome.Complete}, nil
 }
 
 func DecodeNetworkArtifact(data []byte) (NetworkArtifact, error) {
@@ -193,7 +207,13 @@ func DecodeNetworkArtifact(data []byte) (NetworkArtifact, error) {
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return NetworkArtifact{}, ErrInvalidNetworkResult
 	}
-	if out.SchemaVersion != networkArtifactSchemaVersion || out.AnalysisRunID == "" || out.Workload.Kind != "Deployment" || out.Workload.APIVersion != "apps/v1" || out.Basis.WorkloadUID != out.Workload.UID || out.Basis.WorkloadGeneration <= 0 || out.Basis.WorkloadResourceVersion == "" || (!out.Complete && len(out.Diagnostics) == 0) || !validNetworkDiagnostics(out.Diagnostics) {
+	if (out.SchemaVersion != networkArtifactSchemaVersion && out.SchemaVersion != previousNetworkArtifactSchemaVersion) || out.AnalysisRunID == "" || out.Workload.Kind != "Deployment" || out.Workload.APIVersion != "apps/v1" || out.Basis.WorkloadUID != out.Workload.UID || out.Basis.WorkloadGeneration <= 0 || out.Basis.WorkloadResourceVersion == "" || (!out.Complete && len(out.Diagnostics) == 0) || !validNetworkDiagnostics(out.Diagnostics) {
+		return NetworkArtifact{}, ErrInvalidNetworkResult
+	}
+	if out.SchemaVersion == previousNetworkArtifactSchemaVersion && (out.Hubble != nil || out.HubbleObserved) {
+		return NetworkArtifact{}, ErrInvalidNetworkResult
+	}
+	if (out.Hubble == nil && out.HubbleObserved) || (out.Hubble != nil && validateHubbleCapture(*out.Hubble, out.Workload, out.HubbleObserved) != nil) {
 		return NetworkArtifact{}, ErrInvalidNetworkResult
 	}
 	if err := validateNetworkResourceVersions(out.Workload, out.ResourceVersions); err != nil {
@@ -341,10 +361,11 @@ type NetworkRawWriter interface {
 	Delete(key string) error
 }
 type NetworkResultWriter interface {
-	SaveQ3NetworkResult(context.Context, domain.Evidence, []domain.Finding) error
+	SaveQ3NetworkResult(context.Context, domain.Evidence, *domain.Evidence, []domain.Finding) error
 }
 type PersistedNetworkResult struct {
 	Evidence          domain.Evidence
+	HubbleEvidence    *domain.Evidence
 	Findings          []domain.Finding
 	CompleteCoverage  bool
 	MetadataPersisted bool
@@ -378,7 +399,25 @@ func (s NetworkResultService) Process(ctx context.Context, run domain.AnalysisRu
 	}
 	evidence := mapped.Evidence
 	evidence.RawRef = rawRef
-	if err := s.Writer.SaveQ3NetworkResult(ctx, evidence, mapped.Findings); err != nil {
+	var hubbleEvidence *domain.Evidence
+	if mapped.HubbleEvidence != nil {
+		hubbleKey := "q3-hubble/" + run.AnalysisRunID + "/" + mapped.HubbleEvidence.EvidenceID + ".json"
+		hubbleRawRef, putErr := s.Raw.Put(hubbleKey, mapped.HubbleArtifact)
+		if putErr != nil {
+			_ = s.Raw.Delete(rawRef)
+			if errors.Is(putErr, rawEvidence.ErrAlreadyExists) {
+				return PersistedNetworkResult{}, ErrNetworkDuplicateResult
+			}
+			return PersistedNetworkResult{}, ErrPersistence
+		}
+		e := *mapped.HubbleEvidence
+		e.RawRef = hubbleRawRef
+		hubbleEvidence = &e
+	}
+	if err := s.Writer.SaveQ3NetworkResult(ctx, evidence, hubbleEvidence, mapped.Findings); err != nil {
+		if hubbleEvidence != nil {
+			_ = s.Raw.Delete(hubbleEvidence.RawRef)
+		}
 		cleanupErr := s.Raw.Delete(rawRef)
 		if errors.Is(err, storage.ErrAlreadyExists) {
 			if cleanupErr != nil {
@@ -391,7 +430,222 @@ func (s NetworkResultService) Process(ctx context.Context, run domain.AnalysisRu
 		}
 		return PersistedNetworkResult{}, ErrPersistence
 	}
-	return PersistedNetworkResult{Evidence: evidence, Findings: append([]domain.Finding(nil), mapped.Findings...), CompleteCoverage: mapped.CompleteCoverage, MetadataPersisted: true}, nil
+	return PersistedNetworkResult{Evidence: evidence, HubbleEvidence: hubbleEvidence, Findings: append([]domain.Finding(nil), mapped.Findings...), CompleteCoverage: mapped.CompleteCoverage, MetadataPersisted: true}, nil
+}
+
+func mapHubbleCapture(ids IDSource, networkEvidenceID string, run domain.AnalysisRun, basis domain.AnalysisBasis, outcome NetworkOutcome) (*HubbleCapture, *domain.Evidence, []byte, error) {
+	if outcome.Hubble == nil {
+		if outcome.HubbleObserved {
+			return nil, nil, nil, ErrInvalidNetworkResult
+		}
+		return nil, nil, nil, nil
+	}
+	capture := cloneHubbleCapture(*outcome.Hubble)
+	capture.EvidenceID = ""
+	if err := validateHubbleCapture(capture, run.WorkloadRef, outcome.HubbleObserved); err != nil {
+		return nil, nil, nil, err
+	}
+	if len(capture.Flows) == 0 {
+		return &capture, nil, nil, nil
+	}
+	// Preserve incomplete or unassigned flows in the Network Artifact, but do
+	// not create workload-scoped OBSERVED Evidence until a Flow is bound to the
+	// authorized Workload UID with a usable verdict.
+	if !outcome.HubbleObserved {
+		return &capture, nil, nil, nil
+	}
+	id, err := ids.NewID(domain.PrefixEvidence)
+	if err != nil {
+		return nil, nil, nil, errors.New("q3: generate Hubble evidence id")
+	}
+	capture.EvidenceID = id
+	artifact, err := json.Marshal(capture)
+	if err != nil {
+		return nil, nil, nil, errors.New("q3: encode Hubble flow evidence")
+	}
+	digest := sha256.Sum256(artifact)
+	observed := 0
+	forwarded, dropped := 0, 0
+	for _, flow := range capture.Flows {
+		if len(flow.TargetPodUIDs) > 0 && !flow.ObservedAt.IsZero() && flowEndpointsComplete(flow) && (flow.Verdict == HubbleVerdictForwarded || flow.Verdict == HubbleVerdictDropped) {
+			observed++
+		}
+		if flow.Verdict == HubbleVerdictForwarded {
+			forwarded++
+		}
+		if flow.Verdict == HubbleVerdictDropped {
+			dropped++
+		}
+	}
+	if outcome.HubbleObserved != (observed > 0) {
+		return nil, nil, nil, ErrInvalidNetworkResult
+	}
+	evidence := domain.Evidence{
+		SchemaVersion: domain.SchemaVersion, EvidenceID: id, Source: "HUBBLE", EvidenceType: "NETWORK_FLOW",
+		SubjectRef:     domain.Subject{Kind: domain.SubjectKindWorkload, Workload: ptrWorkload(cleanWorkloadRef(run.WorkloadRef))},
+		AssertionLevel: domain.AssertionObserved,
+		Summary:        fmt.Sprintf("Hubble returned %d flow event(s) for the authorized Q3 query window (%d forwarded, %d dropped)", len(capture.Flows), forwarded, dropped),
+		Sensitive:      false, Redacted: true, CollectedAt: capture.CollectedAt, Producer: "KUBEGUARD_FUSION_Q3_HUBBLE", ProducerVersion: "1", AnalysisRunID: run.AnalysisRunID,
+		Attributes: map[string]any{"artifact_sha256": hex.EncodeToString(digest[:]), "analysis_basis": basis, "capture_status": string(capture.Status), "window_start": capture.WindowStart, "window_end": capture.WindowEnd, "flow_count": len(capture.Flows), "forwarded_count": forwarded, "dropped_count": dropped, "lost_events": capture.LostEvents, "truncated": capture.Truncated, "hubble_evidence_id": id, "network_evidence_id": networkEvidenceID},
+	}
+	return &capture, &evidence, artifact, nil
+}
+
+func hubbleEvidenceID(evidence *domain.Evidence) string {
+	if evidence == nil {
+		return ""
+	}
+	return evidence.EvidenceID
+}
+
+func cloneHubbleCapture(in HubbleCapture) HubbleCapture {
+	out := in
+	out.Nodes = append([]HubbleNodeStatus(nil), in.Nodes...)
+	out.TargetPods = append([]HubblePodFilter(nil), in.TargetPods...)
+	out.Flows = append([]HubbleFlow(nil), in.Flows...)
+	out.DiagnosticCodes = append([]string(nil), in.DiagnosticCodes...)
+	for i := range out.Flows {
+		if in.Flows[i].Source.Port != nil {
+			value := *in.Flows[i].Source.Port
+			out.Flows[i].Source.Port = &value
+		}
+		if in.Flows[i].Destination.Port != nil {
+			value := *in.Flows[i].Destination.Port
+			out.Flows[i].Destination.Port = &value
+		}
+		out.Flows[i].TargetPodUIDs = append([]string(nil), in.Flows[i].TargetPodUIDs...)
+	}
+	return out
+}
+
+func validateHubbleCapture(capture HubbleCapture, workload domain.WorkloadRef, hubbleObserved bool) error {
+	validStatus := map[HubbleStatus]bool{HubbleStatusDisabled: true, HubbleStatusNotRequested: true, HubbleStatusObserved: true, HubbleStatusEmpty: true, HubbleStatusUnavailable: true, HubbleStatusTimeout: true, HubbleStatusPartial: true}
+	if !validStatus[capture.Status] || capture.RequestedLimit < 0 || capture.RequestedLimit > maxHubbleFlows || capture.FlowCount != len(capture.Flows) || capture.FlowCount > maxHubbleFlows || capture.ReceivedCount < capture.FlowCount || capture.WindowStart.IsZero() != capture.WindowEnd.IsZero() || (!capture.WindowStart.IsZero() && !capture.WindowStart.Before(capture.WindowEnd)) || (!capture.CollectedAt.IsZero() && (capture.CollectedAt.Before(capture.WindowEnd) || capture.CollectedAt.Sub(capture.WindowEnd) > time.Minute)) || !validHubbleDiagnostics(capture.DiagnosticCodes) {
+		return ErrInvalidNetworkResult
+	}
+	for _, node := range capture.Nodes {
+		if node.Code != "" && !validHubbleNodeCode(node.Code) {
+			return ErrInvalidNetworkResult
+		}
+	}
+	seenPods := map[string]bool{}
+	for _, pod := range capture.TargetPods {
+		if pod.Namespace != workload.Namespace || !validKubernetesName(pod.Namespace) || !validKubernetesName(pod.PodName) || pod.PodUID == "" || pod.PodIP == "" || pod.CreatedAt.IsZero() || seenPods[pod.PodUID] {
+			return ErrInvalidNetworkResult
+		}
+		if _, err := netip.ParseAddr(pod.PodIP); err != nil {
+			return ErrInvalidNetworkResult
+		}
+		seenPods[pod.PodUID] = true
+	}
+	seenFlows := map[string]bool{}
+	observedForWorkload := false
+	for _, flow := range capture.Flows {
+		normalized, ok := normalizeHubbleFlow(flow)
+		if !ok || normalized.FlowID != flow.FlowID || seenFlows[flow.FlowID] || flow.ObservedAt.IsZero() || capture.WindowStart.IsZero() || flow.ObservedAt.Before(capture.WindowStart) || flow.ObservedAt.After(capture.WindowEnd) {
+			return ErrInvalidNetworkResult
+		}
+		seenFlows[flow.FlowID] = true
+		targetUIDs := make(map[string]bool, len(flow.TargetPodUIDs))
+		for _, podUID := range flow.TargetPodUIDs {
+			if !seenPods[podUID] {
+				return ErrInvalidNetworkResult
+			}
+			if targetUIDs[podUID] {
+				return ErrInvalidNetworkResult
+			}
+			targetUIDs[podUID] = true
+		}
+		resolvedUIDs := make(map[string]bool, len(flow.TargetPodUIDs))
+		if len(flow.TargetPodUIDs) > 0 && flowEndpointsComplete(flow) && (flow.Verdict == HubbleVerdictForwarded || flow.Verdict == HubbleVerdictDropped) {
+			for _, endpoint := range []HubbleEndpoint{flow.Source, flow.Destination} {
+				if endpoint.Assignment == HubbleAssignmentResolved && endpoint.WorkloadUID == workload.UID {
+					observedForWorkload = true
+				}
+			}
+		}
+		for _, endpoint := range []HubbleEndpoint{flow.Source, flow.Destination} {
+			if endpoint.Assignment != HubbleAssignmentResolved && endpoint.Assignment != HubbleAssignmentUnresolved && endpoint.Assignment != HubbleAssignmentOutOfScope {
+				return ErrInvalidNetworkResult
+			}
+			if endpoint.Assignment == HubbleAssignmentResolved && endpoint.WorkloadUID != workload.UID {
+				return ErrInvalidNetworkResult
+			}
+			if endpoint.Assignment != HubbleAssignmentResolved && endpoint.WorkloadUID != "" {
+				return ErrInvalidNetworkResult
+			}
+			if endpoint.Assignment == HubbleAssignmentResolved {
+				podUID := endpointPodUID(endpoint, capture.TargetPods)
+				if !hasHubbleTargetUID(flow.TargetPodUIDs, podUID) {
+					return ErrInvalidNetworkResult
+				}
+				resolvedUIDs[podUID] = true
+			}
+		}
+		if len(targetUIDs) != len(resolvedUIDs) {
+			return ErrInvalidNetworkResult
+		}
+	}
+	if (capture.Status == HubbleStatusObserved && capture.FlowCount == 0) ||
+		(capture.Status == HubbleStatusEmpty && capture.FlowCount != 0) ||
+		(capture.FlowCount > 0 && capture.Status != HubbleStatusObserved && capture.Status != HubbleStatusPartial) ||
+		(capture.FlowCount == 0 && capture.EvidenceID != "") ||
+		(capture.FlowCount > 0 && capture.EvidenceID != "" && strings.TrimSpace(capture.EvidenceID) == "") {
+		return ErrInvalidNetworkResult
+	}
+	if hubbleObserved != observedForWorkload {
+		return ErrInvalidNetworkResult
+	}
+	return nil
+}
+
+func validHubbleDiagnostics(values []string) bool {
+	for _, value := range values {
+		if !validHubbleDiagnostic(value) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasHubbleTargetUID(values []string, target string) bool {
+	for _, value := range values {
+		if value == target && target != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func endpointPodUID(endpoint HubbleEndpoint, pods []HubblePodFilter) string {
+	if endpoint.Assignment != HubbleAssignmentResolved {
+		return ""
+	}
+	for _, pod := range pods {
+		if endpoint.Namespace == pod.Namespace && endpoint.PodName == pod.PodName && sameIP(endpoint.IP, pod.PodIP) {
+			return pod.PodUID
+		}
+	}
+	return ""
 }
 
 func VerifyNetworkArtifact(e domain.Evidence, data []byte) error { return VerifyArtifact(e, data) }
+
+func DecodeHubbleArtifact(data []byte, workload domain.WorkloadRef, observed bool) (HubbleCapture, error) {
+	var capture HubbleCapture
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&capture); err != nil {
+		return HubbleCapture{}, ErrInvalidNetworkResult
+	}
+	if decoder.Decode(new(any)) != io.EOF || validateHubbleCapture(capture, workload, observed) != nil || len(capture.Flows) == 0 || capture.EvidenceID == "" {
+		return HubbleCapture{}, ErrInvalidNetworkResult
+	}
+	return capture, nil
+}
+
+func SameHubbleCapture(a, b HubbleCapture) bool {
+	aa, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(aa, bb)
+}
