@@ -17,6 +17,13 @@ var (
 	ErrServiceAccountNotFound = errors.New("q3: workload ServiceAccount was not found")
 )
 
+const kubernetesBootstrappingLabel = "kubernetes.io/bootstrapping"
+
+var defaultDiscoveryURLs = []string{
+	"/api", "/api/*", "/apis", "/apis/*", "/healthz", "/livez",
+	"/openapi", "/openapi/*", "/readyz", "/version", "/version/",
+}
+
 // Permission preserves each rule's provenance. Rows are not flattened across
 // bindings because that would erase both namespace scope and the grant source.
 type Permission struct {
@@ -176,6 +183,7 @@ func (a Analyzer) Analyze(ctx context.Context, ref domain.WorkloadRef, serviceAc
 		if role.Aggregated {
 			out.incomplete("AGGREGATED_CLUSTERROLE_UNSUPPORTED")
 		}
+		defaultDiscoveryGrant := isDefaultAPIDiscoveryGrant(role, b, clusterBinding)
 		seenRules := map[string]bool{}
 		for _, rule := range role.Rules {
 			// Non-resource URL authorizations have no namespace and cannot be
@@ -193,7 +201,7 @@ func (a Analyzer) Analyze(ctx context.Context, ref domain.WorkloadRef, serviceAc
 			}
 			seenRules[ruleKey] = true
 			out.Permissions = append(out.Permissions, p)
-			out.Risks = append(out.Risks, risksFor(p)...)
+			out.Risks = append(out.Risks, risksForWithDefaultDiscovery(p, defaultDiscoveryGrant)...)
 		}
 	}
 	for _, b := range roleBindings {
@@ -283,6 +291,10 @@ func subjectMatchesServiceAccount(subject cluster.RBACSubjectSnapshot, sa cluste
 }
 
 func risksFor(p Permission) []Risk {
+	return risksForWithDefaultDiscovery(p, false)
+}
+
+func risksForWithDefaultDiscovery(p Permission, defaultDiscoveryGrant bool) []Risk {
 	contains := func(values []string, target string) bool {
 		for _, v := range values {
 			if v == target || v == "*" {
@@ -350,7 +362,8 @@ func risksFor(p Permission) []Risk {
 	}
 	wildResource, wildVerb, wildGroup := hasWildcard(p.Resources), hasWildcard(p.Verbs), hasWildcard(p.APIGroups)
 	wildURL := clusterBinding && hasWildcard(p.NonResourceURLs)
-	if wildResource || wildVerb || wildGroup || wildURL {
+	defaultDiscoveryURLOnly := defaultDiscoveryGrant && wildURL && !wildResource && !wildVerb && !wildGroup
+	if wildResource || wildVerb || wildGroup || (wildURL && !defaultDiscoveryURLOnly) {
 		severity := domain.RiskLevelHigh
 		if contains(p.Resources, "*") && contains(p.Verbs, "*") && contains(p.APIGroups, "*") {
 			severity = domain.RiskLevelCritical
@@ -362,6 +375,51 @@ func risksFor(p Permission) []Risk {
 		risks = append(risks, Risk{ID: "Q3.RBAC.WILDCARD", Title: "ServiceAccount 拥有通配 RBAC 权限", Reason: reason, Severity: severity, Permission: p})
 	}
 	return risks
+}
+
+// isDefaultAPIDiscoveryGrant recognizes only the exact Kubernetes bootstrap
+// API-discovery grant. The labels and familiar identity are necessary hints,
+// never sufficient conditions: the complete role rule set, binding relation,
+// and sole authenticated-group subject must all match. Effective permissions
+// remain in Outcome.Permissions even when the harmless discovery URL patterns
+// do not produce a wildcard risk.
+func isDefaultAPIDiscoveryGrant(role cluster.RoleSnapshot, binding cluster.RoleBindingSnapshot, clusterBinding bool) bool {
+	if !clusterBinding || !role.Cluster || role.Namespace != "" || role.Aggregated || binding.Namespace != "" ||
+		binding.RoleRefKind != "ClusterRole" || binding.RoleRefName != role.Name ||
+		role.Labels[kubernetesBootstrappingLabel] != "rbac-defaults" ||
+		binding.Labels[kubernetesBootstrappingLabel] != "rbac-defaults" ||
+		len(role.Rules) != 1 || len(binding.Subjects) != 1 {
+		return false
+	}
+
+	subject := binding.Subjects[0]
+	if subject.Kind != "Group" || subject.Name != "system:authenticated" || subject.Namespace != "" {
+		return false
+	}
+
+	rule := role.Rules[0]
+	return equalStringSet(rule.Verbs, []string{"get"}) &&
+		len(rule.APIGroups) == 0 && len(rule.Resources) == 0 && len(rule.ResourceNames) == 0 &&
+		equalStringSet(rule.NonResourceURLs, defaultDiscoveryURLs)
+}
+
+func equalStringSet(actual, expected []string) bool {
+	if len(actual) != len(expected) {
+		return false
+	}
+	values := make(map[string]struct{}, len(actual))
+	for _, value := range actual {
+		if _, exists := values[value]; exists {
+			return false
+		}
+		values[value] = struct{}{}
+	}
+	for _, value := range expected {
+		if _, exists := values[value]; !exists {
+			return false
+		}
+	}
+	return true
 }
 
 func hasWildcard(values []string) bool {

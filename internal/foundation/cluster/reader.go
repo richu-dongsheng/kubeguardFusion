@@ -307,6 +307,7 @@ type RoleSnapshot struct {
 	Namespace       string             `json:"namespace,omitempty"`
 	UID             string             `json:"uid,omitempty"`
 	ResourceVersion string             `json:"resource_version,omitempty"`
+	Labels          map[string]string  `json:"labels,omitempty"`
 	Cluster         bool               `json:"cluster_scoped"`
 	Aggregated      bool               `json:"aggregated,omitempty"`
 	Rules           []RBACRuleSnapshot `json:"rules"`
@@ -321,6 +322,7 @@ type RoleBindingSnapshot struct {
 	Namespace       string                `json:"namespace,omitempty"`
 	UID             string                `json:"uid,omitempty"`
 	ResourceVersion string                `json:"resource_version,omitempty"`
+	Labels          map[string]string     `json:"labels,omitempty"`
 	RoleRefKind     string                `json:"role_ref_kind"`
 	RoleRefName     string                `json:"role_ref_name"`
 	Subjects        []RBACSubjectSnapshot `json:"subjects"`

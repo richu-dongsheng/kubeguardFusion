@@ -2,6 +2,7 @@ package analysis_test
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -99,8 +100,12 @@ func TestAnalysisRunWorkerRunsQ3AndPersistsBasisBeforeResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if profile.Profile.UnifiedRiskLevel != nil || profileStage(profile, "Q3").State != analysis.StageAnalysisSucceeded {
+	q3Stage := profileStage(profile, "Q3")
+	if profile.Profile.UnifiedRiskLevel != nil || q3Stage.State != analysis.StageAnalysisSucceeded {
 		t.Fatalf("Q3 must not create RiskDecision and stage should be successful: %+v", profile)
+	}
+	if !strings.Contains(q3Stage.Note, "覆盖满足") || strings.Contains(q3Stage.Note, "analyzer not implemented") {
+		t.Fatalf("Q3 successful Profile note does not reflect the completed result: %q", q3Stage.Note)
 	}
 	processor.mu.Lock()
 	calls, basisSeen := processor.calls, processor.basisSeen

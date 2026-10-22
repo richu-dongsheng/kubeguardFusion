@@ -2,7 +2,10 @@ package analysis
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
+
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
 )
 
 func TestNotAnalyzedStageListSerializesEmptyListInsteadOfNull(t *testing.T) {
@@ -28,4 +31,70 @@ func TestNotAnalyzedStageListSerializesEmptyListInsteadOfNull(t *testing.T) {
 	if string(encoded) != `{"not_analyzed_stages":[]}` {
 		t.Fatalf("not_analyzed_stages JSON = %s, want an empty JSON array", encoded)
 	}
+}
+
+func TestApplyQ3ProfileStateKeepsNoteConsistentWithStatusCoverageAndFreshness(t *testing.T) {
+	tests := []struct {
+		name               string
+		stage              *domain.StageRunStatus
+		coverageIncomplete bool
+		wantState          StageAnalysisState
+		wantNote           string
+		avoidNote          string
+	}{
+		{
+			name:      "succeeded fresh with complete coverage",
+			stage:     &domain.StageRunStatus{Stage: domain.StageQ3, Status: domain.StageStatusSucceeded, Freshness: domain.FreshnessFresh},
+			wantState: StageAnalysisSucceeded, wantNote: "覆盖满足", avoidNote: "尚未执行",
+		},
+		{
+			name:      "succeeded with unknown freshness",
+			stage:     &domain.StageRunStatus{Stage: domain.StageQ3, Status: domain.StageStatusSucceeded, Freshness: domain.FreshnessUnknown},
+			wantState: StageAnalysisSucceeded, wantNote: "Freshness 为 UNKNOWN", avoidNote: "analyzer not implemented",
+		},
+		{
+			name:               "succeeded with incomplete coverage",
+			stage:              &domain.StageRunStatus{Stage: domain.StageQ3, Status: domain.StageStatusSucceeded, Freshness: domain.FreshnessFresh},
+			coverageIncomplete: true, wantState: StageAnalysisSucceeded, wantNote: "覆盖不足", avoidNote: "尚未执行",
+		},
+		{
+			name:      "failed",
+			stage:     &domain.StageRunStatus{Stage: domain.StageQ3, Status: domain.StageStatusFailed, Freshness: domain.FreshnessUnknown, Error: "Q3 analyzer unavailable"},
+			wantState: StageAnalysisFailed, wantNote: "Q3 analyzer unavailable", avoidNote: "analyzer not implemented",
+		},
+		{
+			name:      "not analyzed",
+			wantState: StageAnalysisNotAnalyzed, wantNote: "尚未执行 Q3", avoidNote: "analyzer not implemented",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			profile := ProfileSkeleton{StageAnalysis: NewNotAnalyzedStages()}
+			run := domain.AnalysisRun{}
+			if tt.stage != nil {
+				run.StageStatuses = []domain.StageRunStatus{*tt.stage}
+			}
+			applyQ3ProfileState(&profile, run, tt.coverageIncomplete, nil)
+			stage := findProfileStage(profile.StageAnalysis, "Q3")
+			if stage.State != tt.wantState {
+				t.Fatalf("Q3 state=%s, want %s", stage.State, tt.wantState)
+			}
+			if !containsText(stage.Note, tt.wantNote) || containsText(stage.Note, tt.avoidNote) {
+				t.Fatalf("Q3 note=%q, want substring %q and not %q", stage.Note, tt.wantNote, tt.avoidNote)
+			}
+		})
+	}
+}
+
+func findProfileStage(stages []StageAnalysis, name string) StageAnalysis {
+	for _, stage := range stages {
+		if stage.Stage == name {
+			return stage
+		}
+	}
+	return StageAnalysis{}
+}
+
+func containsText(value, substring string) bool {
+	return substring == "" || strings.Contains(value, substring)
 }

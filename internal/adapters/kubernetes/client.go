@@ -386,7 +386,7 @@ func (r *Reader) ListRoles(ctx context.Context, namespace string) ([]cluster.Rol
 	}
 	out := make([]cluster.RoleSnapshot, 0, len(list.Items))
 	for _, x := range list.Items {
-		out = append(out, roleSnapshot(x.Name, x.Namespace, string(x.UID), x.ResourceVersion, false, false, x.Rules))
+		out = append(out, roleSnapshot(x.Name, x.Namespace, string(x.UID), x.ResourceVersion, x.Labels, false, false, x.Rules))
 	}
 	return out, nil
 }
@@ -402,7 +402,7 @@ func (r *Reader) ListClusterRoles(ctx context.Context) ([]cluster.RoleSnapshot, 
 	}
 	out := make([]cluster.RoleSnapshot, 0, len(list.Items))
 	for _, x := range list.Items {
-		out = append(out, roleSnapshot(x.Name, "", string(x.UID), x.ResourceVersion, true, x.AggregationRule != nil, x.Rules))
+		out = append(out, roleSnapshot(x.Name, "", string(x.UID), x.ResourceVersion, x.Labels, true, x.AggregationRule != nil, x.Rules))
 	}
 	return out, nil
 }
@@ -418,7 +418,7 @@ func (r *Reader) ListRoleBindings(ctx context.Context, namespace string) ([]clus
 	}
 	out := make([]cluster.RoleBindingSnapshot, 0, len(list.Items))
 	for _, x := range list.Items {
-		out = append(out, bindingSnapshot(x.Name, x.Namespace, string(x.UID), x.ResourceVersion, x.RoleRef.Kind, x.RoleRef.Name, x.Subjects))
+		out = append(out, bindingSnapshot(x.Name, x.Namespace, string(x.UID), x.ResourceVersion, x.Labels, x.RoleRef.Kind, x.RoleRef.Name, x.Subjects))
 	}
 	return out, nil
 }
@@ -434,23 +434,34 @@ func (r *Reader) ListClusterRoleBindings(ctx context.Context) ([]cluster.RoleBin
 	}
 	out := make([]cluster.RoleBindingSnapshot, 0, len(list.Items))
 	for _, x := range list.Items {
-		out = append(out, bindingSnapshot(x.Name, "", string(x.UID), x.ResourceVersion, x.RoleRef.Kind, x.RoleRef.Name, x.Subjects))
+		out = append(out, bindingSnapshot(x.Name, "", string(x.UID), x.ResourceVersion, x.Labels, x.RoleRef.Kind, x.RoleRef.Name, x.Subjects))
 	}
 	return out, nil
 }
-func roleSnapshot(name, ns, uid, rv string, clusterScoped, aggregated bool, rules []rbacv1.PolicyRule) cluster.RoleSnapshot {
-	out := cluster.RoleSnapshot{Name: name, Namespace: ns, UID: uid, ResourceVersion: rv, Cluster: clusterScoped, Aggregated: aggregated}
+func roleSnapshot(name, ns, uid, rv string, labels map[string]string, clusterScoped, aggregated bool, rules []rbacv1.PolicyRule) cluster.RoleSnapshot {
+	out := cluster.RoleSnapshot{Name: name, Namespace: ns, UID: uid, ResourceVersion: rv, Labels: cloneStringMap(labels), Cluster: clusterScoped, Aggregated: aggregated}
 	for _, x := range rules {
 		out.Rules = append(out.Rules, cluster.RBACRuleSnapshot{APIGroups: append([]string(nil), x.APIGroups...), Resources: append([]string(nil), x.Resources...), Verbs: append([]string(nil), x.Verbs...), ResourceNames: append([]string(nil), x.ResourceNames...), NonResourceURLs: append([]string(nil), x.NonResourceURLs...)})
 	}
 	return out
 }
-func bindingSnapshot(name, ns, uid, rv, kind, role string, subjects []rbacv1.Subject) cluster.RoleBindingSnapshot {
-	out := cluster.RoleBindingSnapshot{Name: name, Namespace: ns, UID: uid, ResourceVersion: rv, RoleRefKind: kind, RoleRefName: role}
+func bindingSnapshot(name, ns, uid, rv string, labels map[string]string, kind, role string, subjects []rbacv1.Subject) cluster.RoleBindingSnapshot {
+	out := cluster.RoleBindingSnapshot{Name: name, Namespace: ns, UID: uid, ResourceVersion: rv, Labels: cloneStringMap(labels), RoleRefKind: kind, RoleRefName: role}
 	for _, x := range subjects {
 		out.Subjects = append(out.Subjects, cluster.RBACSubjectSnapshot{Kind: x.Kind, Name: x.Name, Namespace: x.Namespace})
 	}
 	return out
+}
+
+func cloneStringMap(values map[string]string) map[string]string {
+	if len(values) == 0 {
+		return nil
+	}
+	cloned := make(map[string]string, len(values))
+	for key, value := range values {
+		cloned[key] = value
+	}
+	return cloned
 }
 
 // ListReplicaSets lists ReplicaSets.

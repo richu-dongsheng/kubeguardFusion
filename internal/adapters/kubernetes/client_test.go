@@ -170,9 +170,9 @@ func TestRBACReadPlanePreservesRulesBindingsAndAggregatedRole(t *testing.T) {
 	objects := []runtime.Object{
 		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "runtime", Namespace: "payments", UID: "sa-uid", ResourceVersion: "sa-rv"}},
 		&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "reader", Namespace: "payments", UID: "role-uid", ResourceVersion: "role-rv"}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}, ResourceNames: []string{"db"}}}},
-		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "aggregated", UID: "cr-uid", ResourceVersion: "cr-rv"}, AggregationRule: &rbacv1.AggregationRule{}, Rules: []rbacv1.PolicyRule{{Resources: []string{"pods"}, Verbs: []string{"get"}}}},
+		&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "aggregated", UID: "cr-uid", ResourceVersion: "cr-rv", Labels: map[string]string{"kubernetes.io/bootstrapping": "rbac-defaults"}}, AggregationRule: &rbacv1.AggregationRule{}, Rules: []rbacv1.PolicyRule{{Resources: []string{"pods"}, Verbs: []string{"get"}}}},
 		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "rb", Namespace: "payments", UID: "rb-uid", ResourceVersion: "rb-rv"}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "reader"}, Subjects: []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "runtime", Namespace: "payments"}}},
-		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "crb", UID: "crb-uid", ResourceVersion: "crb-rv"}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "aggregated"}, Subjects: []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "runtime", Namespace: "payments"}}},
+		&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "crb", UID: "crb-uid", ResourceVersion: "crb-rv", Labels: map[string]string{"kubernetes.io/bootstrapping": "rbac-defaults"}}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "aggregated"}, Subjects: []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "runtime", Namespace: "payments"}}},
 	}
 	clientset := fake.NewSimpleClientset(objects...)
 	reader, err := NewReaderWithClientset(clientset, "demo", time.Second)
@@ -189,7 +189,7 @@ func TestRBACReadPlanePreservesRulesBindingsAndAggregatedRole(t *testing.T) {
 		t.Fatalf("roles=%+v err=%v", roles, err)
 	}
 	clusterRoles, err := rbacReader.ListClusterRoles(context.Background())
-	if err != nil || len(clusterRoles) != 1 || !clusterRoles[0].Aggregated {
+	if err != nil || len(clusterRoles) != 1 || !clusterRoles[0].Aggregated || clusterRoles[0].Labels["kubernetes.io/bootstrapping"] != "rbac-defaults" {
 		t.Fatalf("cluster roles=%+v err=%v", clusterRoles, err)
 	}
 	bindings, err := rbacReader.ListRoleBindings(context.Background(), "payments")
@@ -197,7 +197,7 @@ func TestRBACReadPlanePreservesRulesBindingsAndAggregatedRole(t *testing.T) {
 		t.Fatalf("role bindings=%+v err=%v", bindings, err)
 	}
 	clusterBindings, err := rbacReader.ListClusterRoleBindings(context.Background())
-	if err != nil || len(clusterBindings) != 1 || clusterBindings[0].RoleRefKind != "ClusterRole" {
+	if err != nil || len(clusterBindings) != 1 || clusterBindings[0].RoleRefKind != "ClusterRole" || clusterBindings[0].Labels["kubernetes.io/bootstrapping"] != "rbac-defaults" {
 		t.Fatalf("cluster role bindings=%+v err=%v", clusterBindings, err)
 	}
 	for _, action := range clientset.Actions() {

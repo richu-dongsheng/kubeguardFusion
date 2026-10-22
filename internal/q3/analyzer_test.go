@@ -224,6 +224,82 @@ func TestRiskRulesRecognizeWildcardGroupsResourcesAndNonResourceURLs(t *testing.
 	}
 }
 
+func TestDefaultAPIDiscoveryGrantIsNotReportedAsHighRisk(t *testing.T) {
+	reader := defaultDiscoveryRBACFixture()
+	out, err := (Analyzer{Reader: reader}).Analyze(context.Background(), domain.WorkloadRef{Cluster: "c", Namespace: "ns", Kind: "Deployment", Name: "app", UID: "workload-uid"}, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Permissions) != 1 || len(out.Permissions[0].NonResourceURLs) != len(defaultDiscoveryURLs) {
+		t.Fatalf("default Discovery permission was not preserved in Effective Permissions: %+v", out.Permissions)
+	}
+	if hasRisk(out.Risks, "Q3.RBAC.WILDCARD") {
+		t.Fatalf("exact read-only API Discovery authorization was reported as wildcard risk: %+v", out.Risks)
+	}
+}
+
+func TestDefaultAPIDiscoveryExemptionRequiresExactAuthorizationContract(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*fakeRBAC)
+	}{
+		{
+			name: "same named role has additional dangerous resource permission",
+			mutate: func(reader *fakeRBAC) {
+				reader.clusters[0].Rules = append(reader.clusters[0].Rules, cluster.RBACRuleSnapshot{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: []string{"*"}})
+			},
+		},
+		{
+			name: "bootstrap labels cannot bless a changed rule",
+			mutate: func(reader *fakeRBAC) {
+				reader.clusters[0].Rules[0].Verbs = []string{"*"}
+			},
+		},
+		{
+			name: "custom broad non-resource URL",
+			mutate: func(reader *fakeRBAC) {
+				reader.clusters[0].Rules[0].NonResourceURLs = []string{"/debug/*"}
+			},
+		},
+		{
+			name: "custom resource and verb wildcard",
+			mutate: func(reader *fakeRBAC) {
+				reader.clusters[0].Rules = []cluster.RBACRuleSnapshot{{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: []string{"*"}}}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := defaultDiscoveryRBACFixture()
+			tt.mutate(&reader)
+			out, err := (Analyzer{Reader: reader}).Analyze(context.Background(), domain.WorkloadRef{Cluster: "c", Namespace: "ns", Kind: "Deployment", Name: "app", UID: "workload-uid"}, "default")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !hasRisk(out.Risks, "Q3.RBAC.WILDCARD") {
+				t.Fatalf("modified or non-default wildcard permission was exempted: %+v", out)
+			}
+		})
+	}
+}
+
+func defaultDiscoveryRBACFixture() fakeRBAC {
+	return fakeRBAC{
+		sas: []cluster.ServiceAccountSnapshot{{Name: "default", Namespace: "ns", UID: "sa-uid", ResourceVersion: "sa-rv"}},
+		clusters: []cluster.RoleSnapshot{{
+			Name: "system", UID: "role-uid", ResourceVersion: "role-rv", Cluster: true,
+			Labels: map[string]string{"kubernetes.io/bootstrapping": "rbac-defaults"},
+			Rules:  []cluster.RBACRuleSnapshot{{Verbs: []string{"get"}, NonResourceURLs: append([]string(nil), defaultDiscoveryURLs...)}},
+		}},
+		clusterBindings: []cluster.RoleBindingSnapshot{{
+			Name: "system", UID: "binding-uid", ResourceVersion: "binding-rv", RoleRefKind: "ClusterRole", RoleRefName: "system",
+			Labels:   map[string]string{"kubernetes.io/bootstrapping": "rbac-defaults"},
+			Subjects: []cluster.RBACSubjectSnapshot{{Kind: "Group", Name: "system:authenticated"}},
+		}},
+	}
+}
+
 func hasRisk(risks []Risk, id string) bool {
 	for _, risk := range risks {
 		if risk.ID == id {

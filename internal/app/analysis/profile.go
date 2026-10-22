@@ -165,11 +165,15 @@ func (p ProfileSkeleton) HasRiskConclusion() bool {
 func NewNotAnalyzedStages() []StageAnalysis {
 	stages := make([]StageAnalysis, 0, len(StageOrder))
 	for _, stage := range StageOrder {
+		note := "M1 阶段尚未接入该阶段分析器 / analyzer not implemented yet"
+		if stage == string(domain.StageQ3) {
+			note = "当前 AnalysisRun 尚未执行 Q3 分析。"
+		}
 		stages = append(stages, StageAnalysis{
 			Stage: stage,
 			Label: StageLabels[stage],
 			State: StageAnalysisNotAnalyzed,
-			Note:  "M1 阶段尚未接入该阶段分析器 / analyzer not implemented yet",
+			Note:  note,
 		})
 	}
 	return stages

@@ -1205,34 +1205,77 @@ func applyQ3ProfileState(profile *ProfileSkeleton, run domain.AnalysisRun, cover
 		if profile.StageAnalysis[i].Stage != string(domain.StageQ3) {
 			continue
 		}
+		stageFound := false
 		for _, stage := range run.StageStatuses {
 			if stage.Stage != domain.StageQ3 {
 				continue
 			}
+			stageFound = true
 			switch stage.Status {
 			case domain.StageStatusSucceeded:
 				profile.StageAnalysis[i].State = StageAnalysisSucceeded
+				profile.StageAnalysis[i].Note = q3SuccessNote(stage.Freshness, coverageIncomplete, stage.Error)
 			case domain.StageStatusFailed:
 				profile.StageAnalysis[i].State = StageAnalysisFailed
+				profile.StageAnalysis[i].Note = q3FailureNote(stage.Error, executionErr)
 			case domain.StageStatusStale:
 				profile.StageAnalysis[i].State = StageAnalysisStale
+				profile.StageAnalysis[i].Note = firstQ3Note(stage.Error, "Q3 结果对应的分析上下文已过期；该结果仅代表历史快照。")
 			case domain.StageStatusRunning:
 				profile.StageAnalysis[i].State = StageAnalysisRunning
-			}
-			if stage.Error != "" {
-				profile.StageAnalysis[i].Note = stage.Error
+				profile.StageAnalysis[i].Note = firstQ3Note(stage.Error, "Q3 分析正在执行。")
+			case domain.StageStatusPending:
+				profile.StageAnalysis[i].State = StageAnalysisPending
+				profile.StageAnalysis[i].Note = firstQ3Note(stage.Error, "Q3 分析正在等待执行。")
+			case domain.StageStatusSkipped:
+				profile.StageAnalysis[i].State = StageAnalysisSkipped
+				profile.StageAnalysis[i].Note = firstQ3Note(stage.Error, "本次 AnalysisRun 跳过了 Q3 分析。")
 			}
 			break
 		}
-		if coverageIncomplete {
-			profile.StageAnalysis[i].Note = "Q3 RBAC 或网络分析存在覆盖不足；请查看各类 Evidence 诊断，未覆盖部分不能解释为无风险。"
-		}
-		if executionErr != nil {
+		if !stageFound && executionErr != nil {
+			profile.StageAnalysis[i].State = StageAnalysisFailed
 			profile.StageAnalysis[i].Note = safeExecutionFailure(executionErr)
+		} else if !stageFound {
+			profile.StageAnalysis[i].State = StageAnalysisNotAnalyzed
+			profile.StageAnalysis[i].Note = "当前 AnalysisRun 尚未执行 Q3 分析。"
 		}
 		break
 	}
 	profile.NotAnalyzedStages = NotAnalyzedStageList(profile.StageAnalysis)
+}
+
+func q3SuccessNote(freshness domain.FreshnessState, coverageIncomplete bool, detail string) string {
+	coverage := "Q3 RBAC 与网络分析已完成，覆盖满足本阶段检查。"
+	if coverageIncomplete {
+		coverage = "Q3 分析已执行，但 RBAC 或网络分析覆盖不足；未覆盖部分不能解释为无风险。"
+	}
+	switch freshness {
+	case domain.FreshnessFresh:
+		// Keep coverage status explicit even when evidence is fresh.
+	case domain.FreshnessStale:
+		coverage += " 当前上下文已过期，该结果仅代表历史快照。"
+	default:
+		coverage += " Freshness 为 UNKNOWN，无法确认结果仍对应当前 Workload 状态。"
+	}
+	if detail != "" && !strings.Contains(coverage, detail) {
+		coverage += " " + detail
+	}
+	return coverage
+}
+
+func q3FailureNote(stageError string, executionErr error) string {
+	if executionErr != nil {
+		return safeExecutionFailure(executionErr)
+	}
+	return firstQ3Note(stageError, "Q3 分析失败；本阶段未产生可用结果。")
+}
+
+func firstQ3Note(value, fallback string) string {
+	if value != "" {
+		return value
+	}
+	return fallback
 }
 
 func applyQ4ProfileState(profile *ProfileSkeleton, run domain.AnalysisRun, executionErr error) {
