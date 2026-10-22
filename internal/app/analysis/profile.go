@@ -146,6 +146,7 @@ type Q5RiskProfile struct {
 	Authoritative          bool                 `json:"authoritative"`
 	RiskDecisionID         string               `json:"risk_decision_id,omitempty"`
 	Decision               *domain.RiskDecision `json:"decision,omitempty"`
+	ReferenceScore         *risk.ReferenceScore `json:"reference_score,omitempty"`
 	Blockers               []risk.GateBlocker   `json:"blockers"`
 	StageSummaries         []risk.StageSummary  `json:"stage_summaries"`
 	RefreshRecommendations []string             `json:"refresh_recommendations"`

@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "test:profile-smoke": "node tests/profile-panel.smoke.mjs",
+    "test": "npm run test:profile-smoke",
     "preview": "vite preview"
   },
   "dependencies": {

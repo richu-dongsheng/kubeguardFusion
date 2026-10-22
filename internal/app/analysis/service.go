@@ -1070,7 +1070,8 @@ func applyQ5RiskProfile(profile *ProfileSkeleton, assessment q5risk.Assessment, 
 	}
 	profile.Q5Risk = &Q5RiskProfile{
 		Evaluated: evaluated, Authoritative: assessment.Authoritative, RiskDecisionID: assessment.RiskDecisionID,
-		Decision: assessment.Decision, Blockers: append([]q5risk.GateBlocker(nil), assessment.Blockers...),
+		Decision: assessment.Decision, ReferenceScore: assessment.ReferenceScore,
+		Blockers:               append([]q5risk.GateBlocker(nil), assessment.Blockers...),
 		StageSummaries:         append([]q5risk.StageSummary(nil), assessment.StageSummaries...),
 		RefreshRecommendations: append([]string(nil), assessment.RefreshRecommendations...),
 	}

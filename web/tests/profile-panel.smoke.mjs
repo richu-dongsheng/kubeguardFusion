@@ -10,6 +10,7 @@ const workload = { workload_ref: workloadRef, uid: 'uid-1' }
 
 let vite
 let ProfilePanel
+let HistoryPanel
 let Q1SecurityPanel
 let Q2SecurityPanel
 let Q3Details
@@ -24,6 +25,7 @@ let workloadKey
 before(async () => {
   vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' })
   ;({ ProfilePanel, Q3Details, Q4Details, Q5Details } = await vite.ssrLoadModule('/src/components/ProfilePanel.tsx'))
+  ;({ HistoryPanel } = await vite.ssrLoadModule('/src/App.tsx'))
   ;({ Q1SecurityPanel } = await vite.ssrLoadModule('/src/components/Q1SecurityPanel.tsx'))
   ;({ Q2SecurityPanel } = await vite.ssrLoadModule('/src/components/Q2SecurityPanel.tsx'))
   ;({ AgentAdvisoryPanel, AIAdvisoryText } = await vite.ssrLoadModule('/src/components/AgentAdvisoryPanel.tsx'))
@@ -235,4 +237,124 @@ test('completed analysis uses its attached Profile or explicit not-found state',
   const completedProfile = profile()
   assert.deepEqual(profileStateFromCompletedRun(completedProfile), { profile: completedProfile, state: 'ready' })
   assert.deepEqual(profileStateFromCompletedRun(undefined), { state: 'not-found' })
+})
+
+
+test('PARTIAL snapshot shows backend reference score separately from the unknown authoritative conclusion', () => {
+  const scoredProfile = profile({
+    run_status: 'PARTIAL',
+    q5_risk: {
+      evaluated: true,
+      authoritative: false,
+      reference_score: {
+        algorithm_version: 'reference-max-v1', score: 70, risk_level: 'HIGH', confidence: 'LOW',
+        qualifying_driver_count: 2, driver_refs: [{ type: 'FINDING', id: 'fnd-q2-high' }], stages: ['Q2'],
+      },
+      blockers: [{ code: 'Q1_COVERAGE_INCOMPLETE', stage: 'Q1', detail: 'Trivy coverage incomplete' }],
+      stage_summaries: [
+        { stage: 'Q1', status: 'SUCCEEDED', freshness: 'UNKNOWN', complete_coverage: false, evidence_count: 1, finding_count: 1 },
+        { stage: 'Q2', status: 'SUCCEEDED', freshness: 'FRESH', complete_coverage: true, evidence_count: 1, finding_count: 1 },
+      ],
+      refresh_recommendations: [],
+    },
+  })
+  const overview = renderPanel({ profile: scoredProfile })
+  assert.match(overview, /已分析事实风险评分/)
+  assert.match(overview, /70\/100/)
+  assert.match(overview, /非权威参考/)
+  assert.match(overview, /完整安全结论仍受覆盖与 Gate 限制/)
+
+  const q5 = renderToStaticMarkup(createElement(Q5Details, { state: 'SUCCEEDED', runStatus: 'PARTIAL', profile: scoredProfile }))
+  assert.match(q5, /reference-max-v1/)
+  assert.match(q5, /fnd-q2-high/)
+  assert.match(q5, /Q1_COVERAGE_INCOMPLETE/)
+  assert.match(q5, /UNKNOWN/)
+  assert.doesNotMatch(q5, />SAFE</)
+})
+
+test('history labels PARTIAL as useful work and reports only the current snapshot', () => {
+  const current = profile({
+    run_status: 'PARTIAL',
+    q5_risk: {
+      evaluated: true, authoritative: false,
+      reference_score: {
+        algorithm_version: 'reference-max-v1', score: 90, risk_level: 'CRITICAL', confidence: 'MEDIUM',
+        qualifying_driver_count: 1, driver_refs: [{ type: 'FINDING', id: 'fnd-current' }], stages: ['Q1'],
+      },
+      blockers: [{ code: 'Q4_SOURCE_COVERAGE_INCOMPLETE', stage: 'Q4', detail: 'coverage incomplete' }],
+      stage_summaries: [
+        { stage: 'Q1', status: 'SUCCEEDED', freshness: 'FRESH', complete_coverage: true, evidence_count: 1, finding_count: 1 },
+        { stage: 'Q4', status: 'SUCCEEDED', freshness: 'UNKNOWN', complete_coverage: false, evidence_count: 0, finding_count: 0, incident_count: 0 },
+      ],
+      refresh_recommendations: [],
+    },
+    stage_analysis: [{ stage: 'Q1', label: 'Supply Chain', state: 'SUCCEEDED', note: 'finding available' }],
+  })
+  const html = renderToStaticMarkup(createElement(HistoryPanel, {
+    selected: workload, profile: current, loadState: 'ready',
+  }))
+  assert.match(html, /分析部分完成（PARTIAL）/)
+  assert.match(html, /90\/100 · CRITICAL/)
+  assert.match(html, /当前快照包含 1 条阶段 Finding 记录/)
+  assert.match(html, /不完整 \/ 未知/)
+  assert.match(html, /Q4_SOURCE_COVERAGE_INCOMPLETE/)
+  assert.match(html, /未提供历史运行列表/)
+
+  const otherWorkload = { ...workload, workload_ref: { ...workloadRef, name: 'other' } }
+  const otherProfile = profile({
+    profile: { schema_version: '1.0', workload_ref: otherWorkload.workload_ref, stage_risks: [], freshness: 'UNKNOWN', last_updated_at: '2026-10-20T00:00:00Z' },
+    analysis_run_id: 'run-other',
+  })
+  const otherHtml = renderToStaticMarkup(createElement(HistoryPanel, {
+    selected: otherWorkload, profile: otherProfile, loadState: 'ready',
+  }))
+  assert.match(otherHtml, /run-other/)
+  assert.doesNotMatch(otherHtml, /fnd-current|90\/100/)
+
+  const failed = renderToStaticMarkup(createElement(HistoryPanel, {
+    selected: workload,
+    run: { analysis_run_id: 'run-failed', status: 'FAILED', failure_reason: 'Q1 scan failed', stage_statuses: [] },
+    profile: current,
+    loadState: 'ready',
+  }))
+  assert.match(failed, /分析失败/)
+  assert.match(failed, /Q1 scan failed/)
+  assert.doesNotMatch(failed, /90\/100/)
+})
+
+test('history prioritizes authoritative state and hides stale reference scores', () => {
+  const inconsistent = profile({
+    run_status: 'SUCCEEDED',
+    q5_risk: {
+      evaluated: true, authoritative: true,
+      reference_score: {
+        algorithm_version: 'reference-max-v1', score: 70, risk_level: 'HIGH', confidence: 'LOW',
+        qualifying_driver_count: 1, driver_refs: [{ type: 'FINDING', id: 'fnd-stale-history' }], stages: ['Q2'],
+      },
+      blockers: [], stage_summaries: [], refresh_recommendations: [],
+    },
+  })
+  const html = renderToStaticMarkup(createElement(HistoryPanel, {
+    selected: workload, profile: inconsistent, loadState: 'ready',
+  }))
+  assert.doesNotMatch(html, /fnd-stale-history|reference-max-v1|70\/100/)
+})
+
+
+test('Q5 reference score is hidden for authoritative or non-terminal snapshots', () => {
+  const score = {
+    algorithm_version: 'reference-max-v1', score: 70, risk_level: 'HIGH', confidence: 'LOW',
+    qualifying_driver_count: 1, driver_refs: [{ type: 'FINDING', id: 'fnd-stale-reference' }], stages: ['Q2'],
+  }
+  const authoritativeHTML = renderToStaticMarkup(createElement(Q5Details, {
+    state: 'SUCCEEDED', runStatus: 'SUCCEEDED',
+    profile: profile({ run_status: 'SUCCEEDED', q5_risk: { evaluated: true, authoritative: true, reference_score: score, blockers: [], stage_summaries: [], refresh_recommendations: [] } }),
+  }))
+  assert.doesNotMatch(authoritativeHTML, /fnd-stale-reference|reference-max-v1|70\/100/)
+
+  const runningHTML = renderToStaticMarkup(createElement(Q5Details, {
+    state: 'RUNNING', runStatus: 'RUNNING',
+    profile: profile({ run_status: 'RUNNING', q5_risk: { evaluated: true, authoritative: false, reference_score: score, blockers: [], stage_summaries: [], refresh_recommendations: [] } }),
+  }))
+  assert.doesNotMatch(runningHTML, /fnd-stale-reference|reference-max-v1|70\/100/)
 })

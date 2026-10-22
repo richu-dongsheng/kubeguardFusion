@@ -210,7 +210,7 @@ function App() {
   )
 }
 
-function HistoryPanel({
+export function HistoryPanel({
   selected,
   run,
   profile,
@@ -223,7 +223,19 @@ function HistoryPanel({
 }) {
   const id = run?.analysis_run_id ?? profile?.analysis_run_id
   const status = run?.status ?? profile?.run_status
-  const stages = Array.isArray(profile?.stage_analysis) ? profile.stage_analysis : []
+  const profileMatchesRun = !run?.analysis_run_id || run.analysis_run_id === profile?.analysis_run_id
+  const stages = profileMatchesRun && Array.isArray(profile?.stage_analysis) ? profile.stage_analysis : []
+  const q5 = profileMatchesRun ? profile?.q5_risk : undefined
+  const historyReferenceScore = q5?.reference_score
+  const showHistoryReferenceScore = Boolean(
+    historyReferenceScore && q5?.authoritative === false && (status === 'PARTIAL' || status === 'SUCCEEDED'),
+  )
+  const stageSummaries = Array.isArray(q5?.stage_summaries) ? q5.stage_summaries : []
+  const blockers = Array.isArray(q5?.blockers) ? q5.blockers : []
+  const referenceDrivers = showHistoryReferenceScore && Array.isArray(historyReferenceScore?.driver_refs)
+    ? historyReferenceScore.driver_refs
+    : []
+  const findingCount = stageSummaries.reduce((sum, stage) => sum + (Number.isFinite(stage.finding_count) ? stage.finding_count : 0), 0)
   if (!selected) return <section className="panel"><h2>分析历史</h2><p className="muted">请先选择 Workload。</p></section>
   return <section className="panel history-panel">
     <p className="eyebrow">ANALYSIS HISTORY</p><h2>{selected.workload_ref.namespace}/{selected.workload_ref.name}</h2>
@@ -232,8 +244,21 @@ function HistoryPanel({
     {loadState === 'not-found' && !run && <p className="warn-text">没有历史 AnalysisRun Profile。此状态不表示 Workload 安全。</p>}
     {loadState === 'error' && <p className="error-text">最新 Profile 读取失败。</p>}
     {id ? <>
-      <div className="history-run-card"><span className="muted small">最新已知 AnalysisRun</span><strong className="mono break-word">{id}</strong><span className="badge badge-neutral">{status ?? 'UNKNOWN'}</span></div>
+      <div className="history-run-card"><span className="muted small">最新已知 AnalysisRun</span><strong className="mono break-word">{id}</strong><span className={`badge ${status === 'FAILED' ? 'badge-bad' : status === 'PARTIAL' ? 'badge-warn' : 'badge-neutral'}`}>{status === 'PARTIAL' ? '分析部分完成（PARTIAL）' : status ?? 'UNKNOWN'}</span></div>
       {run?.failure_reason || profile?.failure_reason ? <p className="error-text">失败原因：{run?.failure_reason ?? profile?.failure_reason}</p> : null}
+      {status === 'FAILED' ? <section className="history-risk-summary"><strong>分析失败</strong><span>本次未生成可展示的参考风险评分。</span></section>
+        : q5?.authoritative && q5.decision ? <section className="history-risk-summary"><strong>权威风险结论</strong><span>{q5.decision.unified_risk_level} · {q5.decision.priority_score}/100</span></section>
+        : showHistoryReferenceScore && historyReferenceScore ? <section className="history-risk-summary history-reference-summary"><strong>已分析事实风险评分 · 非权威参考</strong><span>{historyReferenceScore.score}/100 · {historyReferenceScore.risk_level}</span><p>基于当前快照中符合资格的 Finding/Incident；不代表工作负载完整安全结论。</p></section>
+        : <section className="history-risk-summary"><strong>风险评分</strong><span>{q5?.evaluated ? '当前证据不足以形成参考评分。' : 'Q5 评估未完成，未生成参考评分。'}</span></section>}
+      {referenceDrivers.length > 0 && <section className="history-driver-refs"><strong>参考分最高分依据</strong><ul className="compact-list">{referenceDrivers.map((ref) => <li key={`${ref.type}-${ref.id}`}><span className="mono break-word">{ref.type} · {ref.id}</span></li>)}</ul></section>}
+      {blockers.length > 0 && <section className="history-blockers"><strong>权威决策受阻原因</strong><ul className="compact-list">{blockers.slice(0, 5).map((blocker, index) => <li key={`${blocker.code}-${blocker.stage}-${index}`}><span className="mono">{blocker.code}</span>{blocker.stage ? ` · ${blocker.stage}` : ''}<p>{blocker.detail}</p></li>)}</ul></section>}
+      <p className="muted small">Finding 与 Evidence 的完整详情可在对应 Q1–Q4 阶段页查看；此处仅显示最新快照摘要。</p>
+      {stageSummaries.length > 0 && <>
+        <p className="muted small">当前快照包含 {findingCount} 条阶段 Finding 记录；阶段执行状态与覆盖范围分别展示。</p>
+        <div className="table-scroll"><table className="table history-coverage-table"><thead><tr><th>阶段</th><th>执行</th><th>覆盖</th><th>Finding</th><th>Incident</th></tr></thead><tbody>
+          {stageSummaries.map((stage) => <tr key={stage.stage}><td>{stage.stage}</td><td>{stage.status}</td><td>{stage.complete_coverage ? '完整' : '不完整 / 未知'}</td><td>{stage.finding_count}</td><td>{stage.incident_count ?? '未知'}</td></tr>)}
+        </tbody></table></div>
+      </>}
       {stages.length > 0 ? <div className="stage-grid">{stages.map((stage) => <article className="stage-card" key={stage.stage}><strong>{stage.stage} · {stage.label}</strong><div className="stage-state">{stage.state}</div>{stage.note && <p className="muted small">{stage.note}</p>}</article>)}</div> : <p className="warn-text">阶段详情未返回，覆盖状态未知。</p>}
     </> : <p className="muted">尚无可显示的 AnalysisRun。</p>}
   </section>

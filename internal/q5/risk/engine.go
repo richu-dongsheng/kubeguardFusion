@@ -43,6 +43,7 @@ type GateBlocker struct {
 type Assessment struct {
 	Authoritative          bool                 `json:"authoritative"`
 	RiskDecisionID         string               `json:"risk_decision_id,omitempty"`
+	ReferenceScore         *ReferenceScore      `json:"reference_score,omitempty"`
 	Blockers               []GateBlocker        `json:"blockers"`
 	StageSummaries         []StageSummary       `json:"stage_summaries"`
 	RefreshRecommendations []string             `json:"refresh_recommendations"`
@@ -154,6 +155,7 @@ func (Engine) Evaluate(input Input, metadata DecisionMetadata) (Assessment, erro
 	validateFindings(input, evidenceByID, add)
 	assessment.Blockers = uniqueBlockers(assessment.Blockers)
 	if len(assessment.Blockers) != 0 {
+		assessment.ReferenceScore = referenceScore(input)
 		assessment.RefreshRecommendations = refreshRecommendations(assessment.Blockers)
 		sortStageSummaries(assessment.StageSummaries)
 		return assessment, nil

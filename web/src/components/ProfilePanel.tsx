@@ -39,6 +39,134 @@ const stageOrder: Array<{ id: Exclude<StageTab, 'overview'>; title: string; subt
   { id: 'Q5', title: '统一风险', subtitle: 'Unified Risk' },
 ]
 
+type StageCoverage = 'COMPLETE' | 'INCOMPLETE' | 'UNKNOWN'
+
+interface StageFacts {
+  /** 覆盖状态：只在后端明确返回时才是 COMPLETE / INCOMPLETE。 */
+  coverage: StageCoverage
+  /** 阶段卡片第二行文案。 */
+  summary: string
+  /** 悬停说明，包含来源状态细节。 */
+  detail: string
+  /** 是否需要告警色。 */
+  warn: boolean
+}
+
+const coverageWord: Record<StageCoverage, string> = {
+  COMPLETE: '覆盖完整',
+  INCOMPLETE: '覆盖不足',
+  UNKNOWN: '覆盖未知',
+}
+
+function coverageOf(complete?: boolean | null): StageCoverage {
+  if (complete === true) return 'COMPLETE'
+  if (complete === false) return 'INCOMPLETE'
+  return 'UNKNOWN'
+}
+
+function findingsText(count: number | undefined): string {
+  return count === undefined ? 'Finding 未知' : `Finding ${count}`
+}
+
+/**
+ * 从 Profile 投影中提取每个阶段的“执行状态之外”的事实。
+ *
+ * 语义约束（不得违反）：
+ *   - SUCCEEDED 只表示阶段执行完成，不表示覆盖完整；
+ *   - 后端未返回对应投影时一律显示“覆盖未知”，不猜测、不推断为安全；
+ *   - Q5 只描述“是否已评估 / 是否权威”，不在此处生成任何风险等级。
+ */
+function stageFactsFor(profile?: ProfileSkeleton): Record<'Q1' | 'Q2' | 'Q3' | 'Q4' | 'Q5', StageFacts> {
+  const q1 = profile?.q1_scan
+  const q2 = profile?.q2_scan
+  const q3 = profile?.q3_scan
+  const q4 = profile?.q4_scan
+  const q5 = profile?.q5_risk
+
+  const q1Findings = Array.isArray(q1?.findings) ? q1.findings.length : undefined
+  const q2Findings = Array.isArray(q2?.findings) ? q2.findings.length : undefined
+  const q3Findings = (() => {
+    const rbac = Array.isArray(q3?.findings) ? q3.findings.length : undefined
+    const network = Array.isArray(q3?.network_findings) ? q3.network_findings.length : undefined
+    if (rbac === undefined && network === undefined) return undefined
+    return (rbac ?? 0) + (network ?? 0)
+  })()
+  const q4Incidents = Array.isArray(q4?.incidents) ? q4.incidents.length : undefined
+  const referenceScore = q5?.reference_score
+
+  // 新鲜度只来自 Q5 的阶段摘要（本次 Run 对 Q1–Q4 的评估输入），
+  // 没有该摘要时不做任何推断。
+  const freshnessSuffix = (stage: string): string => {
+    const summary = q5?.stage_summaries?.find((item) => item.stage === stage)
+    if (!summary) return ''
+    if (summary.freshness === 'STALE') return ' · 已过期'
+    if (summary.freshness === 'UNKNOWN') return ' · 新鲜度未知'
+    return ''
+  }
+
+  const q1Coverage: StageCoverage = q1 ? coverageOf(q1.complete_coverage) : 'UNKNOWN'
+  const q2Coverage: StageCoverage = q2 ? coverageOf(q2.complete_coverage) : 'UNKNOWN'
+  const q3Coverage: StageCoverage = q3 ? coverageOf(q3.complete_coverage) : 'UNKNOWN'
+  const q4Coverage: StageCoverage = q4 ? coverageOf(q4.complete_coverage) : 'UNKNOWN'
+
+  const q5Summary = (() => {
+    if (!q5) return { summary: '未返回 Q5 评估', detail: '当前 Profile 没有 Q5 Risk/Gate 投影，统一风险未知。' }
+    if (q5.authoritative) return { summary: '已评估 · 权威结论', detail: 'Q5 已生成权威 RiskDecision。' }
+    const blockers = Array.isArray(q5.blockers) ? q5.blockers.length : 0
+    if (referenceScore) {
+      return {
+        summary: `参考风险 ${referenceScore.score}/100 · 非权威`,
+        detail: `已分析事实风险为 ${referenceScore.risk_level}，算法 ${referenceScore.algorithm_version}；覆盖不足仍阻止完整权威结论。`,
+      }
+    }
+    return {
+      summary: blockers > 0 ? `已评估 · 非权威（${blockers} 项阻塞）` : '已评估 · 非权威',
+      detail: 'Q5 已执行风险评估，但 Gate 未通过，因此不生成权威 RiskDecision。',
+    }
+  })()
+
+  return {
+    Q1: {
+      coverage: q1Coverage,
+      summary: `${coverageWord[q1Coverage]} · ${findingsText(q1Findings)}${freshnessSuffix('Q1')}`,
+      detail: q1
+        ? `Q1 供应链：Trivy 状态 ${q1.scan_status}，${coverageWord[q1Coverage]}，${findingsText(q1Findings)}。`
+        : '当前 Profile 没有 Q1 扫描投影；覆盖与 Finding 均未知，不代表无漏洞。',
+      warn: q1Coverage !== 'COMPLETE',
+    },
+    Q2: {
+      coverage: q2Coverage,
+      summary: `${coverageWord[q2Coverage]} · ${findingsText(q2Findings)}${freshnessSuffix('Q2')}`,
+      detail: q2
+        ? `Q2 部署安全：KubeGuard-Lite 状态 ${q2.scanner_status}，${coverageWord[q2Coverage]}，${findingsText(q2Findings)}。`
+        : '当前 Profile 没有 Q2 扫描投影；覆盖与 Finding 均未知，不代表无风险。',
+      warn: q2Coverage !== 'COMPLETE',
+    },
+    Q3: {
+      coverage: q3Coverage,
+      summary: `${coverageWord[q3Coverage]} · ${findingsText(q3Findings)}${freshnessSuffix('Q3')}`,
+      detail: q3
+        ? `Q3 攻击面：${coverageWord[q3Coverage]}（RBAC ${q3.rbac_complete_coverage ? '完整' : '不完整'}），${findingsText(q3Findings)}。`
+        : '当前 Profile 没有 Q3 投影；权限与网络覆盖未知，不代表无暴露。',
+      warn: q3Coverage !== 'COMPLETE',
+    },
+    Q4: {
+      coverage: q4Coverage,
+      summary: `${coverageWord[q4Coverage]} · ${q4Incidents === undefined ? 'Incident 未知' : `Incident ${q4Incidents}`}${freshnessSuffix('Q4')}`,
+      detail: q4
+        ? `Q4 运行时：${coverageWord[q4Coverage]}，关联 Incident ${q4Incidents ?? '未知'}；无事件不代表无风险。`
+        : '当前 Profile 没有 Q4 投影；运行时覆盖未知。',
+      warn: q4Coverage !== 'COMPLETE',
+    },
+    Q5: {
+      coverage: q5?.authoritative ? 'COMPLETE' : 'UNKNOWN',
+      summary: q5Summary.summary,
+      detail: q5Summary.detail,
+      warn: !q5?.authoritative,
+    },
+  }
+}
+
 export function ProfilePanel({
   workload,
   run,
@@ -63,6 +191,15 @@ export function ProfilePanel({
   const shownRunStatus = run?.status ?? profile?.run_status
   const analysisRunID = run?.analysis_run_id ?? profile?.analysis_run_id
   const failureReason = run?.failure_reason ?? profile?.failure_reason
+  const hasAuthoritativeConclusion = hasRiskConclusion(profile?.profile?.unified_risk_level)
+  const riskConclusionTitle = hasAuthoritativeConclusion ? riskLevelLabel(profile?.profile?.unified_risk_level) : NO_RISK_CONCLUSION
+  const riskConclusionNote = NO_RISK_CONCLUSION_NOTE
+  const referenceScore = profile?.q5_risk?.reference_score
+  const canScoreRun = shownRunStatus === 'PARTIAL' || shownRunStatus === 'SUCCEEDED'
+  const showReferenceScore = Boolean(referenceScore && !hasAuthoritativeConclusion && profile?.q5_risk?.authoritative === false && canScoreRun)
+  const showNoReferenceScore = Boolean(profile?.q5_risk?.evaluated && !hasAuthoritativeConclusion &&
+    profile?.q5_risk?.authoritative === false && !referenceScore && canScoreRun)
+  const stageFacts = stageFactsFor(profile)
 
   const stageState = (stage: string): StageAnalysisState | 'UNKNOWN' => {
     const profileStage = profileStages?.find((item) => item.stage === stage)
@@ -111,31 +248,49 @@ export function ProfilePanel({
 
       <section className="overview-risk-card" aria-label="可信风险概览">
         <div>
-          <p className="eyebrow">可信安全分析 · 后端确定性结果</p>
-          <strong className="risk-overview-value">{riskLevelLabel(profile?.profile?.unified_risk_level)}</strong>
+          <p className="eyebrow">{showReferenceScore ? '已分析事实风险评分 · 非权威参考' : showNoReferenceScore ? '已分析事实 · 参考评分不可用' : '可信安全分析 · 后端确定性结果'}</p>
+          <strong className="risk-overview-value">
+            {showReferenceScore && referenceScore
+              ? `${referenceScore.score}/100 · ${riskLevelLabel(referenceScore.risk_level)}`
+              : showNoReferenceScore
+                ? '当前证据不足以形成参考评分'
+                : riskConclusionTitle}
+          </strong>
           <p className="muted small">
-            {hasRiskConclusion(profile?.profile?.unified_risk_level)
+            {showReferenceScore && referenceScore
+              ? `非权威参考 · 基于本次已验证分析证据；置信度 ${confidenceLabel(referenceScore.confidence)}。工作负载完整安全结论仍受覆盖与 Gate 限制。`
+              : showNoReferenceScore
+                ? `${riskConclusionTitle}：${riskConclusionNote}`
+              : hasAuthoritativeConclusion
               ? `决策状态：${profile?.profile?.decision_state ?? '未知'} · 置信度：${confidenceLabel(profile?.profile?.confidence)}`
-              : NO_RISK_CONCLUSION_NOTE}
+              : riskConclusionNote}
           </p>
         </div>
         <div className="stage-grid stage-grid-compact" aria-label="Q1 到 Q5 阶段状态">
           {stageOrder.map((stage) => {
             const state = stageState(stage.id)
+            const facts = stageFacts[stage.id]
             return (
               <button
                 key={stage.id}
                 type="button"
                 className={`stage-card stage-card-button ${stageStateClass(state)}`}
                 onClick={() => setActiveTab(stage.id)}
+                title={facts.detail}
+                aria-label={`${stage.id} ${stage.title}：${stageStateLabel(state)}，${facts.summary}`}
               >
                 <span className="stage-title">{stage.id} · {stage.title}</span>
                 <span className="stage-state">{stageStateLabel(state)}</span>
+                {/* 执行状态之外的第二行：覆盖 / Finding / 权威性，均来自后端投影。 */}
+                <span className={facts.warn ? 'stage-sub stage-sub-warn' : 'stage-sub'}>{facts.summary}</span>
               </button>
             )
           })}
         </div>
       </section>
+      <p className="muted small stage-grid-note">
+        阶段状态表示“是否执行完成”；覆盖范围、Finding 数量与权威性独立标注——SUCCEEDED 不代表完整覆盖，没有 Finding 也不代表安全。
+      </p>
 
       <nav className="stage-tabs" role="tablist" aria-label="安全分析阶段">
         <button type="button" role="tab" aria-selected={activeTab === 'overview'} onClick={() => setActiveTab('overview')}>概览</button>
@@ -205,7 +360,7 @@ export function ProfilePanel({
       {activeTab === 'Q2' && <Q2SecurityPanel workload={workload} run={run} profile={profile} analyzing={analyzing} />}
       {activeTab === 'Q3' && <Q3Details profile={profile} state={stageState('Q3')} />}
       {activeTab === 'Q4' && <Q4Details profile={profile} state={stageState('Q4')} />}
-      {activeTab === 'Q5' && <Q5Details profile={profile} state={stageState('Q5')} />}
+      {activeTab === 'Q5' && <Q5Details profile={profile} state={stageState('Q5')} runStatus={shownRunStatus} />}
     </section>
   )
 }
@@ -407,26 +562,60 @@ export function Q4Details({ profile, state }: { profile?: ProfileSkeleton; state
   )
 }
 
-export function Q5Details({ profile, state }: { profile?: ProfileSkeleton; state: StageAnalysisState | 'UNKNOWN' }) {
+export function Q5Details({ profile, state, runStatus }: { profile?: ProfileSkeleton; state: StageAnalysisState | 'UNKNOWN'; runStatus?: string | null }) {
   const q5 = profile?.q5_risk
+  const referenceScore = q5?.reference_score
+  const referenceRunStatus = runStatus ?? profile?.run_status
+  const showReferenceScore = Boolean(
+    referenceScore && q5?.authoritative === false &&
+      (referenceRunStatus === 'PARTIAL' || referenceRunStatus === 'SUCCEEDED'),
+  )
   const blockers = Array.isArray(q5?.blockers) ? q5.blockers : undefined
   const summaries = Array.isArray(q5?.stage_summaries) ? q5.stage_summaries : undefined
+  const referenceDrivers = Array.isArray(referenceScore?.driver_refs) ? referenceScore.driver_refs : []
+  const referenceStages = Array.isArray(referenceScore?.stages) ? referenceScore.stages : []
   const refreshRecommendations = Array.isArray(q5?.refresh_recommendations) ? q5.refresh_recommendations : undefined
   const visibleBlockers = (blockers ?? []).slice(0, 10)
   const visibleRefreshRecommendations = (refreshRecommendations ?? []).slice(0, 5)
-  const decision = q5?.authoritative ? q5.decision : undefined
+  // 与概览卡共用同一推导：只有 q5.authoritative 且存在 Decision 时才展示真实等级。
+  const q5HasAuthoritativeConclusion = Boolean(q5?.authoritative && hasRiskConclusion(profile?.profile?.unified_risk_level))
+  const q5RiskConclusionTitle = q5HasAuthoritativeConclusion ? riskLevelLabel(profile?.profile?.unified_risk_level) : NO_RISK_CONCLUSION
+  const q5RiskConclusionNote = NO_RISK_CONCLUSION_NOTE
+  const decision =
+    q5?.authoritative && hasRiskConclusion(q5?.decision?.unified_risk_level) ? q5.decision : undefined
   return (
     <div className="stage-detail" role="tabpanel">
       <StageHeading title="Q5 · Unified Risk" state={state} note="只有权威 RiskDecision 可显示统一风险等级；Gate 未通过时明确展示不可判定原因。" />
-      {!q5 ? <UnknownPanel message="当前没有 Q5 Risk/Gate 投影；统一风险未知。" /> : <>
-        <section className="detail-card q5-decision-card">
-          <div className="row row-between row-wrap"><div><p className="eyebrow">权威风险状态</p><h3>{decision ? riskLevelLabel(decision.unified_risk_level) : NO_RISK_CONCLUSION}</h3></div>
-            <span className={`badge ${q5.authoritative && decision ? 'badge-ok' : 'badge-warn'}`}>{q5.authoritative && decision ? 'AUTHORITATIVE' : 'NON-AUTHORITATIVE / UNKNOWN'}</span>
+      {!q5 ? <UnknownPanel message={`${q5RiskConclusionTitle}：${q5RiskConclusionNote}`} /> : <>
+        {decision ? <section className="detail-card q5-decision-card">
+          <div className="row row-between row-wrap"><div><p className="eyebrow">权威风险决策</p><h3>{q5RiskConclusionTitle}</h3></div>
+            <span className="badge badge-ok">AUTHORITATIVE</span>
           </div>
-          {decision ? <p>Posture：{riskLevelLabel(decision.posture_risk)} · Runtime：{riskLevelLabel(decision.runtime_threat)} · 优先级分数：{decision.priority_score} · 置信度：{confidenceLabel(decision.confidence)} · 状态：{decision.decision_state}</p>
-            : <p className="warn-text">没有权威 RiskDecision。Gate 诊断仅说明为什么当前不能生成权威结论，不代表低风险或安全。</p>}
+          <p>Posture：{riskLevelLabel(decision.posture_risk)} · Runtime：{riskLevelLabel(decision.runtime_threat)} · 优先级分数：{decision.priority_score} · 置信度：{confidenceLabel(decision.confidence)} · 状态：{decision.decision_state}</p>
           {q5.risk_decision_id && <p className="mono small">RiskDecision ID：{q5.risk_decision_id}</p>}
-        </section>
+        </section> : showReferenceScore && referenceScore ? <>
+          <section className={`detail-card q5-reference-card risk-${referenceScore.risk_level.toLowerCase()}`}>
+            <div className="row row-between row-wrap">
+              <div><p className="eyebrow">已分析事实风险评分</p><h3><strong className="reference-score-value">{referenceScore.score}</strong><span className="reference-score-out-of"> / 100 · {riskLevelLabel(referenceScore.risk_level)}</span></h3></div>
+              <span className="badge badge-warn">非权威参考</span>
+            </div>
+            <p className="warn-text">非权威参考 · 基于本次已验证分析证据。完整安全结论仍受分析覆盖和 Gate 限制。</p>
+            <p>置信度：{confidenceLabel(referenceScore.confidence)} · 有效去重驱动：{referenceScore.qualifying_driver_count} · 阶段：{referenceStages.join('、') || '未知'}</p>
+            <p className="muted small">算法：<span className="mono">{referenceScore.algorithm_version}</span> · 分数取有效 Finding/Incident 中最高 Severity；不对不完整上下文执行跨阶段放大。</p>
+            {referenceDrivers.length > 0 && <div><h4>最高分依据</h4><ul className="compact-list">{referenceDrivers.map((ref) => <li key={`${ref.type}-${ref.id}`}><span className="mono">{ref.type} · {ref.id}</span></li>)}</ul></div>}
+          </section>
+          <section className="detail-card q5-authority-note">
+            <p className="eyebrow">完整工作负载安全结论</p><h3>{q5RiskConclusionTitle}</h3>
+            <p className="warn-text">{q5RiskConclusionNote}</p>
+          </section>
+        </> : <section className="detail-card q5-decision-card">
+          <div className="row row-between row-wrap"><div><p className="eyebrow">完整工作负载安全结论</p><h3>{q5RiskConclusionTitle}</h3></div>
+            <span className="badge badge-warn">NON-AUTHORITATIVE / UNKNOWN</span>
+          </div>
+          <p className="warn-text">{q5RiskConclusionNote}</p>
+          {q5.evaluated && (runStatus ?? profile?.run_status) !== 'FAILED' &&
+            <p className="muted">当前证据不足以形成参考评分；未覆盖或未知阶段不计为零风险。</p>}
+        </section>}
         <div className="detail-grid">
           <section className="detail-card"><h3>Gate Blockers</h3>
             {blockers ? blockers.length === 0 ? <p className="muted">没有返回 Gate Blocker。</p> : <ul className="compact-list">{visibleBlockers.map((blocker, index) => <li key={`${blocker.code}-${blocker.stage}-${index}`}><strong>{blocker.code}</strong>{blocker.stage ? ` · ${blocker.stage}` : ''}<p>{blocker.detail}</p></li>)}</ul> : <UnknownPanel message="Blocker 列表未返回。" />}

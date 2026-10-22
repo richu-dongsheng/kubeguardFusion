@@ -453,6 +453,15 @@ export interface Q5RiskProfile {
   evaluated: boolean;
   authoritative: boolean;
   risk_decision_id?: string;
+  reference_score?: {
+    algorithm_version: string;
+    score: number;
+    risk_level: RiskLevel;
+    confidence: Confidence;
+    qualifying_driver_count: number;
+    driver_refs: Array<{ type: string; id: string }>;
+    stages: string[];
+  } | null;
   decision?: {
     unified_risk_level: RiskLevel;
     posture_risk: RiskLevel;

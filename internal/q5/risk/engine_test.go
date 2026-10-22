@@ -47,6 +47,144 @@ func TestGoldenCompleteNoDrivers(t *testing.T) {
 	}
 }
 
+func TestReferenceScoreUsesOnlyQualifiedEvidenceBackedDrivers(t *testing.T) {
+	t.Run("partial run with a valid Finding produces a bounded reference score", func(t *testing.T) {
+		input, metadata := goldenInput()
+		input.Run.Status = domain.RunStatusPartial
+		input.Q1.CompleteCoverage = false
+		input.Run.StageStatuses[0].Status = domain.StageStatusSucceeded
+		input.Run.StageStatuses[0].Freshness = domain.FreshnessUnknown
+		addFinding(&input, domain.StageQ2, "fnd_partial_high", "Q2.TEST", "Q2.TEST", domain.RiskLevelHigh, domain.AssertionPotential, domain.ConfidenceHigh, false)
+
+		got, err := NewEngine().Evaluate(input, metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Authoritative || got.Decision != nil || len(got.Blockers) == 0 {
+			t.Fatalf("partial run unexpectedly became authoritative: %+v", got)
+		}
+		if got.ReferenceScore == nil {
+			t.Fatal("expected eligible Q2 Finding to produce a reference score")
+		}
+		score := got.ReferenceScore
+		if score.AlgorithmVersion != ReferenceAlgorithmVersion || score.Score != 70 || score.RiskLevel != domain.RiskLevelHigh ||
+			score.Confidence != domain.ConfidenceLow || score.QualifyingDriverCount != 1 ||
+			len(score.DriverRefs) != 1 || score.DriverRefs[0].ID != "fnd_partial_high" || len(score.Stages) != 1 || score.Stages[0] != "Q2" {
+			t.Fatalf("unexpected reference score: %+v", score)
+		}
+		if !hasBlocker(got, "STAGE_NOT_FRESH") {
+			t.Fatalf("unknown freshness blocker was lost: %+v", got.Blockers)
+		}
+	})
+
+	t.Run("no qualifying findings does not produce a zero score", func(t *testing.T) {
+		input, metadata := goldenInput()
+		input.Run.Status = domain.RunStatusPartial
+		input.Q4.CompleteCoverage = false
+		got, err := NewEngine().Evaluate(input, metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.ReferenceScore != nil {
+			t.Fatalf("empty partial snapshot produced a false low/zero risk: %+v", got.ReferenceScore)
+		}
+	})
+
+	t.Run("cross run or untrusted evidence Finding is excluded", func(t *testing.T) {
+		input, _ := goldenInput()
+		input.Run.Status = domain.RunStatusPartial
+		input.Q4.CompleteCoverage = false
+		finding := testFinding(&input, domain.StageQ2, "fnd_cross_run", "Q2.TEST", "Q2.TEST", domain.RiskLevelCritical, false)
+		input.Findings[len(input.Findings)-1].AnalysisRunID = "another-run"
+		if got := referenceScore(input); got != nil {
+			t.Fatalf("cross-run Finding was scored: %+v (finding=%+v)", got, finding)
+		}
+		input.Findings[len(input.Findings)-1].AnalysisRunID = input.Run.AnalysisRunID
+		input.Findings[len(input.Findings)-1].EvidenceRefs[0].EvidenceID = "missing-evidence"
+		if got := referenceScore(input); got != nil {
+			t.Fatalf("Finding without valid supporting Evidence was scored: %+v", got)
+		}
+	})
+
+	t.Run("unsupported Q2 schema cannot support a reference score", func(t *testing.T) {
+		input, _ := goldenInput()
+		input.Run.Status = domain.RunStatusPartial
+		input.Q4.CompleteCoverage = false
+		addFinding(&input, domain.StageQ2, "fnd_bad_q2_schema", "Q2.TEST", "Q2.TEST", domain.RiskLevelCritical, domain.AssertionPotential, domain.ConfidenceHigh, false)
+		for i := range input.Evidence {
+			if input.Evidence[i].EvidenceID == "evd-kgl" {
+				input.Evidence[i].Attributes["scanner_schema_version"] = "99.0"
+			}
+		}
+		if got := referenceScore(input); got != nil {
+			t.Fatalf("Finding with unsupported scanner schema was scored: %+v", got)
+		}
+	})
+
+	t.Run("Q3 Evidence must remain bound to its exact RBAC and network projection", func(t *testing.T) {
+		input, _ := goldenInput()
+		input.Run.Status = domain.RunStatusPartial
+		input.Q1.CompleteCoverage = false
+		addFinding(&input, domain.StageQ3, "fnd_bad_q3_link", "Q3.TEST", "Q3.TEST", domain.RiskLevelHigh, domain.AssertionDerived, domain.ConfidenceHigh, false)
+		input.Q3.RBACEvidenceID = "evd-other-rbac"
+		if got := referenceScore(input); got != nil {
+			t.Fatalf("Finding with mismatched Q3 Evidence linkage was scored: %+v", got)
+		}
+	})
+
+	t.Run("authoritative RiskDecision remains unchanged and has no reference score", func(t *testing.T) {
+		input, metadata := goldenInput()
+		addFinding(&input, domain.StageQ2, "fnd_auth_high", "Q2.TEST", "Q2.TEST", domain.RiskLevelHigh, domain.AssertionDerived, domain.ConfidenceHigh, false)
+		got, err := NewEngine().Evaluate(input, metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decision := requireDecision(t, got)
+		if decision.PriorityScore != 70 || decision.UnifiedRiskLevel != domain.RiskLevelHigh || got.ReferenceScore != nil {
+			t.Fatalf("authoritative result changed or reference score leaked into it: %+v", got)
+		}
+	})
+
+	t.Run("ordinary runtime event is not a risk driver", func(t *testing.T) {
+		input, metadata := goldenInput()
+		input.Run.Status = domain.RunStatusPartial
+		addTokenAccessIncident(&input)
+		input.Q4.Incidents = nil
+		got, err := NewEngine().Evaluate(input, metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.ReferenceScore != nil {
+			t.Fatalf("ordinary runtime event was scored without a qualified Incident: %+v", got.ReferenceScore)
+		}
+	})
+
+	t.Run("corroborated incident may contribute without cross stage amplification", func(t *testing.T) {
+		input, metadata := goldenInput()
+		input.Run.Status = domain.RunStatusPartial
+		input.Q1.CompleteCoverage = false
+		addTokenAccessIncident(&input)
+		got, err := NewEngine().Evaluate(input, metadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Authoritative || got.Decision != nil || got.ReferenceScore == nil || got.ReferenceScore.Score != 70 ||
+			got.ReferenceScore.RiskLevel != domain.RiskLevelHigh || len(got.ReferenceScore.DriverRefs) != 1 ||
+			got.ReferenceScore.DriverRefs[0].Type != domain.RefTypeRuntimeIncident {
+			t.Fatalf("expected a facts-only incident reference score, got %+v", got)
+		}
+	})
+
+	t.Run("failed run never presents a successful reference assessment", func(t *testing.T) {
+		input, _ := goldenInput()
+		input.Run.Status = domain.RunStatusFailed
+		addFinding(&input, domain.StageQ2, "fnd_failed_high", "Q2.TEST", "Q2.TEST", domain.RiskLevelHigh, domain.AssertionDerived, domain.ConfidenceHigh, false)
+		if got := referenceScore(input); got != nil {
+			t.Fatalf("failed run produced reference score: %+v", got)
+		}
+	})
+}
+
 func TestGoldenStageMaximumAndConfidenceAreOrthogonal(t *testing.T) {
 	input, metadata := goldenInput()
 	addFinding(&input, domain.StageQ1, "fnd_q1_high", "TRIVY-CVE", "Q1.CVE", domain.RiskLevelHigh, domain.AssertionObserved, domain.ConfidenceMedium, false)

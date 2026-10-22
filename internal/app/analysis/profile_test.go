@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	q5risk "github.com/richu-dongsheng/kubeguard-fusion/internal/q5/risk"
 )
 
 func TestNotAnalyzedStageListSerializesEmptyListInsteadOfNull(t *testing.T) {
@@ -83,6 +84,41 @@ func TestApplyQ3ProfileStateKeepsNoteConsistentWithStatusCoverageAndFreshness(t 
 				t.Fatalf("Q3 note=%q, want substring %q and not %q", stage.Note, tt.wantNote, tt.avoidNote)
 			}
 		})
+	}
+}
+
+func TestApplyQ5RiskProfileProjectsReferenceScoreWithoutCreatingDomainConclusion(t *testing.T) {
+	profile := ProfileSkeleton{StageAnalysis: NewNotAnalyzedStages()}
+	reference := &q5risk.ReferenceScore{
+		AlgorithmVersion: q5risk.ReferenceAlgorithmVersion, Score: 70, RiskLevel: domain.RiskLevelHigh,
+		Confidence: domain.ConfidenceLow, QualifyingDriverCount: 1,
+		DriverRefs: []domain.ObjectRef{{Type: domain.RefTypeFinding, ID: "fnd-reference"}}, Stages: []string{"Q2"},
+	}
+	applyQ5RiskProfile(&profile, q5risk.Assessment{
+		ReferenceScore: reference,
+		Blockers:       []q5risk.GateBlocker{{Code: "Q1_COVERAGE_INCOMPLETE", Stage: "Q1", Detail: "coverage is incomplete"}},
+	}, true)
+
+	if profile.Q5Risk == nil || profile.Q5Risk.ReferenceScore == nil || profile.Q5Risk.Authoritative || profile.Q5Risk.Decision != nil {
+		t.Fatalf("reference score projection changed authoritative state: %+v", profile.Q5Risk)
+	}
+	if profile.Profile.UnifiedRiskLevel != nil || profile.Profile.PriorityScore != nil {
+		t.Fatalf("reference score leaked into frozen authoritative WorkloadSecurityProfile fields: %+v", profile.Profile)
+	}
+	encoded, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(encoded, &payload); err != nil {
+		t.Fatal(err)
+	}
+	q5, ok := payload["q5_risk"].(map[string]any)
+	if !ok {
+		t.Fatalf("Q5 API projection missing: %s", encoded)
+	}
+	if q5["reference_score"] == nil {
+		t.Fatalf("optional reference_score field missing from additive API projection: %s", encoded)
 	}
 }
 
