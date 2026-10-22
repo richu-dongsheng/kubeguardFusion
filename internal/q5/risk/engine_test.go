@@ -132,6 +132,46 @@ func TestReferenceScoreUsesOnlyQualifiedEvidenceBackedDrivers(t *testing.T) {
 		}
 	})
 
+	t.Run("unknown Q3 artifact schemas cannot support a reference score", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			evidence string
+		}{
+			{name: "RBAC", evidence: "evd-rbac"},
+			{name: "network", evidence: "evd-network"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				input, _ := goldenInput()
+				input.Run.Status = domain.RunStatusPartial
+				input.Q1.CompleteCoverage = false
+				addFinding(&input, domain.StageQ3, "fnd_unknown_q3_schema", "Q3.TEST", "Q3.TEST", domain.RiskLevelHigh, domain.AssertionDerived, domain.ConfidenceHigh, tc.name == "network")
+				for i := range input.Evidence {
+					if input.Evidence[i].EvidenceID == tc.evidence {
+						input.Evidence[i].Attributes["artifact_schema_version"] = "99.0"
+					}
+				}
+				if got := referenceScore(input); got != nil {
+					t.Fatalf("Finding with unknown %s schema was scored: %+v", tc.name, got)
+				}
+			})
+		}
+	})
+
+	t.Run("supported historical Q3 network schema remains eligible", func(t *testing.T) {
+		input, _ := goldenInput()
+		input.Run.Status = domain.RunStatusPartial
+		input.Q1.CompleteCoverage = false
+		addFinding(&input, domain.StageQ3, "fnd_q3_network_legacy", "Q3.NETWORK.EXTERNAL_SERVICE", "Q3.NETWORK.EXTERNAL_SERVICE", domain.RiskLevelHigh, domain.AssertionDerived, domain.ConfidenceHigh, true)
+		for i := range input.Evidence {
+			if input.Evidence[i].EvidenceID == "evd-network" {
+				input.Evidence[i].Attributes["artifact_schema_version"] = q3PreviousNetworkSchemaVersion
+			}
+		}
+		if got := referenceScore(input); got == nil {
+			t.Fatal("supported historical network schema was excluded")
+		}
+	})
+
 	t.Run("authoritative RiskDecision remains unchanged and has no reference score", func(t *testing.T) {
 		input, metadata := goldenInput()
 		addFinding(&input, domain.StageQ2, "fnd_auth_high", "Q2.TEST", "Q2.TEST", domain.RiskLevelHigh, domain.AssertionDerived, domain.ConfidenceHigh, false)

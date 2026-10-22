@@ -10,6 +10,12 @@ import (
 
 const ReferenceAlgorithmVersion = "reference-max-v1"
 
+const (
+	q3RBACArtifactSchemaVersion    = "1.0"
+	q3NetworkArtifactSchemaVersion = "1.1"
+	q3PreviousNetworkSchemaVersion = "1.0"
+)
+
 // ReferenceScore is a non-authoritative projection over individually
 // qualified evidence-backed drivers. Its absence means there was not enough
 // qualifying evidence to produce a score; zero is never emitted.
@@ -154,10 +160,13 @@ func validReferenceEvidence(evidence domain.Evidence, input Input) bool {
 			decodePodFactsMatch(evidence.Attributes["pod_security_facts"], input.Q2.PodSecurity)
 	case "RBAC_ANALYZER":
 		return evidence.EvidenceType == "CONFIG_FRAGMENT" && isWorkloadSubject(evidence.SubjectRef, run.WorkloadRef) &&
-			input.Q3.RBACEvidenceID == evidence.EvidenceID && stringAttr(evidence.Attributes, "artifact_schema_version") != ""
+			input.Q3.RBACEvidenceID == evidence.EvidenceID &&
+			stringAttr(evidence.Attributes, "artifact_schema_version") == q3RBACArtifactSchemaVersion
 	case "NETWORK_ANALYZER":
+		schemaVersion := stringAttr(evidence.Attributes, "artifact_schema_version")
 		return evidence.EvidenceType == "CONFIG_FRAGMENT" && isWorkloadSubject(evidence.SubjectRef, run.WorkloadRef) &&
-			input.Q3.NetworkEvidenceID == evidence.EvidenceID && stringAttr(evidence.Attributes, "artifact_schema_version") != "" &&
+			input.Q3.NetworkEvidenceID == evidence.EvidenceID &&
+			(schemaVersion == q3NetworkArtifactSchemaVersion || schemaVersion == q3PreviousNetworkSchemaVersion) &&
 			stringAttr(evidence.Attributes, "rbac_evidence_id") == input.Q3.RBACEvidenceID
 	default:
 		return false
@@ -233,7 +242,7 @@ func validReferenceIncidents(input Input) *q4incident.Analysis {
 			evidence, ok := runtimeByID[event.EvidenceID]
 			if !ok || event.EvidenceID == "" || event.Source != evidence.Source ||
 				(evidence.Source != q4runtime.SourceFalco && evidence.Source != q4runtime.SourceTetragon) ||
-				evidence.SchemaVersion != domain.SchemaVersion || evidence.EvidenceType != "RUNTIME_EVENT" || evidence.AnalysisRunID != "" ||
+				evidence.SchemaVersion != domain.SchemaVersion || !evidence.AssertionLevel.IsValid() || evidence.EvidenceType != "RUNTIME_EVENT" || evidence.AnalysisRunID != "" ||
 				!sameWorkloadSubject(evidence.SubjectRef, run.WorkloadRef) || evidence.ObservedAt == nil || !evidence.ObservedAt.Equal(event.ObservedAt) ||
 				!inWindow(event.ObservedAt, analysis.AnalysisWindow) || event.AttributionResolution != q4runtime.AssignmentResolved ||
 				!containsObjectRef(run.OutputRefs, domain.RefTypeEvidence, event.EvidenceID) {
