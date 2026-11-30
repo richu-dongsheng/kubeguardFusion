@@ -20,3 +20,6 @@
   .replay-facts { grid-template-columns: minmax(0, 1fr); }
   .replay-facts dd { margin-block-end: .3rem; }
 }
+.replay-cases .compact-list {
+  overflow-wrap: anywhere;
+}
