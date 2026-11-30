@@ -100,6 +100,30 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	return store, nil
 }
 
+// OpenArchive reads a self-contained, checkpointed replay database without
+// running migrations or writing SQLite sidecar files.
+func OpenArchive(ctx context.Context, path string) (*Store, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errors.New("sqlite: replay archive is missing")
+	}
+	uri := sqliteFileURI(path, "mode=ro&immutable=1&_pragma=query_only(1)")
+	db, err := sql.Open(DriverName, uri)
+	if err != nil {
+		return nil, err
+	}
+	var version int
+	if err := db.QueryRowContext(ctx, "SELECT max(version) FROM schema_migrations").Scan(&version); err != nil || version <= 0 {
+		_ = db.Close()
+		return nil, errors.New("sqlite: invalid replay schema")
+	}
+	return &Store{db: db, path: path}, nil
+}
+
 // buildDSN assembles the connection string with the pragmas the platform needs.
 //
 // journal_mode=WAL keeps readers from blocking the writer; foreign_keys=ON keeps
@@ -111,8 +135,15 @@ func buildDSN(path string, busy time.Duration) string {
 	params.Add("_pragma", "foreign_keys(ON)")
 	params.Add("_pragma", "synchronous(NORMAL)")
 
-	dsn := "file:" + filepath.ToSlash(path)
-	return dsn + "?" + params.Encode()
+	return sqliteFileURI(path, params.Encode())
+}
+
+func sqliteFileURI(path, query string) string {
+	name := filepath.ToSlash(path)
+	if !strings.HasPrefix(name, "/") {
+		name = "/" + name
+	}
+	return (&url.URL{Scheme: "file", Path: name, RawQuery: query}).String()
 }
 
 // Path returns the absolute database file path.

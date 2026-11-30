@@ -205,6 +205,14 @@ func NewService(opts Options) (*Service, error) {
 	return svc, nil
 }
 
+// NewHistoricalReader wires only the persisted snapshot read paths.
+func NewHistoricalReader(opts Options) *Service {
+	return &Service{
+		runs: opts.Runs, profiles: opts.Profiles, q1ProfileReader: opts.Q1ProfileReader,
+		q2ProfileReader: opts.Q2ProfileReader, q3ProfileReader: opts.Q3ProfileReader, q4Incidents: opts.Q4Incidents,
+	}
+}
+
 // Reconcile 处理进程重启留下的悬挂运行（05 §5.1）。
 //
 // 规则：数据库里仍是 PENDING 或 RUNNING 的 AnalysisRun 一定来自上一次进程异常退出，
@@ -289,7 +297,7 @@ type CreateResult struct {
 //	→ Submit 成功：worker 取走任务时置为 RUNNING
 //	→ Submit 失败：直接落为 FAILED，绝不留下 PENDING
 func (s *Service) Create(ctx context.Context, req CreateRequest) (CreateResult, error) {
-	if s == nil || s.runs == nil {
+	if s == nil || s.runs == nil || s.discovery == nil || s.pool == nil {
 		return CreateResult{}, errors.New("analysis: service is not initialized")
 	}
 	if err := validateRef(req.Ref); err != nil {

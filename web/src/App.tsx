@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
-import { ApiError, createAnalysis, fetchAnalysisRunHistory, fetchProfile, isTerminalRunStatus, pollAnalysis } from './api/client'
+import { ApiError, createAnalysis, fetchAnalysisRunHistory, fetchHealth, fetchProfile, isTerminalRunStatus, pollAnalysis } from './api/client'
 import type { AnalysisRunHistoryItem, AnalysisRunHistoryResponse, AnalysisRunResponse, ProfileSkeleton, WorkloadSummary } from './api/types'
 import { AgentAdvisoryPanel } from './components/AgentAdvisoryPanel'
 import { ProfilePanel } from './components/ProfilePanel'
@@ -32,6 +32,9 @@ function App() {
   const [profileLoadError, setProfileLoadError] = useState<string | undefined>()
   const [refreshToken, setRefreshToken] = useState(0)
   const [activeSection, setActiveSection] = useState<MainSection>('workloads')
+  const [mode, setMode] = useState<'LIVE' | 'REPLAY'>()
+  const replay = mode === 'REPLAY'
+  const live = mode === 'LIVE'
   const [agentSnapshot, setAgentSnapshot] = useState<{ id?: string; status: string }>()
   // The user-supplied Provider key lives only in React memory and is cleared
   // on reload. Platform authentication stays server-side / same-origin.
@@ -41,6 +44,12 @@ function App() {
   const selectedKey = useRef<string | undefined>(undefined)
   // 分析启动的同步互斥：React 状态更新前连点两次也不会创建两个 AnalysisRun。
   const analysisStarting = useRef(false)
+
+  useEffect(() => {
+    let active = true
+    fetchHealth().then((health) => { if (active) setMode(health.mode ?? 'LIVE') }).catch(() => {})
+    return () => { active = false }
+  }, [refreshToken])
 
   const loadProfile = async (workload: WorkloadSummary) => {
     const requestID = ++profileRequest.current
@@ -86,7 +95,7 @@ function App() {
   }
 
   const handleAnalyze = async () => {
-    if (!selected || analysisStarting.current) return
+    if (!live || !selected || analysisStarting.current) return
     analysisStarting.current = true
     const analyzedWorkload = selected
     const analyzedKey = workloadKey(analyzedWorkload)
@@ -150,11 +159,11 @@ function App() {
           <div className="brand-mark" aria-hidden="true">KG</div>
           <div><h1>KubeGuard Fusion</h1><p className="muted">Kubernetes 全生命周期安全控制台</p></div>
         </div>
-        <div className="system-status"><span className="status-dot" />只读安全分析 · AI 建议需人工确认</div>
+        <div className="system-status"><span className="status-dot" />{replay ? 'Replay Mode · 历史回放 · 非实时集群状态' : live ? 'Live Mode · 只读安全分析' : '正在识别运行模式'}</div>
       </header>
 
       <nav className="primary-navigation" aria-label="主导航">
-        {navigation.map((item) => <button
+        {navigation.filter((item) => live || (item.id !== 'ai' && item.id !== 'settings')).map((item) => <button
           key={item.id}
           type="button"
           className="nav-button"
@@ -184,7 +193,8 @@ function App() {
             profileLoadError={profileLoadError}
             analyzing={analyzing}
             error={error}
-            onAnalyze={handleAnalyze}
+            onAnalyze={live ? handleAnalyze : undefined}
+            historical={replay && profile ? { startedAt: profile.started_at, analysisRunID: profile.analysis_run_id } : undefined}
             onRefresh={handleRefresh}
           /> : <section className="welcome-panel panel">
             <p className="eyebrow">READ-ONLY KUBERNETES SECURITY</p>
@@ -202,19 +212,19 @@ function App() {
             profileLoadError={profileLoadError}
             analyzing={analyzing}
             error={error}
-            onAnalyze={handleAnalyze}
+            onAnalyze={live ? handleAnalyze : undefined}
             onRefresh={handleRefresh}
             onHistorySelectionChange={(item) => setAgentSnapshot(item ? {
               id: item.snapshot_available ? item.analysis_run_id : undefined,
               status: item.status,
             } : undefined)}
-            onAnalyzeSnapshot={(snapshot) => {
+            onAnalyzeSnapshot={live ? (snapshot) => {
               setAgentSnapshot({ id: snapshot.analysis_run_id, status: snapshot.run_status })
               setActiveSection('ai')
-            }}
+            } : undefined}
           />}
 
-          <section className="panel ai-workspace" hidden={activeSection !== 'ai'}>
+          {live && <section className="panel ai-workspace" hidden={activeSection !== 'ai'}>
             <AgentAdvisoryPanel
               key={`${selected ? workloadKey(selected) : 'no-workload'}:${agentRunID ?? 'no-run'}`}
               analysisRunId={agentRunID}
@@ -224,9 +234,9 @@ function App() {
               onOpenSettings={() => setActiveSection('settings')}
             />
             {agentSnapshot && <button type="button" className="secondary" onClick={() => setAgentSnapshot(undefined)}>改用当前最新快照</button>}
-          </section>
+          </section>}
 
-          {activeSection === 'settings' && <SettingsPanel
+          {live && activeSection === 'settings' && <SettingsPanel
             providerAPIKey={providerAPIKey}
             onProviderAPIKeyChange={setProviderAPIKey}
             onClear={() => setProviderAPIKey('')}
@@ -252,7 +262,7 @@ export function HistoryPanel({
   profileLoadError,
   analyzing = false,
   error,
-  onAnalyze = () => {},
+  onAnalyze,
   onRefresh = () => {},
   onAnalyzeSnapshot,
   onHistorySelectionChange,

@@ -151,6 +151,7 @@ type App struct {
 	// Analysis is the M1-002 application orchestration service
 	// (AnalysisRun → WorkloadContext → Profile Skeleton).
 	Analysis         *analysis.Service
+	Replay           *ReplayArchive
 	trivyAdapter     *trivyadapter.Adapter
 	Agent            *agent.Service
 	AgentBearerToken string
@@ -436,6 +437,9 @@ func (a *App) WorkloadDiscoveryAvailable() bool {
 
 // New wires the M1-001 infrastructure.
 func New(ctx context.Context, opts Options) (*App, error) {
+	if opts.Config.ReplayMode() {
+		return newReplay(ctx, opts)
+	}
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -1297,6 +1301,12 @@ func (a *App) Close() error {
 		a.Analysis = nil
 	}
 	var errs []error
+	if a.Replay != nil {
+		for _, store := range a.Replay.stores[1:] {
+			errs = append(errs, store.Close())
+		}
+		a.Replay = nil
+	}
 	if a.SQLite != nil {
 		if err := a.SQLite.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close sqlite store: %w", err))

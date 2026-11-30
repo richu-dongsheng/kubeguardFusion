@@ -70,6 +70,7 @@ type healthResponse struct {
 	Service  string `json:"service"`
 	Version  string `json:"version"`
 	Revision string `json:"revision,omitempty"`
+	Mode     string `json:"mode"`
 
 	// Persistence 报告 SQLite 是否初始化成功。
 	Persistence string `json:"persistence"`
@@ -136,7 +137,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer cancelLaunch()
-	if cfg.Q1.Configured() {
+	if !cfg.ReplayMode() && cfg.Q1.Configured() {
 		dir, release, err := cachelock.Trivy(cfg.Q1.TrivyCacheDir)
 		if err != nil {
 			logger.Error("Q1 cannot reserve the shared Trivy cache", "error", err)
@@ -230,6 +231,10 @@ func main() {
 // M1 HTTP 业务端点全部通过 internal/api/http 提供，避免传输层逻辑散落在 main。
 func newRouter(app *bootstrap.App) http.Handler {
 	mux := http.NewServeMux()
+	mode := "LIVE"
+	if app != nil && app.Replay != nil {
+		mode = "REPLAY"
+	}
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -248,6 +253,7 @@ func newRouter(app *bootstrap.App) http.Handler {
 			Service:             "kubeguard-fusion",
 			Version:             releaseVersion,
 			Revision:            releaseRevision,
+			Mode:                mode,
 			Persistence:         availability(app.PersistenceAvailable()),
 			ReadPlane:           readPlaneState(k8s),
 			Analysis:            analysisState(app, k8s),
@@ -271,12 +277,15 @@ func newRouter(app *bootstrap.App) http.Handler {
 	if app != nil {
 		analysisAPI = app.Analysis
 		logger = app.Logger
+		if app.Replay != nil {
+			analysisAPI = app.Replay
+		}
 	}
 	var agentAPI httpapi.AgentAPI
 	agentToken := ""
 	var responseAPI httpapi.ResponseGateway
 	operatorToken := ""
-	if app != nil {
+	if app != nil && app.Replay == nil {
 		agentAPI = app.Agent
 		agentToken = app.AgentBearerToken
 		responseAPI = app.Response
@@ -284,9 +293,30 @@ func newRouter(app *bootstrap.App) http.Handler {
 	}
 	localAgentDemoMode := app != nil && app.Config.Agent.LocalDemoMode
 	api := httpapi.New(httpapi.Options{API: analysisAPI, Agent: agentAPI, AgentBearerToken: agentToken, AgentLocalDemoMode: localAgentDemoMode, Response: responseAPI, OperatorBearerToken: operatorToken, Logger: logger})
-	mux.Handle("/api/v1/", api.Routes())
+	if mode == "REPLAY" {
+		replay := http.NewServeMux()
+		replay.Handle("/api/v1/", api.Routes())
+		mountReplayProjections(replay, filepath.Dir(app.Config.Storage.SQLitePath))
+		mux.Handle("/api/v1/", replayReadOnly(replay))
+	} else {
+		mux.Handle("/api/v1/", api.Routes())
+	}
 
 	return mux
+}
+
+func replayReadOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error": "Replay Mode is read-only", "code": "REPLAY_READ_ONLY",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // availability 把一个确定性的基础设施能力渲染为状态字符串。

@@ -50,6 +50,7 @@ var defaultTrivyDBRepositories = []string{
 
 // Config is the root application configuration.
 type Config struct {
+	Mode          string              `yaml:"mode"`
 	Server        ServerConfig        `yaml:"server"`
 	Storage       StorageConfig       `yaml:"storage"`
 	Cluster       ClusterConfig       `yaml:"cluster"`
@@ -71,6 +72,8 @@ type Config struct {
 	// 配置里的相对路径相对于配置文件自身，而不是进程工作目录。
 	baseDir string
 }
+
+func (c Config) ReplayMode() bool { return c.Mode == "replay" }
 
 // ServerConfig configures the HTTP transport.
 type ServerConfig struct {
@@ -370,6 +373,12 @@ func (c Config) SourcePath() string { return c.sourcePath }
 // cluster must still be able to start the server in a degraded, read-only-off
 // state (05 §47).
 func (c Config) Validate() error {
+	if c.Mode != "" && c.Mode != "live" && !c.ReplayMode() {
+		return errors.New("config: mode must be live or replay")
+	}
+	if c.ReplayMode() && !IsLoopbackListenHost(c.Server.Host) {
+		return errors.New("config: replay mode requires a loopback listener")
+	}
 	if strings.TrimSpace(c.Server.Host) == "" {
 		return errors.New("config: server.host must not be empty")
 	}

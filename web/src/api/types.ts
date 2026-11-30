@@ -640,6 +640,9 @@ export interface AgentChatResponse {
 }
 
 export interface HealthResponse {
+  mode?: 'LIVE' | 'REPLAY';
+  version?: string;
+  revision?: string;
   status: string;
   service: string;
   persistence: string;

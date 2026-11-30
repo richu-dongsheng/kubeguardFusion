@@ -315,6 +315,9 @@ func loadConfig(path string) (config.Config, error) {
 }
 
 func openDependencies(ctx context.Context, cfg config.Config) (*sqlite.Store, *rawEvidence.Store, error) {
+	if cfg.ReplayMode() {
+		return nil, nil, errors.New("replay configuration does not allow runtime event imports or changes")
+	}
 	store, err := sqlite.Open(ctx, sqlite.Options{Path: cfg.Storage.SQLitePath})
 	if err != nil {
 		return nil, nil, errors.New("SQLite unavailable")

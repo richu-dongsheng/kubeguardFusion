@@ -1,0 +1,8 @@
+# Contains only packaged replay data and binds to the local computer.
+mode: replay
+server:
+  host: "127.0.0.1"
+  port: 18086
+storage:
+  sqlite_path: "../replay/history.db"
+  evidence_dir: "../replay/evidence"

@@ -24,7 +24,7 @@ interface Props {
   profileLoadError?: string
   analyzing: boolean
   error?: string
-  onAnalyze: () => void
+  onAnalyze?: () => void
   onRefresh: () => void
   historical?: { startedAt: string; analysisRunID: string }
 }
@@ -224,9 +224,9 @@ export function ProfilePanel({
           <p className="muted small">{workload.workload_ref.cluster} · {workload.workload_ref.kind} · UID {workload.uid || workload.workload_ref.uid || '未知'}</p>
         </div>
         {!historical && <div className="row row-wrap">
-          <button type="button" onClick={onAnalyze} disabled={analyzing} aria-busy={analyzing}>
+          {onAnalyze && <button type="button" onClick={onAnalyze} disabled={analyzing} aria-busy={analyzing}>
             {analyzing ? '分析运行中…' : '运行安全分析'}
-          </button>
+          </button>}
           <button type="button" className="secondary" onClick={onRefresh} disabled={analyzing}>刷新快照</button>
         </div>}
       </div>

@@ -30,6 +30,10 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "CONFIG_INVALID")
 		return 2
 	}
+	if cfg.ReplayMode() {
+		fmt.Fprintln(os.Stderr, "REPLAY_READ_ONLY")
+		return 2
+	}
 	if strings.TrimSpace(cfg.Q1.TrivyExecutable) == "" {
 		fmt.Fprintln(os.Stderr, "TRIVY_DISABLED")
 		return 2

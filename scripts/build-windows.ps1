@@ -44,7 +44,8 @@ try {
 
     foreach ($dir in @('web','scripts','configs')) { [void][IO.Directory]::CreateDirectory((Join-Path $destination $dir)) }
     Copy-Item -LiteralPath (Join-Path $source 'web/dist') -Destination (Join-Path $destination 'web') -Recurse
-    foreach ($file in @('scripts/start-demo.ps1','scripts/doctor.ps1','configs/app.demo.yaml')) {
+    foreach ($file in @('scripts/start-demo.ps1','scripts/doctor.ps1','configs/app.demo.yaml','configs/app.replay.yaml')) {
+        if ($file -eq 'configs/app.replay.yaml' -and -not (Test-Path -LiteralPath (Join-Path $source $file) -PathType Leaf)) { continue }
         Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $destination $file)
     }
     # Match only the three versioned root launchers without locale-dependent PS 5 parsing.

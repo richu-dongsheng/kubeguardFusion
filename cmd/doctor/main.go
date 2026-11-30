@@ -104,6 +104,16 @@ func run(args []string) int {
 	}
 	checkPorts(r, cfg, *distribution)
 	checkStoragePaths(r, cfg)
+	if cfg.ReplayMode() {
+		if info, err := os.Stat(cfg.Storage.SQLitePath); err != nil || !info.Mode().IsRegular() {
+			r.add("FAIL", "REPLAY", "archive database missing", "extract the reviewed replay data package")
+		}
+		if info, err := os.Stat(cfg.Storage.EvidenceDir); err != nil || !info.IsDir() {
+			r.add("FAIL", "REPLAY", "EvidenceFS missing", "extract the reviewed replay data package")
+		}
+		r.add("PASS", "REPLAY", "offline dependency boundary", "Kubernetes, scanners, AI providers and response writes are disabled")
+		return preflightResult(r)
+	}
 	checkKubeconfig(r, cfg)
 	checkTrivy(r, cfg)
 	checkCosign(r, cfg)
@@ -116,6 +126,10 @@ func run(args []string) int {
 	} else if cfg.Cluster.ReadPlaneConfigured() {
 		r.add("WARN", "KUBERNETES", "API and RBAC not tested", "pass -check-cluster -namespace <ns> -deployment <name> to make bounded read-only API checks")
 	}
+	return preflightResult(r)
+}
+
+func preflightResult(r *reporter) int {
 	if r.failures > 0 {
 		fmt.Printf("\nPreflight: FAIL (%d blocking local/configuration check(s)); WARN entries are incomplete or optional capabilities.\n", r.failures)
 		return 1

@@ -40,7 +40,8 @@ try {
         $doctorArgs = @()
         if ($bundled -or $Distribution) { $doctorArgs += '-distribution' }
         if (-not $ConfigPath -and ($Distribution -or $bundled)) {
-            $ConfigPath = 'configs/app.demo.yaml'
+            $ConfigPath = 'configs/app.replay.yaml'
+            if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { $ConfigPath = 'configs/app.demo.yaml' }
         }
         if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) {
             $candidate = $ConfigPath
