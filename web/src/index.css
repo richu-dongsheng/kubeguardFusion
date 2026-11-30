@@ -422,6 +422,7 @@ button.secondary[aria-pressed='true'] {
   padding: 12px;
   border: 1px solid var(--border);
   border-radius: 6px;
+  overflow-wrap: anywhere;
 }
 
 .q1-reference,

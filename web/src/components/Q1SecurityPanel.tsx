@@ -23,7 +23,10 @@ export function Q1SecurityPanel({ workload, run, profile, analyzing }: Props) {
   const findings = Array.isArray(scan?.findings) ? scan.findings : undefined
   const diagnostics = Array.isArray(scan?.diagnostics) ? scan.diagnostics : undefined
   const visibleImages = (images ?? []).slice(0, 6)
-  const visibleFindings = (findings ?? []).slice(0, 10)
+  const severityOrder: Record<string, number> = { CRITICAL: 4, HIGH: 3, MEDIUM: 2, LOW: 1 }
+  const visibleFindings = [...(findings ?? [])]
+    .sort((a, b) => (severityOrder[b.severity] ?? 0) - (severityOrder[a.severity] ?? 0))
+    .slice(0, 10)
   const visibleDiagnostics = (diagnostics ?? []).slice(0, 12)
   return (
     <section className="q2-panel q1-panel" aria-labelledby="q1-security-title">
@@ -77,7 +80,7 @@ export function Q1SecurityPanel({ workload, run, profile, analyzing }: Props) {
                   <li key={finding.finding_id}>
                     <span className={`badge ${finding.severity === 'CRITICAL' || finding.severity === 'HIGH' ? 'badge-bad' : 'badge-warn'}`}>{riskLevelLabel(finding.severity)}</span>{' '}
                     <strong>{finding.cve}</strong> · {finding.package} {finding.installed_version}{finding.fixed_version ? ` → 修复版本 ${finding.fixed_version}` : ''}
-                    <span className="muted small"> · {finding.image_digest}</span>
+                    <span className="muted small mono"> · {finding.image_digest}</span>
                   </li>
                 ))}
               </ul>

@@ -52,11 +52,13 @@ type Config struct {
 }
 
 type Adapter struct {
-	cfg         Config
-	sem         chan struct{}
-	maintenance sync.RWMutex
-	statusMu    sync.RWMutex
-	status      DatabaseMaintenanceSnapshot
+	cfg            Config
+	sem            chan struct{}
+	cacheProcess   chan struct{}
+	cacheOperation chan struct{}
+	maintenance    sync.RWMutex
+	statusMu       sync.RWMutex
+	status         DatabaseMaintenanceSnapshot
 }
 
 type DatabaseMaintenanceStatus string
@@ -130,7 +132,7 @@ func New(cfg Config) (*Adapter, error) {
 		return nil, errors.New("trivy adapter: invalid resource limits")
 	}
 	cfg.DBRepositories = append([]string(nil), cfg.DBRepositories...)
-	return &Adapter{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency), status: DatabaseMaintenanceSnapshot{State: DatabaseStateUnknown}}, nil
+	return &Adapter{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency), cacheProcess: make(chan struct{}, 1), cacheOperation: make(chan struct{}, 1), status: DatabaseMaintenanceSnapshot{State: DatabaseStateUnknown}}, nil
 }
 
 func validDBRepository(value string) bool {
@@ -154,6 +156,12 @@ func (a *Adapter) Metadata(ctx context.Context) (q1.ScannerMetadata, error) {
 	if a == nil || ctx == nil {
 		return q1.ScannerMetadata{}, q1.NewFailure(q1.DiagnosticScannerUnavailable, nil)
 	}
+	ctx, cancel := context.WithTimeout(ctx, a.cfg.Timeout)
+	defer cancel()
+	if err := a.acquireCacheOperation(ctx); err != nil {
+		return q1.ScannerMetadata{}, err
+	}
+	defer func() { <-a.cacheOperation }()
 	release, err := a.acquireFreshDatabase(ctx)
 	if err != nil {
 		return q1.ScannerMetadata{}, err
@@ -468,6 +476,10 @@ func (a *Adapter) ScanImage(ctx context.Context, image domain.ImageRef) (q1.Imag
 	}
 	operationCtx, cancel := context.WithTimeout(ctx, a.cfg.Timeout)
 	defer cancel()
+	if err := a.acquireCacheOperation(operationCtx); err != nil {
+		return q1.ImageScanReport{}, err
+	}
+	defer func() { <-a.cacheOperation }()
 	release, err := a.acquireFreshDatabase(operationCtx)
 	if err != nil {
 		return q1.ImageScanReport{}, err
@@ -557,6 +569,17 @@ func waitForMaintenanceRetry(ctx context.Context, remaining time.Duration) error
 	}
 }
 
+// Queue complete scan/metadata operations before taking maintenance read locks.
+// Otherwise parallel stale-cache readers can starve the update's TryLock.
+func (a *Adapter) acquireCacheOperation(ctx context.Context) error {
+	select {
+	case a.cacheOperation <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return q1.NewFailure(contextFailureCode(ctx), nil)
+	}
+}
+
 func (a *Adapter) acquire(ctx context.Context) error {
 	select {
 	case a.sem <- struct{}{}:
@@ -604,6 +627,18 @@ func digestTarget(image domain.ImageRef) (string, bool) {
 func (a *Adapter) run(parent context.Context, timeout time.Duration, stdoutLimit, stderrLimit int64, args ...string) ([]byte, []byte, error) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
+	// Trivy processes take an exclusive lock on the shared local cache. Even
+	// read-only image scans can conflict, so serialize commands for this
+	// Adapter while keeping queue waits cancellable and within the deadline.
+	select {
+	case a.cacheProcess <- struct{}{}:
+		defer func() { <-a.cacheProcess }()
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	cmd := exec.CommandContext(ctx, a.cfg.Executable, args...)
 	cmd.Env = safeEnvironment(os.Environ())
 	// 不设置 Cmd.Dir，也不把原始进程错误透传给调用方。

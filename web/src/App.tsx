@@ -50,6 +50,10 @@ function App() {
     try {
       const loaded = await fetchProfile({ ...workload.workload_ref, uid: workload.uid || workload.workload_ref.uid })
       if (!isCurrentWorkloadResponse(requestID, profileRequest.current, requestKey, selectedKey.current)) return
+      // A latest-Profile refresh may return a newer Run created elsewhere.
+      // Its status and ID must replace any completed local analysis state.
+      setRun(undefined)
+      setError(undefined)
       setProfile(loaded)
       setProfileLoadState('ready')
     } catch (err: unknown) {

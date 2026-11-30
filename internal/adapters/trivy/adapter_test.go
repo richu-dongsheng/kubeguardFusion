@@ -502,6 +502,39 @@ func TestConcurrentScansShareOneDatabaseUpdate(t *testing.T) {
 	}
 }
 
+func TestConcurrentScansAndMetadataDoNotShareLockedTrivyCache(t *testing.T) {
+	adapter := newTestAdapterWithStateAndConcurrency(t, 5*time.Second, "fresh", 3)
+	first := make(chan error, 1)
+	go func() {
+		_, err := adapter.ScanImage(context.Background(), testImage("cachelock"))
+		first <- err
+	}()
+	waitFor(t, time.Second, func() bool {
+		_, err := os.Stat(filepath.Join(adapter.cfg.CacheDir, "scan-cache-lock"))
+		return err == nil
+	})
+	// A queued caller must be able to cancel without launching another process.
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	if _, err := adapter.Metadata(ctx); q1.FailureCode(err) != q1.DiagnosticScanTimeout {
+		t.Fatalf("queued metadata cancellation = %v, want timeout", err)
+	}
+	second := make(chan error, 1)
+	go func() {
+		_, err := adapter.ScanImage(context.Background(), testImage("cachelock"))
+		second <- err
+	}()
+	if _, err := adapter.Metadata(context.Background()); err != nil {
+		t.Fatalf("metadata raced a cache lock: %v", err)
+	}
+	if err := <-first; err != nil {
+		t.Fatalf("first scan failed: %v", err)
+	}
+	if err := <-second; err != nil {
+		t.Fatalf("second scan raced a cache lock: %v", err)
+	}
+}
+
 func waitForMaintenanceState(t *testing.T, adapter *Adapter, state DatabaseMaintenanceState) {
 	t.Helper()
 	waitFor(t, 5*time.Second, func() bool { return adapter.Snapshot().State == state })

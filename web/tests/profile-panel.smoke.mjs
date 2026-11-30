@@ -510,6 +510,23 @@ test('completed analysis uses its attached Profile or explicit not-found state',
   assert.deepEqual(profileStateFromCompletedRun(undefined), { state: 'not-found' })
 })
 
+test('Q1 shows the most severe findings before applying the display limit without mutating the snapshot', () => {
+  const findings = Array.from({ length: 10 }, (_, i) => ({
+    finding_id: `low-${i}`, cve: `LOW-CVE-${i}`, severity: 'LOW', package: 'pkg',
+    installed_version: '1', image_digest: 'sha256:test',
+  }))
+  findings.push({ ...findings[0], finding_id: 'critical-last', cve: 'CRITICAL-LAST', severity: 'CRITICAL' })
+  const snapshot = profile({ q1_scan: {
+    analysis_run_id: 'run-q1-order', scan_status: 'PARTIAL', complete_coverage: false,
+    findings, images: [], diagnostics: [], vulnerability_count: 11,
+  } })
+  const html = renderToStaticMarkup(createElement(Q1SecurityPanel, { workload, profile: snapshot, analyzing: false }))
+  assert.match(html, /CRITICAL-LAST/)
+  assert.ok(html.indexOf('CRITICAL-LAST') < html.indexOf('LOW-CVE-0'))
+  assert.doesNotMatch(html, /LOW-CVE-9/)
+  assert.equal(findings[10].finding_id, 'critical-last')
+})
+
 /* ------------------------------------------------------------------------- */
 /* P0 regression: 风险等级缺失 ≠ 尚未分析                                      */
 /* ------------------------------------------------------------------------- */

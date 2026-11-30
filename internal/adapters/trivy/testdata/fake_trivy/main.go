@@ -25,6 +25,10 @@ func main() {
 		_ = appendLine(filepath.Join(cacheDir, "calls.log"), strings.Join(args, " "))
 	}
 	if len(args) == 1 && args[0] == "--version" {
+		if _, err := os.Stat(filepath.Join(cacheDir, "scan-cache-lock")); err == nil {
+			fmt.Fprintln(os.Stderr, "database cache is locked")
+			os.Exit(1)
+		}
 		printVersion(cacheDir)
 		return
 	}
@@ -37,6 +41,17 @@ func main() {
 		target = args[len(args)-1]
 	}
 	switch {
+	case strings.Contains(target, "/cachelock@"):
+		path := filepath.Join(cacheDir, "scan-cache-lock")
+		lock, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "database cache is locked")
+			os.Exit(1)
+		}
+		_ = lock.Close()
+		defer os.Remove(path)
+		time.Sleep(250 * time.Millisecond)
+		writeReport(target)
 	case strings.Contains(target, "/envprobe@"):
 		if os.Getenv("HTTP_PROXY") != "http://http-proxy.example:8080" ||
 			os.Getenv("HTTPS_PROXY") != "http://proxy-user:proxy-password@proxy.example:8443" ||
