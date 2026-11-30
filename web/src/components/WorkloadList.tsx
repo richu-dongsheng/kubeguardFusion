@@ -10,6 +10,7 @@ interface Props {
   onSelect: (workload: WorkloadSummary) => void
   /** 触发重新加载（例如分析完成后）。 */
   refreshToken: number
+  replay?: boolean
 }
 /**
  * WorkloadList 展示从真实集群发现的 Deployment。
@@ -20,7 +21,7 @@ interface Props {
  * 注意：列表只负责发现与选择，不改变 WorkloadRef 的任何字段；
  * 传给后端的 cluster/namespace/kind/name 始终来自 API 原始响应。
  */
-export function WorkloadList({ selected, onSelect, refreshToken }: Props) {
+export function WorkloadList({ selected, onSelect, refreshToken, replay = false }: Props) {
   const [data, setData] = useState<ListWorkloadsResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
@@ -62,7 +63,7 @@ export function WorkloadList({ selected, onSelect, refreshToken }: Props) {
         <h2>工作负载 Workload</h2>
       </div>
 
-      {loading && !data && <p className="muted">正在读取集群…</p>}
+      {loading && !data && <p className="muted">{replay ? '正在读取历史归档…' : '正在读取集群…'}</p>}
       {error && <p className="error-text">{error}</p>}
 
       {data && <WorkloadListBody
@@ -71,6 +72,7 @@ export function WorkloadList({ selected, onSelect, refreshToken }: Props) {
         onSelect={onSelect}
         search={search}
         page={page}
+        replay={replay}
         onSearchChange={(value) => { setSearch(value); setPage(1) }}
         onPageChange={setPage}
       />}
@@ -90,6 +92,7 @@ export function WorkloadListBody({
   onSelect,
   search = '',
   page = 1,
+  replay = false,
   onSearchChange = () => {},
   onPageChange = () => {},
 }: {
@@ -98,6 +101,7 @@ export function WorkloadListBody({
   onSelect: (workload: WorkloadSummary) => void
   search?: string
   page?: number
+  replay?: boolean
   onSearchChange?: (value: string) => void
   onPageChange?: (page: number) => void
 }) {
@@ -107,7 +111,7 @@ export function WorkloadListBody({
   const visibleItems = filteredItems.slice((currentPage - 1) * WORKLOAD_PAGE_SIZE, currentPage * WORKLOAD_PAGE_SIZE)
 
   if (data.items.length === 0) {
-    return <p className="muted">集群中未发现 Deployment。</p>
+    return <p className="muted">{replay ? '归档中没有 Deployment 记录。' : '集群中未发现 Deployment。'}</p>
   }
 
   return (

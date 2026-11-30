@@ -27,6 +27,7 @@ interface Props {
   onAnalyze?: () => void
   onRefresh: () => void
   historical?: { startedAt: string; analysisRunID: string }
+  initialTab?: StageTab
 }
 
 type StageTab = 'overview' | 'Q1' | 'Q2' | 'Q3' | 'Q4' | 'Q5'
@@ -183,8 +184,9 @@ export function ProfilePanel({
   onAnalyze,
   onRefresh,
   historical,
+  initialTab = 'overview',
 }: Props) {
-  const [activeTab, setActiveTab] = useState<StageTab>('overview')
+  const [activeTab, setActiveTab] = useState<StageTab>(initialTab)
   const context = profile?.context ?? undefined
   const pods = Array.isArray(context?.pods) ? context.pods : undefined
   const visiblePods = (pods ?? []).slice(0, 20)

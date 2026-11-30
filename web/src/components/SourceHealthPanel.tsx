@@ -101,7 +101,7 @@ export function SourceHealthPanel({ sourceHealth, refreshToken = 0 }: Props) {
 
       <div className="health-section">
         <h3>当前服务状态</h3>
-        <p className="muted small">来自 /health 的后台探测缓存，表示“现在能否读取集群”。</p>
+        <p className="muted small">{health?.mode === 'REPLAY' ? '历史回放仅使用本地存档。实时集群读取、扫描、AI 调用和响应写操作均已停用。' : '来自 /health 的后台探测缓存，表示“现在能否读取集群”。'}</p>
         {health ? (
           <div className="row row-wrap">
             <span className={capabilityClass(health.persistence)}>元数据存储 {capabilityLabel(health.persistence)}</span>

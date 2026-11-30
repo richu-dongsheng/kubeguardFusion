@@ -18,10 +18,19 @@ import type {
   HealthResponse,
   ProfileSkeleton,
   ListWorkloadsResponse,
+  ReplayAgentRecord,
+  ReplayCase,
+  ReplayResponseRecord,
   WorkloadRef,
 } from './types'
 
 const API_BASE = '/api/v1'
+
+export const fetchReplayCatalog = () => request<{ cases: ReplayCase[] }>('/replay/catalog')
+export const fetchReplayAgent = (requestId: string, runId: string) =>
+  request<ReplayAgentRecord>(`/replay/agent/${encodeURIComponent(requestId)}?analysis_run_id=${encodeURIComponent(runId)}`)
+export const fetchReplayResponse = (actionId: string) =>
+  request<ReplayResponseRecord>(`/replay/response/${encodeURIComponent(actionId)}`)
 
 /** ApiError 携带 HTTP 状态码与安全错误消息。 */
 export class ApiError extends Error {

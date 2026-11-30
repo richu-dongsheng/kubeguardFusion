@@ -4,6 +4,7 @@ import { ApiError, createAnalysis, fetchAnalysisRunHistory, fetchHealth, fetchPr
 import type { AnalysisRunHistoryItem, AnalysisRunHistoryResponse, AnalysisRunResponse, ProfileSkeleton, WorkloadSummary } from './api/types'
 import { AgentAdvisoryPanel } from './components/AgentAdvisoryPanel'
 import { ProfilePanel } from './components/ProfilePanel'
+import { ReplayCases } from './components/ReplayCases'
 import { SourceHealthPanel } from './components/SourceHealthPanel'
 import { WorkloadList } from './components/WorkloadList'
 import {
@@ -13,9 +14,10 @@ import {
   type ProfileLoadState,
 } from './profileRequestState'
 
-type MainSection = 'workloads' | 'history' | 'ai' | 'settings'
+type MainSection = 'cases' | 'workloads' | 'history' | 'ai' | 'settings'
 
 const navigation: Array<{ id: MainSection; label: string }> = [
+  { id: 'cases', label: '实验案例' },
   { id: 'workloads', label: '工作负载' },
   { id: 'history', label: '分析历史' },
   { id: 'ai', label: 'AI 分析' },
@@ -31,10 +33,11 @@ function App() {
   const [profileLoadState, setProfileLoadState] = useState<ProfileLoadState>('idle')
   const [profileLoadError, setProfileLoadError] = useState<string | undefined>()
   const [refreshToken, setRefreshToken] = useState(0)
-  const [activeSection, setActiveSection] = useState<MainSection>('workloads')
+  const [chosenSection, setActiveSection] = useState<MainSection>()
   const [mode, setMode] = useState<'LIVE' | 'REPLAY'>()
   const replay = mode === 'REPLAY'
   const live = mode === 'LIVE'
+  const activeSection = chosenSection ?? (replay ? 'cases' : 'workloads')
   const [agentSnapshot, setAgentSnapshot] = useState<{ id?: string; status: string }>()
   // The user-supplied Provider key lives only in React memory and is cleared
   // on reload. Platform authentication stays server-side / same-origin.
@@ -163,7 +166,7 @@ function App() {
       </header>
 
       <nav className="primary-navigation" aria-label="主导航">
-        {navigation.filter((item) => live || (item.id !== 'ai' && item.id !== 'settings')).map((item) => <button
+        {navigation.filter((item) => item.id === 'cases' ? replay : live || (item.id !== 'ai' && item.id !== 'settings')).map((item) => <button
           key={item.id}
           type="button"
           className="nav-button"
@@ -177,13 +180,14 @@ function App() {
         >{item.label}{item.id === 'ai' && <span className="nav-status">AI</span>}</button>)}
       </nav>
 
-      <div className="console-layout">
-        <aside className="console-sidebar">
-          <WorkloadList selected={selected ? { ...selected.workload_ref, uid: selected.uid || selected.workload_ref.uid } : undefined} onSelect={handleSelect} refreshToken={refreshToken} />
+      <div className={activeSection === 'cases' ? 'replay-layout' : 'console-layout'}>
+        {activeSection !== 'cases' && <aside className="console-sidebar">
+          <WorkloadList selected={selected ? { ...selected.workload_ref, uid: selected.uid || selected.workload_ref.uid } : undefined} onSelect={handleSelect} refreshToken={refreshToken} replay={replay} />
           {activeSection !== 'history' && <SourceHealthPanel sourceHealth={profile?.source_health} refreshToken={refreshToken} />}
-        </aside>
+        </aside>}
 
         <section className="console-main" aria-live="polite">
+          {activeSection === 'cases' && <ReplayCases />}
           {activeSection === 'workloads' && (selected ? <ProfilePanel
             key={workloadKey(selected)}
             workload={selected}

@@ -655,3 +655,42 @@ export interface HealthResponse {
   /** 固定诊断码，例如 AGENT_DISABLED / AGENT_CREDENTIAL_MISSING。 */
   agent_diagnostic?: string;
 }
+
+export interface ReplayEntry {
+  label: string;
+  acquisition_at: string;
+  kind: '历史回放' | '离线复现';
+  result: string;
+  evidence_ids: string[];
+  analysis_run_id?: string;
+  agent_id?: string;
+  action_id?: string;
+  historical_analysis_at?: string;
+  reproduced_at?: string;
+  first_event_at?: string;
+  last_event_at?: string;
+}
+
+export interface ReplayCase {
+  id: string;
+  title: string;
+  purpose: string;
+  boundary: string;
+  stage?: 'Q1' | 'Q2' | 'Q3' | 'Q4' | 'Q5';
+  entries: ReplayEntry[];
+}
+
+export interface ReplayAgentRecord {
+  request_id: string;
+  analysis_run_id: string;
+  created_at: string;
+  result: AgentResult & { ai_advisory?: AIAdvisory & { citations?: AgentCitation[] } };
+}
+
+export interface ReplayResponseRecord {
+  action_id: string;
+  action_type: string;
+  action_state: string;
+  risk_class: string;
+  audit: { event: string; at: string }[];
+}
