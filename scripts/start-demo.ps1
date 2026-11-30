@@ -100,10 +100,10 @@ try {
     while ([DateTime]::UtcNow -lt $deadline) {
         if ($started.HasExited) {
             $started.WaitForExit()
-            if (Select-String -LiteralPath $stderr -SimpleMatch 'cannot bind HTTP listener' -Quiet) {
-                throw "Fusion could not bind the configured port. See $stderr"
+            if (Select-String -LiteralPath $stdout,$stderr -SimpleMatch 'cannot bind HTTP listener' -Quiet) {
+                throw "Fusion could not bind the configured port. See $stdout"
             }
-            throw "Fusion exited during startup. See $stderr"
+            throw "Fusion exited during startup. Logs: $stdout and $stderr"
         }
         if (Test-Path -LiteralPath $addressPath -PathType Leaf) {
             $candidate = [IO.File]::ReadAllText($addressPath)
@@ -120,8 +120,8 @@ try {
         }
         Start-Sleep -Milliseconds 300
     }
-    if (-not $baseUrl) { throw "Fusion did not become ready. See $stderr" }
-    Write-Host "Fusion ready at $baseUrl. Log: $stderr"
+    if (-not $baseUrl) { throw "Fusion did not become ready. Logs: $stdout and $stderr" }
+    Write-Host "Fusion ready at $baseUrl. Log: $stdout"
     if (-not $NoBrowser) {
         try { Start-Process -FilePath $baseUrl }
         catch { Write-Warning 'Open the URL above in a browser.' }
