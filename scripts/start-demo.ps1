@@ -72,12 +72,7 @@ try {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Required delivery file missing: $([IO.Path]::GetFileName($file))." }
     }
     if (-not $ConfigPath) {
-        $ConfigPath = Join-Path $root 'configs/local/app.yaml'
-        if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
-            $template = Join-Path $root 'configs/app.demo.yaml'
-            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $ConfigPath))
-            [IO.File]::Copy($template, $ConfigPath, $false)
-        }
+        $ConfigPath = Join-Path $root 'configs/app.demo.yaml'
     } elseif (-not [IO.Path]::IsPathRooted($ConfigPath)) {
         $ConfigPath = Join-Path $root $ConfigPath
     }

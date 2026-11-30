@@ -1,13 +1,12 @@
-# Competition demo template. The launcher copies this file to
-# configs/local/app.yaml on first use. Relative paths below are resolved from
-# that destination directory.
+# Standalone Live configuration. Local operators can pass their own config
+# explicitly. Relative paths are resolved from this file's directory.
 server:
   host: "127.0.0.1"
   port: 8080
 
 storage:
-  sqlite_path: "../../var/kubeguard-fusion.db"
-  evidence_dir: "../../var/evidence"
+  sqlite_path: "../var/desktop-live/fusion.db"
+  evidence_dir: "../var/desktop-live/evidence"
 
 cluster:
   read_kubeconfig_path: ""
@@ -23,7 +22,7 @@ cluster:
 
 q1:
   trivy_executable: ""
-  trivy_cache_dir: "../../var/trivy-cache"
+  trivy_cache_dir: "../var/desktop-live/trivy-cache"
   trivy_db_check_interval_seconds: 43200
   cosign_executable: ""
   cosign_public_key_path: ""
@@ -38,7 +37,7 @@ q2:
   snapshot_dir: ""
 
 q4:
-  runtime_import_dir: "../../var/runtime-imports"
+  runtime_import_dir: "../var/desktop-live/runtime-imports"
 
 hubble:
   enabled: false

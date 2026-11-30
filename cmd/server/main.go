@@ -50,6 +50,9 @@ const configEnvVar = "KUBEGUARD_CONFIG"
 // probeTimeout bounds a single connectivity probe.
 const probeTimeout = 5 * time.Second
 
+var releaseVersion = "dev"
+var releaseRevision = ""
+
 // healthResponse 是 /health 的响应体。
 //
 // 语义（TASK-M1-005）：
@@ -63,8 +66,10 @@ const probeTimeout = 5 * time.Second
 //
 // 其中 AVAILABLE 是"当前可用"的表达，绝不能由"已配置"推导出来。
 type healthResponse struct {
-	Status  string `json:"status"`
-	Service string `json:"service"`
+	Status   string `json:"status"`
+	Service  string `json:"service"`
+	Version  string `json:"version"`
+	Revision string `json:"revision,omitempty"`
 
 	// Persistence 报告 SQLite 是否初始化成功。
 	Persistence string `json:"persistence"`
@@ -241,6 +246,8 @@ func newRouter(app *bootstrap.App) http.Handler {
 		if err := json.NewEncoder(w).Encode(healthResponse{
 			Status:              "ok",
 			Service:             "kubeguard-fusion",
+			Version:             releaseVersion,
+			Revision:            releaseRevision,
 			Persistence:         availability(app.PersistenceAvailable()),
 			ReadPlane:           readPlaneState(k8s),
 			Analysis:            analysisState(app, k8s),
