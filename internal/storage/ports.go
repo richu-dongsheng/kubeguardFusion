@@ -54,6 +54,26 @@ type AnalysisRunRepository interface {
 	ListByStatus(ctx context.Context, status domain.AnalysisRunStatus, limit int) ([]domain.AnalysisRun, error)
 }
 
+// AnalysisRunHistoryEntry is a paginated history row. SnapshotAvailable only
+// indicates that the immutable Profile document exists; referenced artifacts
+// are still verified when a caller opens the historical Profile.
+type AnalysisRunHistoryEntry struct {
+	Run               domain.AnalysisRun
+	SnapshotAvailable bool
+}
+
+type AnalysisRunHistoryPage struct {
+	Items      []AnalysisRunHistoryEntry
+	TotalCount int
+}
+
+// AnalysisRunHistoryRepository queries history for one concrete Kubernetes
+// object instance. A UID is required so a deleted and recreated Workload with
+// the same logical name cannot inherit the earlier object's history.
+type AnalysisRunHistoryRepository interface {
+	ListHistory(ctx context.Context, ref domain.WorkloadRef, runIDPrefix string, offset, limit int) (AnalysisRunHistoryPage, error)
+}
+
 // EvidenceRepository persists canonical Evidence metadata only.
 //
 // Raw artifact bytes are NOT stored here; they live in the filesystem evidence

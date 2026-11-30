@@ -49,6 +49,17 @@ func (f *fakeReader) ListPods(_ context.Context, _ cluster.ListOptions) (cluster
 	return cluster.ListResult[cluster.PodSnapshot]{Items: f.pods}, nil
 }
 
+type pagedWorkloadReader struct {
+	fakeReader
+	pages    map[string]cluster.ListResult[cluster.WorkloadSnapshot]
+	requests []cluster.ListOptions
+}
+
+func (r *pagedWorkloadReader) ListWorkloads(_ context.Context, opts cluster.ListOptions) (cluster.ListResult[cluster.WorkloadSnapshot], error) {
+	r.requests = append(r.requests, opts)
+	return r.pages[opts.Continue], nil
+}
+
 // 固定测试身份。
 const (
 	testCluster     = "demo-cluster"
@@ -586,5 +597,30 @@ func TestDiscoverySortsResults(t *testing.T) {
 	want := "demo-cluster/a-ns/Deployment/a,demo-cluster/a-ns/Deployment/z,demo-cluster/z-ns/Deployment/a"
 	if joined != want {
 		t.Errorf("order = %s, want %s", joined, want)
+	}
+}
+
+func TestDiscoveryFollowsWorkloadContinuationPages(t *testing.T) {
+	first := cluster.WorkloadSnapshot{Ref: domain.WorkloadRef{Cluster: testCluster, Namespace: "payment", Kind: "Deployment", Name: "api-a", UID: "uid-a"}}
+	second := cluster.WorkloadSnapshot{Ref: domain.WorkloadRef{Cluster: testCluster, Namespace: "payment", Kind: "Deployment", Name: "api-b", UID: "uid-b"}}
+	third := cluster.WorkloadSnapshot{Ref: domain.WorkloadRef{Cluster: testCluster, Namespace: "payment", Kind: "Deployment", Name: "api-c", UID: "uid-c"}}
+	reader := &pagedWorkloadReader{pages: map[string]cluster.ListResult[cluster.WorkloadSnapshot]{
+		"":       {Items: []cluster.WorkloadSnapshot{second}, Continue: "page-2"},
+		"page-2": {Items: []cluster.WorkloadSnapshot{first, third}},
+	}}
+	service, err := workload.NewDiscoveryService(reader)
+	if err != nil {
+		t.Fatalf("NewDiscoveryService: %v", err)
+	}
+
+	items, err := service.List(context.Background(), "payment")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(items) != 3 || items[0].Ref.Name != "api-a" || items[2].Ref.Name != "api-c" {
+		t.Fatalf("paginated discovery = %+v, want all three sorted items", items)
+	}
+	if len(reader.requests) != 2 || reader.requests[0].Limit != 500 || reader.requests[1].Continue != "page-2" {
+		t.Fatalf("pagination requests = %+v", reader.requests)
 	}
 }

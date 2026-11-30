@@ -1,7 +1,7 @@
-import { useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
-import { ApiError, createAnalysis, fetchProfile, pollAnalysis } from './api/client'
-import type { AnalysisRunResponse, ProfileSkeleton, WorkloadSummary } from './api/types'
+import { ApiError, createAnalysis, fetchAnalysisRunHistory, fetchProfile, isTerminalRunStatus, pollAnalysis } from './api/client'
+import type { AnalysisRunHistoryItem, AnalysisRunHistoryResponse, AnalysisRunResponse, ProfileSkeleton, WorkloadSummary } from './api/types'
 import { AgentAdvisoryPanel } from './components/AgentAdvisoryPanel'
 import { ProfilePanel } from './components/ProfilePanel'
 import { SourceHealthPanel } from './components/SourceHealthPanel'
@@ -22,10 +22,6 @@ const navigation: Array<{ id: MainSection; label: string }> = [
   { id: 'settings', label: '设置' },
 ]
 
-function isTerminal(status?: string): boolean {
-  return status === 'SUCCEEDED' || status === 'PARTIAL' || status === 'FAILED' || status === 'INVALIDATED'
-}
-
 function App() {
   const [selected, setSelected] = useState<WorkloadSummary | undefined>()
   const [run, setRun] = useState<AnalysisRunResponse | undefined>()
@@ -36,13 +32,14 @@ function App() {
   const [profileLoadError, setProfileLoadError] = useState<string | undefined>()
   const [refreshToken, setRefreshToken] = useState(0)
   const [activeSection, setActiveSection] = useState<MainSection>('workloads')
-  // BYOK and platform API authentication live only in React memory. A page
-  // reload clears both values; neither is copied to browser storage.
+  // The user-supplied Provider key lives only in React memory and is cleared
+  // on reload. Platform authentication stays server-side / same-origin.
   const [providerAPIKey, setProviderAPIKey] = useState('')
-  const [agentToken, setAgentToken] = useState('')
   const profileRequest = useRef(0)
   const analysisRequest = useRef(0)
   const selectedKey = useRef<string | undefined>(undefined)
+  // 分析启动的同步互斥：React 状态更新前连点两次也不会创建两个 AnalysisRun。
+  const analysisStarting = useRef(false)
 
   const loadProfile = async (workload: WorkloadSummary) => {
     const requestID = ++profileRequest.current
@@ -50,7 +47,7 @@ function App() {
     setProfileLoadState('loading')
     setProfileLoadError(undefined)
     try {
-      const loaded = await fetchProfile(workload.workload_ref)
+      const loaded = await fetchProfile({ ...workload.workload_ref, uid: workload.uid || workload.workload_ref.uid })
       if (!isCurrentWorkloadResponse(requestID, profileRequest.current, requestKey, selectedKey.current)) return
       setProfile(loaded)
       setProfileLoadState('ready')
@@ -83,7 +80,8 @@ function App() {
   }
 
   const handleAnalyze = async () => {
-    if (!selected) return
+    if (!selected || analysisStarting.current) return
+    analysisStarting.current = true
     const analyzedWorkload = selected
     const analyzedKey = workloadKey(analyzedWorkload)
     const requestID = ++analysisRequest.current
@@ -126,12 +124,14 @@ function App() {
         setError(err instanceof Error ? err.message : '分析请求失败')
       }
     } finally {
+      analysisStarting.current = false
       if (isCurrentWorkloadResponse(requestID, analysisRequest.current, analyzedKey, selectedKey.current)) setAnalyzing(false)
     }
   }
 
   const runStatus = run?.status ?? profile?.run_status
-  const currentRunID = run && isTerminal(run.status) ? run.analysis_run_id : profile?.analysis_run_id
+  // 终态判定统一走 canonical 实现（与后端 IsTerminal 对齐），不在此处重复枚举。
+  const currentRunID = run && isTerminalRunStatus(run.status) ? run.analysis_run_id : profile?.analysis_run_id
 
   return (
     <main className="app product-console">
@@ -155,8 +155,8 @@ function App() {
 
       <div className="console-layout">
         <aside className="console-sidebar">
-          <WorkloadList selected={selected?.workload_ref} onSelect={handleSelect} refreshToken={refreshToken} />
-          <SourceHealthPanel sourceHealth={profile?.source_health} />
+          <WorkloadList selected={selected ? { ...selected.workload_ref, uid: selected.uid || selected.workload_ref.uid } : undefined} onSelect={handleSelect} refreshToken={refreshToken} />
+          {activeSection !== 'history' && <SourceHealthPanel sourceHealth={profile?.source_health} refreshToken={refreshToken} />}
         </aside>
 
         <section className="console-main" aria-live="polite">
@@ -178,7 +178,18 @@ function App() {
             <p className="muted">没有历史结果、阶段失败或覆盖未知时，平台会明确显示 UNKNOWN；未知不代表安全。</p>
           </section>)}
 
-          {activeSection === 'history' && <HistoryPanel selected={selected} run={run} profile={profile} loadState={profileLoadState} />}
+          {activeSection === 'history' && <HistoryPanel
+            key={selected ? workloadKey(selected) : 'no-workload'}
+            selected={selected}
+            run={run}
+            profile={profile}
+            loadState={profileLoadState}
+            profileLoadError={profileLoadError}
+            analyzing={analyzing}
+            error={error}
+            onAnalyze={handleAnalyze}
+            onRefresh={handleRefresh}
+          />}
 
           <section className="panel ai-workspace" hidden={activeSection !== 'ai'}>
             <AgentAdvisoryPanel
@@ -186,25 +197,24 @@ function App() {
               analysisRunId={currentRunID}
               analysisRunStatus={runStatus}
               hasWorkload={Boolean(selected)}
-              agentToken={agentToken}
               providerAPIKey={providerAPIKey}
               onOpenSettings={() => setActiveSection('settings')}
             />
           </section>
 
           {activeSection === 'settings' && <SettingsPanel
-            agentToken={agentToken}
             providerAPIKey={providerAPIKey}
-            onAgentTokenChange={setAgentToken}
             onProviderAPIKeyChange={setProviderAPIKey}
-            onClear={() => { setAgentToken(''); setProviderAPIKey('') }}
+            onClear={() => setProviderAPIKey('')}
           />}
         </section>
       </div>
 
       <footer className="app-footer muted small">
         <p>权威风险与 Gate 状态由平台确定性分析产生。AI 文本未经事实审核；任何真实 Kubernetes 写操作仍受独立 Policy Gateway 授权。</p>
-        {runStatus && <p>当前 AnalysisRun：{runStatus}</p>}
+        {activeSection === 'history'
+          ? <p>历史视图只读取已持久化快照，不触发 Kubernetes 采集或写入。</p>
+          : runStatus && <p>当前 AnalysisRun：{runStatus}</p>}
       </footer>
     </main>
   )
@@ -215,65 +225,246 @@ export function HistoryPanel({
   run,
   profile,
   loadState,
+  profileLoadError,
+  analyzing = false,
+  error,
+  onAnalyze = () => {},
+  onRefresh = () => {},
 }: {
   selected?: WorkloadSummary
   run?: AnalysisRunResponse
   profile?: ProfileSkeleton
   loadState: ProfileLoadState
+  profileLoadError?: string
+  analyzing?: boolean
+  error?: string
+  onAnalyze?: () => void
+  onRefresh?: () => void
 }) {
-  const id = run?.analysis_run_id ?? profile?.analysis_run_id
-  const status = run?.status ?? profile?.run_status
-  const profileMatchesRun = !run?.analysis_run_id || run.analysis_run_id === profile?.analysis_run_id
-  const stages = profileMatchesRun && Array.isArray(profile?.stage_analysis) ? profile.stage_analysis : []
-  const q5 = profileMatchesRun ? profile?.q5_risk : undefined
-  const historyReferenceScore = q5?.reference_score
-  const showHistoryReferenceScore = Boolean(
-    historyReferenceScore && q5?.authoritative === false && (status === 'PARTIAL' || status === 'SUCCEEDED'),
-  )
-  const stageSummaries = Array.isArray(q5?.stage_summaries) ? q5.stage_summaries : []
-  const blockers = Array.isArray(q5?.blockers) ? q5.blockers : []
-  const referenceDrivers = showHistoryReferenceScore && Array.isArray(historyReferenceScore?.driver_refs)
-    ? historyReferenceScore.driver_refs
-    : []
-  const findingCount = stageSummaries.reduce((sum, stage) => sum + (Number.isFinite(stage.finding_count) ? stage.finding_count : 0), 0)
+  const [search, setSearch] = useState('')
+  const [page, setPage] = useState(1)
+  const [historyData, setHistoryData] = useState<{ key: string; data: AnalysisRunHistoryResponse }>()
+  const [historyError, setHistoryError] = useState<{ key: string; message: string }>()
+  const [historyLoadedKey, setHistoryLoadedKey] = useState<string>()
+  const [selectedHistory, setSelectedHistory] = useState<AnalysisRunHistoryItem>()
+  const [historicalProfile, setHistoricalProfile] = useState<ProfileSkeleton>()
+  const [historicalLoadState, setHistoricalLoadState] = useState<ProfileLoadState>('idle')
+  const [historicalError, setHistoricalError] = useState<string>()
+  const [view, setView] = useState<'latest' | 'historical'>('latest')
+  const historyDetailRequest = useRef(0)
+  const historyRef = useMemo(() => selected ? {
+    ...selected.workload_ref,
+    uid: selected.uid || selected.workload_ref.uid,
+  } : undefined, [selected])
+  const workloadIdentity = historyRef ? JSON.stringify([
+    historyRef.cluster, historyRef.namespace, historyRef.kind, historyRef.name, historyRef.uid || '',
+  ]) : ''
+  const prefix = search.trim()
+  const historyRequestKey = `${workloadIdentity}|${prefix}|${page}`
+  const currentHistory = historyData?.key === historyRequestKey ? historyData.data : undefined
+  const currentHistoryError = historyError?.key === historyRequestKey ? historyError.message : undefined
+  const historyLoading = Boolean(historyRef?.uid) && historyLoadedKey !== historyRequestKey && !currentHistoryError
+
+  useEffect(() => {
+    if (!historyRef?.uid) return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      fetchAnalysisRunHistory(historyRef, { runIDPrefix: prefix, page, pageSize: 10 })
+        .then((response) => {
+          if (cancelled) return
+          const lastPage = Math.max(1, Math.ceil(response.total_count / 10))
+          if (page > lastPage) {
+            setPage(lastPage)
+            return
+          }
+          setHistoryData({ key: historyRequestKey, data: response })
+          setHistoryError(undefined)
+          setHistoryLoadedKey(historyRequestKey)
+        })
+        .catch((err: unknown) => {
+          if (cancelled) return
+          setHistoryError({ key: historyRequestKey, message: err instanceof Error ? err.message : '无法读取 AnalysisRun 历史' })
+          setHistoryLoadedKey(historyRequestKey)
+        })
+    }, 180)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [historyRef, historyRequestKey, prefix, page])
+
+  const selectHistory = async (item: AnalysisRunHistoryItem) => {
+    const requestID = ++historyDetailRequest.current
+    setSelectedHistory(item)
+    setHistoricalProfile(undefined)
+    setHistoricalError(undefined)
+    setView('historical')
+    if (!item.snapshot_available || !historyRef?.uid) {
+      setHistoricalLoadState('not-found')
+      return
+    }
+    setHistoricalLoadState('loading')
+    try {
+      const loaded = await fetchProfile(historyRef, item.analysis_run_id)
+      const loadedUID = loaded.analysis_basis?.workload_uid || loaded.profile.workload_ref.uid
+      if (loaded.analysis_run_id !== item.analysis_run_id || loaded.profile.workload_ref.cluster !== historyRef.cluster ||
+        loaded.profile.workload_ref.namespace !== historyRef.namespace || loaded.profile.workload_ref.kind !== historyRef.kind ||
+        loaded.profile.workload_ref.name !== historyRef.name || loadedUID !== historyRef.uid) {
+        throw new Error('历史 Profile 身份与所选 Workload 不一致')
+      }
+      if (requestID !== historyDetailRequest.current) return
+      setHistoricalProfile(loaded)
+      setHistoricalLoadState('ready')
+    } catch (err: unknown) {
+      if (requestID !== historyDetailRequest.current) return
+      if (err instanceof ApiError && err.status === 404) {
+        setHistoricalLoadState('not-found')
+      } else {
+        setHistoricalLoadState('error')
+        setHistoricalError(err instanceof Error ? err.message : '无法读取历史 Profile')
+      }
+    }
+  }
+
+  const showLatest = () => {
+    historyDetailRequest.current += 1
+    setView('latest')
+    setSelectedHistory(undefined)
+    setHistoricalProfile(undefined)
+    setHistoricalLoadState('idle')
+    setHistoricalError(undefined)
+  }
+
+  const clearSearch = (value: string) => {
+    setSearch(value)
+    setPage(1)
+    historyDetailRequest.current += 1
+    setSelectedHistory(undefined)
+    setHistoricalProfile(undefined)
+    setHistoricalLoadState('idle')
+    setHistoricalError(undefined)
+    setView('latest')
+  }
+
+  const currentPage = currentHistory?.page ?? page
+  const pageCount = Math.max(1, Math.ceil((currentHistory?.total_count ?? 0) / 10))
+  const selectedRun = selectedHistory ? {
+    analysis_run_id: selectedHistory.analysis_run_id,
+    run_type: selectedHistory.run_type,
+    workload_ref: selectedHistory.workload_ref,
+    status: selectedHistory.status,
+    started_at: selectedHistory.started_at,
+    completed_at: selectedHistory.completed_at,
+    failure_reason: selectedHistory.failure_reason,
+    stage_statuses: selectedHistory.stage_statuses,
+  } satisfies AnalysisRunResponse : undefined
+  const selectedProfileUID = profile?.analysis_basis?.workload_uid || profile?.profile.workload_ref.uid
+  const latestRunMatches = !run || Boolean(historyRef && run.workload_ref.cluster === historyRef.cluster &&
+    run.workload_ref.namespace === historyRef.namespace && run.workload_ref.kind === historyRef.kind &&
+    run.workload_ref.name === historyRef.name && (!historyRef.uid || !run.workload_ref.uid || run.workload_ref.uid === historyRef.uid))
+  const latestProfile = profile && historyRef && (!run || !latestRunMatches || run.analysis_run_id === profile.analysis_run_id) &&
+    profile.profile.workload_ref.cluster === historyRef.cluster && profile.profile.workload_ref.namespace === historyRef.namespace &&
+    profile.profile.workload_ref.kind === historyRef.kind && profile.profile.workload_ref.name === historyRef.name &&
+    (!historyRef.uid || selectedProfileUID === historyRef.uid) ? profile : undefined
+
   if (!selected) return <section className="panel"><h2>分析历史</h2><p className="muted">请先选择 Workload。</p></section>
-  return <section className="panel history-panel">
+  return <section className="history-page">
     <p className="eyebrow">ANALYSIS HISTORY</p><h2>{selected.workload_ref.namespace}/{selected.workload_ref.name}</h2>
-    <p className="muted">当前后端 Profile 接口提供每个 Workload 的最新快照；未提供历史运行列表。本页只展示当前运行或最新快照，不会合成历史记录。</p>
-    {loadState === 'loading' && <p role="status">正在读取最新快照…</p>}
-    {loadState === 'not-found' && !run && <p className="warn-text">没有历史 AnalysisRun Profile。此状态不表示 Workload 安全。</p>}
-    {loadState === 'error' && <p className="error-text">最新 Profile 读取失败。</p>}
-    {id ? <>
-      <div className="history-run-card"><span className="muted small">最新已知 AnalysisRun</span><strong className="mono break-word">{id}</strong><span className={`badge ${status === 'FAILED' ? 'badge-bad' : status === 'PARTIAL' ? 'badge-warn' : 'badge-neutral'}`}>{status === 'PARTIAL' ? '分析部分完成（PARTIAL）' : status ?? 'UNKNOWN'}</span></div>
-      {run?.failure_reason || profile?.failure_reason ? <p className="error-text">失败原因：{run?.failure_reason ?? profile?.failure_reason}</p> : null}
-      {status === 'FAILED' ? <section className="history-risk-summary"><strong>分析失败</strong><span>本次未生成可展示的参考风险评分。</span></section>
-        : q5?.authoritative && q5.decision ? <section className="history-risk-summary"><strong>权威风险结论</strong><span>{q5.decision.unified_risk_level} · {q5.decision.priority_score}/100</span></section>
-        : showHistoryReferenceScore && historyReferenceScore ? <section className="history-risk-summary history-reference-summary"><strong>已分析事实风险评分 · 非权威参考</strong><span>{historyReferenceScore.score}/100 · {historyReferenceScore.risk_level}</span><p>基于当前快照中符合资格的 Finding/Incident；不代表工作负载完整安全结论。</p></section>
-        : <section className="history-risk-summary"><strong>风险评分</strong><span>{q5?.evaluated ? '当前证据不足以形成参考评分。' : 'Q5 评估未完成，未生成参考评分。'}</span></section>}
-      {referenceDrivers.length > 0 && <section className="history-driver-refs"><strong>参考分最高分依据</strong><ul className="compact-list">{referenceDrivers.map((ref) => <li key={`${ref.type}-${ref.id}`}><span className="mono break-word">{ref.type} · {ref.id}</span></li>)}</ul></section>}
-      {blockers.length > 0 && <section className="history-blockers"><strong>权威决策受阻原因</strong><ul className="compact-list">{blockers.slice(0, 5).map((blocker, index) => <li key={`${blocker.code}-${blocker.stage}-${index}`}><span className="mono">{blocker.code}</span>{blocker.stage ? ` · ${blocker.stage}` : ''}<p>{blocker.detail}</p></li>)}</ul></section>}
-      <p className="muted small">Finding 与 Evidence 的完整详情可在对应 Q1–Q4 阶段页查看；此处仅显示最新快照摘要。</p>
-      {stageSummaries.length > 0 && <>
-        <p className="muted small">当前快照包含 {findingCount} 条阶段 Finding 记录；阶段执行状态与覆盖范围分别展示。</p>
-        <div className="table-scroll"><table className="table history-coverage-table"><thead><tr><th>阶段</th><th>执行</th><th>覆盖</th><th>Finding</th><th>Incident</th></tr></thead><tbody>
-          {stageSummaries.map((stage) => <tr key={stage.stage}><td>{stage.stage}</td><td>{stage.status}</td><td>{stage.complete_coverage ? '完整' : '不完整 / 未知'}</td><td>{stage.finding_count}</td><td>{stage.incident_count ?? '未知'}</td></tr>)}
-        </tbody></table></div>
+    <p className="muted small">身份：{historyRef?.cluster} · {historyRef?.kind} · UID {historyRef?.uid || '未知'}</p>
+    <p className="muted small">历史只包含持久化身份可与当前 UID 核对的 AnalysisRun；缺少快照的旧记录会明确标记，不会用当前结果补齐。</p>
+
+    <section className="history-list-section" aria-label="AnalysisRun 历史列表">
+      <label className="history-search">
+        <span className="muted small">按 Run ID 精确或前缀搜索</span>
+        <input type="search" aria-label="搜索 AnalysisRun ID" value={search} onChange={(event) => clearSearch(event.target.value)} placeholder="输入 Run ID" />
+      </label>
+      {!historyRef?.uid && <p className="warn-text">当前 Workload 未提供 UID，无法安全隔离其 AnalysisRun 历史。</p>}
+      {historyLoading && <p className="muted" role="status">正在读取历史 AnalysisRun…</p>}
+      {currentHistoryError && <p className="error-text" role="alert">AnalysisRun 历史读取失败：{currentHistoryError}</p>}
+      {historyRef?.uid && currentHistory && <>
+        <div className="row row-between row-wrap history-results-meta">
+          <span className="muted small">共 {currentHistory.total_count} 条记录</span>
+          <span className="muted small">第 {currentPage} / {pageCount} 页</span>
+        </div>
+        {currentHistory.items.length === 0 ? <p className="muted">没有符合条件的 AnalysisRun 历史记录。</p> : <ul className="analysis-history-list">
+          {currentHistory.items.map((item) => {
+            const active = view === 'historical' && selectedHistory?.analysis_run_id === item.analysis_run_id
+            const stageSummary = item.stage_statuses?.length
+              ? item.stage_statuses.map((stage) => `${stage.stage} ${stage.status}`).join(' · ')
+              : '未保存阶段摘要'
+            return <li key={item.analysis_run_id}>
+              <button type="button" className={active ? 'analysis-history-item selected' : 'analysis-history-item'} onClick={() => void selectHistory(item)} aria-pressed={active}>
+                <span className="analysis-history-item-top"><strong className="mono break-word">{item.analysis_run_id}</strong><span className={`badge ${item.status === 'FAILED' ? 'badge-bad' : item.status === 'PARTIAL' || item.status === 'INVALIDATED' ? 'badge-warn' : 'badge-neutral'}`}>{historyStatusLabel(item.status)}</span></span>
+                <span className="muted small">{formatHistoryTime(item.started_at)} · {stageSummary}</span>
+                <span className={item.snapshot_available ? 'history-snapshot-state available' : 'history-snapshot-state unavailable'}>{item.snapshot_available ? '历史 Profile 快照已保存' : '历史 Profile 快照不存在'}</span>
+              </button>
+            </li>
+          })}
+        </ul>}
+        <div className="row row-between history-pager" aria-label="AnalysisRun 历史分页">
+          <button type="button" className="secondary" onClick={() => setPage((value) => Math.max(1, value - 1))} disabled={currentPage <= 1 || historyLoading}>上一页</button>
+          <span className="muted small">{currentPage} / {pageCount}</span>
+          <button type="button" className="secondary" onClick={() => setPage((value) => Math.min(pageCount, value + 1))} disabled={currentPage >= pageCount || historyLoading}>下一页</button>
+        </div>
       </>}
-      {stages.length > 0 ? <div className="stage-grid">{stages.map((stage) => <article className="stage-card" key={stage.stage}><strong>{stage.stage} · {stage.label}</strong><div className="stage-state">{stage.state}</div>{stage.note && <p className="muted small">{stage.note}</p>}</article>)}</div> : <p className="warn-text">阶段详情未返回，覆盖状态未知。</p>}
-    </> : <p className="muted">尚无可显示的 AnalysisRun。</p>}
+    </section>
+
+    <section className="history-detail-section" aria-label="AnalysisRun 历史详情">
+      <div className="row row-between row-wrap">
+        <h3>{view === 'historical' ? '所选历史快照' : '当前最新 Profile'}</h3>
+        {view === 'historical' && <button type="button" className="secondary" onClick={showLatest}>返回当前最新 Profile</button>}
+      </div>
+      {view === 'historical' && selectedHistory ? <ProfilePanel
+        key={`historical:${selectedHistory.analysis_run_id}`}
+        workload={selected}
+        run={selectedRun}
+        profile={historicalProfile}
+        profileLoadState={historicalLoadState}
+        profileLoadError={historicalError}
+        analyzing={false}
+        error={undefined}
+        onAnalyze={() => {}}
+        onRefresh={() => {}}
+        historical={{ startedAt: selectedHistory.started_at, analysisRunID: selectedHistory.analysis_run_id }}
+      /> : view === 'latest' ? <ProfilePanel
+        key={`latest:${latestProfile?.analysis_run_id ?? 'empty'}`}
+        workload={selected}
+        run={latestRunMatches ? run : undefined}
+        profile={latestProfile}
+        profileLoadState={loadState}
+        profileLoadError={profileLoadError}
+        analyzing={analyzing}
+        error={error}
+        onAnalyze={onAnalyze}
+        onRefresh={onRefresh}
+      /> : <p className="muted">请选择一条历史 AnalysisRun。</p>}
+    </section>
   </section>
 }
 
+function historyStatusLabel(status?: string): string {
+  switch (status) {
+    case 'PARTIAL': return '分析部分完成（PARTIAL）'
+    case 'FAILED': return '分析失败（FAILED）'
+    case 'SUCCEEDED': return '分析已完成（SUCCEEDED）'
+    case 'INVALIDATED': return '结果已失效（INVALIDATED）'
+    case 'PENDING': return '等待执行（PENDING）'
+    case 'RUNNING': return '正在执行（RUNNING）'
+    default: return status ?? '状态未知'
+  }
+}
+
+function formatHistoryTime(value: string): string {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? '分析时间未知' : date.toLocaleString('zh-CN')
+}
+
 function SettingsPanel({
-  agentToken,
   providerAPIKey,
-  onAgentTokenChange,
   onProviderAPIKeyChange,
   onClear,
 }: {
-  agentToken: string
   providerAPIKey: string
-  onAgentTokenChange: (value: string) => void
   onProviderAPIKeyChange: (value: string) => void
   onClear: () => void
 }) {
@@ -281,18 +472,13 @@ function SettingsPanel({
     <p className="eyebrow">APPLICATION SETTINGS</p><h2>设置 · AI 模型接入</h2>
     <p className="muted">密钥仅保存在当前页面会话的 React 内存状态，不写入 localStorage、sessionStorage、SQLite 或日志。刷新页面或关闭页面后需要重新输入。</p>
     <section className="settings-card">
-      <div className="row row-between row-wrap"><div><h3>模型提供方</h3><p className="muted">AI 模型 API Key（当前支持 DeepSeek）</p></div><span className="badge badge-ok">DeepSeek · 可用</span></div>
+      <div className="row row-between row-wrap"><h3>模型提供方</h3><span className="badge badge-ok">DeepSeek · 可用</span></div>
       <label htmlFor="provider-api-key">AI 模型 API Key（当前支持 DeepSeek）</label>
       <input id="provider-api-key" type="password" autoComplete="new-password" spellCheck={false} value={providerAPIKey} onChange={(event) => onProviderAPIKeyChange(event.target.value)} placeholder="粘贴模型提供方 API Key" />
       <p className="muted small">OpenAI、Claude、Gemini 当前暂未适配。服务端仍使用既有 HTTPS 与 Provider URL 域名白名单。</p>
     </section>
-    <section className="settings-card">
-      <h3>平台会话认证</h3>
-      <p className="muted">Agent API Token 用于平台接口身份认证，不是每次分析的业务参数。比赛版使用应用级内存会话复用；这不是独立用户登录或会话交换服务。</p>
-      <label htmlFor="agent-session-token">平台 Agent API Token</label>
-      <input id="agent-session-token" type="password" autoComplete="off" spellCheck={false} value={agentToken} onChange={(event) => onAgentTokenChange(event.target.value)} placeholder="输入由平台安全配置的 Token" />
-    </section>
-    <div className="row row-wrap"><span className={`badge ${providerAPIKey.trim() && agentToken.trim() ? 'badge-ok' : 'badge-neutral'}`}>{providerAPIKey.trim() && agentToken.trim() ? '本会话凭据已配置' : '本会话凭据未完整配置'}</span><button type="button" className="secondary" onClick={onClear}>清除本会话凭据</button></div>
+    <p className="muted small">比赛版本机模式通过服务端 loopback 绑定与同源校验保护 Agent 接口；非本机部署仍使用服务端 Bearer 认证。平台认证凭据不进入浏览器。</p>
+    <div className="row row-wrap"><span className={`badge ${providerAPIKey.trim() ? 'badge-ok' : 'badge-neutral'}`}>{providerAPIKey.trim() ? '模型 API Key 已在本会话配置' : '模型 API Key 尚未配置'}</span><button type="button" className="secondary" onClick={onClear}>清除本会话 API Key</button></div>
   </section>
 }
 

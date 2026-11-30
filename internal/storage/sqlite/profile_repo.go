@@ -114,10 +114,10 @@ func (r *WorkloadContextRepo) GetLatestByWorkload(ctx context.Context, ref domai
 
 	var doc string
 	err := r.db.QueryRowContext(ctx, `
-		SELECT doc FROM workload_contexts
-		WHERE workload_key = ?
-		ORDER BY collected_at DESC, analysis_run_id DESC
-		LIMIT 1`, ref.LogicalKey()).Scan(&doc)
+		SELECT wc.doc FROM workload_contexts wc
+		WHERE wc.workload_key = ? AND (? = '' OR wc.workload_uid = ?)
+		ORDER BY wc.collected_at DESC, wc.analysis_run_id DESC
+		LIMIT 1`, ref.LogicalKey(), ref.UID, ref.UID).Scan(&doc)
 	if err != nil {
 		return workloadcontext.WorkloadContext{}, wrapNotFound(err, "workload context for "+ref.LogicalKey())
 	}
@@ -231,10 +231,14 @@ func (r *WorkloadProfileRepo) GetLatestByWorkload(ctx context.Context, ref domai
 
 	var doc string
 	err := r.db.QueryRowContext(ctx, `
-		SELECT doc FROM workload_profiles
-		WHERE workload_key = ?
-		ORDER BY created_at DESC, analysis_run_id DESC
-		LIMIT 1`, ref.LogicalKey()).Scan(&doc)
+	SELECT p.doc FROM workload_profiles p
+	JOIN analysis_runs r ON r.analysis_run_id = p.analysis_run_id
+	LEFT JOIN analysis_bases b ON b.analysis_run_id = r.analysis_run_id
+	WHERE p.workload_key = ? AND r.cluster = ? AND r.namespace = ? AND r.workload_kind = ? AND r.workload_name = ?
+	AND (? = '' OR ((r.workload_uid = ? AND (b.analysis_run_id IS NULL OR b.workload_uid = '' OR b.workload_uid = ?))
+		OR (r.workload_uid = '' AND b.workload_uid = ?)))
+	ORDER BY p.created_at DESC, p.analysis_run_id DESC
+	LIMIT 1`, ref.LogicalKey(), ref.Cluster, ref.Namespace, ref.Kind, ref.Name, ref.UID, ref.UID, ref.UID, ref.UID).Scan(&doc)
 	if err != nil {
 		return analysis.ProfileSkeleton{}, wrapNotFound(err, "workload profile for "+ref.LogicalKey())
 	}

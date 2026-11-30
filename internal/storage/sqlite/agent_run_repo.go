@@ -137,9 +137,15 @@ func validAgentRecord(record agent.Record) bool {
 			return false
 		}
 		if record.PolicyVersion == agent.PolicyVersion {
-			if record.Task == agent.TaskExplainPosture {
+			if record.Task == agent.TaskExplainPosture || record.Task == agent.TaskChatAdvisory {
 				advisory := record.Result.AIAdvisory
 				if advisory == nil || (advisory.Status != agent.AIAdvisoryStatusUnverified && advisory.Status != agent.AIAdvisoryStatusIncomplete) || advisory.Language != agent.AIAdvisoryLanguageZhCN || strings.TrimSpace(advisory.Text) == "" || len(advisory.Text) > agent.MaxAIAdvisoryBytes {
+					return false
+				}
+				if record.Task == agent.TaskExplainPosture && len(advisory.Citations) > 0 {
+					return false
+				}
+				if record.Task == agent.TaskChatAdvisory && len(advisory.Citations) > 12 {
 					return false
 				}
 			} else if record.Result.AIAdvisory != nil {

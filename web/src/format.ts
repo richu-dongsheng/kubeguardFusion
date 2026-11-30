@@ -3,8 +3,11 @@
  *
  * 重要约束：
  *   - canonical enum 的内部英文值**不修改**，只做展示映射；
- *   - 风险字段缺失（null / undefined）必须显示“未知（尚未分析）”，
- *     绝不能显示 LOW，也不能把 null 当成“没有风险”。
+ *   - 风险字段缺失（null / undefined）绝不能显示 LOW，也不能把 null 当成“没有风险”；
+ *   - “风险等级缺失”与“尚未分析”是两件事：Q5 已执行评估但 Gate 未通过时，
+ *     等级同样缺失，此时必须显示“风险等级暂不可判定”，不得回落到“尚未分析”。
+ *     该判断统一由 riskConclusionForProfile / riskConclusionDisplay 产出，
+ *     风险概览卡与 Q5 详情页必须使用同一结果。
  */
 
 import type {
@@ -215,4 +218,149 @@ export function formatTime(value?: string): string {
     return value
   }
   return date.toLocaleString()
+}
+
+/* ------------------------------------------------------------------------- */
+/* 风险结论展示状态                                                            */
+/*                                                                           */
+/* 统一风险等级缺失有多个完全不同的原因，UI 必须分别表述：                      */
+/*   - 还没有任何 AnalysisRun            → 尚未分析                            */
+/*   - AnalysisRun 正在执行              → 正在分析                            */
+/*   - Q5 evaluated 但 authoritative=false → 风险等级暂不可判定（已完成评估）    */
+/*   - AnalysisRun 失败且无 Q5 结果       → 分析失败，未形成风险结论              */
+/*   - 其余情况（Q5 投影缺失、数据不完整） → 风险状态未知                        */
+/*                                                                           */
+/* 只有第一种情况允许显示“未知（尚未分析）”；否则会把“评估过但被 Gate 拦住”      */
+/* 误述成“从未分析”，与后端语义不符。                                          */
+/* ------------------------------------------------------------------------- */
+
+/** 风险结论的展示状态。 */
+export type RiskConclusionState =
+  | 'AUTHORITATIVE'
+  | 'NOT_ANALYZED'
+  | 'IN_PROGRESS'
+  | 'NOT_DETERMINABLE'
+  | 'ANALYSIS_FAILED'
+  | 'UNKNOWN'
+
+/** 已评估但非权威时的标题与说明（Owner 指定的固定文案）。 */
+export const RISK_NOT_DETERMINABLE_TITLE = '风险等级暂不可判定'
+export const RISK_NOT_DETERMINABLE_NOTE =
+  '已完成风险评估，但当前证据覆盖不足或存在其他 Gate 阻塞条件，尚不能生成权威 RiskDecision。'
+
+/** 风险结论展示结果：标题、说明与是否为权威结论。 */
+export interface RiskConclusionDisplay {
+  state: RiskConclusionState
+  title: string
+  note: string
+  authoritative: boolean
+}
+
+/** 推导风险结论状态所需的输入。 */
+export interface RiskConclusionInput {
+  /** 是否已经存在 AnalysisRun / Profile（用于区分“从未分析”）。 */
+  hasAnalysisRun: boolean
+  /** canonical AnalysisRunStatus 的原值。 */
+  runStatus?: string | null
+  /** Q5 是否已执行风险评估。 */
+  evaluated?: boolean | null
+  /** Q5 是否产出了权威 RiskDecision。 */
+  authoritative?: boolean | null
+  /** 权威统一风险等级；非 null 才代表存在风险结论。 */
+  unifiedRiskLevel?: RiskLevel | null
+}
+
+/**
+ * 从运行状态与 Q5 评估结果推导风险结论展示状态。
+ *
+ * 顺序即优先级：权威结论优先；其次区分是否已开始分析；
+ * 再区分“已评估但被 Gate 阻塞”与“分析失败”；其余一律 UNKNOWN。
+ */
+export function deriveRiskConclusionState(input: RiskConclusionInput): RiskConclusionState {
+  if (input.authoritative === true && hasRiskConclusion(input.unifiedRiskLevel)) {
+    return 'AUTHORITATIVE'
+  }
+  if (!input.hasAnalysisRun) {
+    return 'NOT_ANALYZED'
+  }
+  if (input.runStatus === 'PENDING' || input.runStatus === 'RUNNING') {
+    return 'IN_PROGRESS'
+  }
+  if (input.evaluated === true) {
+    return 'NOT_DETERMINABLE'
+  }
+  if (input.runStatus === 'FAILED') {
+    return 'ANALYSIS_FAILED'
+  }
+  return 'UNKNOWN'
+}
+
+/** 把风险结论状态映射为标题、说明与权威标记。 */
+export function riskConclusionDisplay(input: RiskConclusionInput): RiskConclusionDisplay {
+  const state = deriveRiskConclusionState(input)
+  switch (state) {
+    case 'AUTHORITATIVE':
+      return {
+        state,
+        title: riskLevelLabel(input.unifiedRiskLevel),
+        note: '',
+        authoritative: true,
+      }
+    case 'NOT_ANALYZED':
+      return { state, title: NO_RISK_CONCLUSION, note: NO_RISK_CONCLUSION_NOTE, authoritative: false }
+    case 'IN_PROGRESS':
+      return {
+        state,
+        title: '分析进行中',
+        note: 'Q1–Q5 安全分析尚未完成；完成前不会产生风险结论。',
+        authoritative: false,
+      }
+    case 'NOT_DETERMINABLE':
+      return {
+        state,
+        title: RISK_NOT_DETERMINABLE_TITLE,
+        note: RISK_NOT_DETERMINABLE_NOTE,
+        authoritative: false,
+      }
+    case 'ANALYSIS_FAILED':
+      return {
+        state,
+        title: '分析失败，未形成风险结论',
+        note: '本次分析未成功完成；失败不代表没有风险。',
+        authoritative: false,
+      }
+    default:
+      return {
+        state: 'UNKNOWN',
+        title: '风险状态未知',
+        note: '当前无法确认是否存在风险结论；未知不代表安全。',
+        authoritative: false,
+      }
+  }
+}
+
+/**
+ * Profile 层面唯一的风险结论入口。
+ *
+ * 风险概览卡与 Q5 详情必须都调用本函数，避免两处推导出不同语义。
+ * runStatus 由调用方传入（运行中的 run 状态比 Profile 快照更新）。
+ */
+export function riskConclusionForProfile(
+  profile:
+    | {
+        run_status?: string | null
+        q5_risk?: { evaluated?: boolean | null; authoritative?: boolean | null } | null
+        profile?: { unified_risk_level?: RiskLevel | null } | null
+      }
+    | undefined,
+  runStatus?: string | null,
+): RiskConclusionDisplay {
+  const effectiveRunStatus = runStatus ?? profile?.run_status
+  return riskConclusionDisplay({
+    hasAnalysisRun: Boolean(profile) || Boolean(effectiveRunStatus),
+    runStatus: effectiveRunStatus,
+    evaluated: profile?.q5_risk?.evaluated,
+    authoritative: profile?.q5_risk?.authoritative,
+    unifiedRiskLevel: profile?.profile?.unified_risk_level,
+  })
 }

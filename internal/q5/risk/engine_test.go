@@ -77,6 +77,18 @@ func TestReferenceScoreUsesOnlyQualifiedEvidenceBackedDrivers(t *testing.T) {
 		}
 	})
 
+	t.Run("partial run scores Q1 Finding backed by production Trivy Mapper Evidence", func(t *testing.T) {
+		input, _ := goldenInput()
+		input.Run.Status = domain.RunStatusPartial
+		input.Q1.CompleteCoverage = false
+		input.Q4.CompleteCoverage = false
+		addFinding(&input, domain.StageQ1, "fnd_partial_q1_high", "TRIVY-CVE", "Q1.CVE", domain.RiskLevelHigh, domain.AssertionObserved, domain.ConfidenceMedium, false)
+		got := referenceScore(input)
+		if got == nil || got.Score != 70 || got.QualifyingDriverCount != 1 || len(got.DriverRefs) != 1 || got.DriverRefs[0].ID != "fnd_partial_q1_high" {
+			t.Fatalf("production Trivy Mapper Evidence did not qualify a partial Q1 risk driver: %+v", got)
+		}
+	})
+
 	t.Run("no qualifying findings does not produce a zero score", func(t *testing.T) {
 		input, metadata := goldenInput()
 		input.Run.Status = domain.RunStatusPartial
@@ -526,6 +538,18 @@ func TestProductionQ1AndQ2MapperProjectionsPassQ5Gate(t *testing.T) {
 	if !got.Authoritative || len(got.Blockers) != 0 {
 		t.Fatalf("production Q1/Q2 mapper output did not pass Q5: %+v", got.Blockers)
 	}
+
+	input.Run.Status = domain.RunStatusPartial
+	input.Q1.CompleteCoverage = false
+	addFinding(&input, domain.StageQ2, "fnd_partial_q2_high", "Q2.TEST", "Q2.TEST", domain.RiskLevelHigh, domain.AssertionPotential, domain.ConfidenceHigh, false)
+	input.Findings[len(input.Findings)-1].EvidenceRefs = []domain.EvidenceRef{{EvidenceID: q2Mapped.Evidence.EvidenceID}}
+	got, err = NewEngine().Evaluate(input, metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Authoritative || got.ReferenceScore == nil || got.ReferenceScore.Score != 70 || got.ReferenceScore.DriverRefs[0].ID != "fnd_partial_q2_high" {
+		t.Fatalf("production Q2 Mapper Evidence did not support a bounded reference score: %+v", got)
+	}
 }
 
 type goldenQ2IDs struct{}
@@ -711,7 +735,7 @@ func goldenQ1Mapped(run domain.AnalysisRun, digests []string) q1module.MappedRes
 	}
 	completed := *run.CompletedAt
 	outcome := q1module.Outcome{AnalysisRunID: run.AnalysisRunID, WorkloadRef: run.WorkloadRef, Basis: *run.InputBasis,
-		Status: q1module.ScanStatusCompleted, CompleteCoverage: true, Scanner: q1module.ScannerMetadata{Version: "0.75.0", DatabaseVersion: "db-golden", DatabaseUpdatedAt: completed.Add(-time.Hour).Format(time.RFC3339Nano)},
+		Status: q1module.ScanStatusCompleted, CompleteCoverage: true, Scanner: q1module.ScannerMetadata{Version: "0.75.0", DatabaseVersion: q1module.SupportedTrivyDatabaseVersion, DatabaseUpdatedAt: completed.Add(-time.Hour).Format(time.RFC3339Nano)},
 		Images: images, CompletedAt: completed}
 	mapped, err := mapper.Map(run, outcome)
 	if err != nil {

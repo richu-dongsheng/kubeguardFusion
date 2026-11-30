@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	trivyadapter "github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/trivy"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/bootstrap"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
@@ -157,6 +158,32 @@ func TestHealthHandlerMethodAndContentType(t *testing.T) {
 }
 
 // containsFold 大小写不敏感的子串判断。
+func TestHealthResponseProjectsTrivyDatabaseMaintenanceWithoutPrivateDetails(t *testing.T) {
+	response := healthResponse{TrivyDatabase: &trivyadapter.DatabaseMaintenanceSnapshot{
+		State: trivyadapter.DatabaseStateReady, DatabaseVersion: "2",
+		UpdatedAt: "2026-10-23T13:13:41Z", NextUpdate: "2026-10-24T13:13:41Z",
+		LastCheckedAt: "2026-10-23T15:49:11Z", LastMaintenanceAt: "2026-10-23T15:49:11Z",
+		LastSuccessfulUpdateAt: "2026-10-23T15:49:11Z",
+	}}
+	body, err := json.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	trivyDB, ok := decoded["trivy_db_maintenance"].(map[string]any)
+	if !ok || trivyDB["state"] != string(trivyadapter.DatabaseStateReady) || trivyDB["database_version"] != "2" || trivyDB["next_update"] != "2026-10-24T13:13:41Z" {
+		t.Fatalf("Trivy DB health projection is incomplete: %s", body)
+	}
+	for _, forbidden := range []string{"cache_dir", "executable", "proxy", "stderr", "password"} {
+		if containsFold(string(body), forbidden) {
+			t.Fatalf("Trivy DB health projection leaked %q: %s", forbidden, body)
+		}
+	}
+}
+
 func containsFold(haystack, needle string) bool {
 	if needle == "" || len(haystack) < len(needle) {
 		return false

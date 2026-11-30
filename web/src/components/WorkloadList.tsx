@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { ListWorkloadsResponse, WorkloadRef, WorkloadSummary } from '../api/types'
 import { fetchWorkloads } from '../api/client'
+import { filterWorkloads, isWorkloadSelected, WORKLOAD_PAGE_SIZE } from '../workloadListState'
 
 interface Props {
   /** 当前选中的 Workload。 */
@@ -10,29 +11,33 @@ interface Props {
   /** 触发重新加载（例如分析完成后）。 */
   refreshToken: number
 }
-
 /**
  * WorkloadList 展示从真实集群发现的 Deployment。
  *
  * 只展示本阶段支持的 kind，并显式说明“当前仅支持 Deployment”，
  * 避免用户以为其他 kind 被静默忽略了。
+ *
+ * 注意：列表只负责发现与选择，不改变 WorkloadRef 的任何字段；
+ * 传给后端的 cluster/namespace/kind/name 始终来自 API 原始响应。
  */
 export function WorkloadList({ selected, onSelect, refreshToken }: Props) {
   const [data, setData] = useState<ListWorkloadsResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [search, setSearch] = useState('')
+  const [page, setPage] = useState(1)
+  // 记录已完成加载的 token：loading 由“已加载 token 是否等于当前 token”派生，
+  // 这样就不用在 effect 同步体里 setState（react-hooks/set-state-in-effect）。
+  const [loadedToken, setLoadedToken] = useState<number | null>(null)
 
   useEffect(() => {
     let cancelled = false
 
-    // 注意：setLoading 放在 promise 回调里而不是 effect 同步体里，
-    // 避免在 effect 中同步 setState 造成级联渲染（react-hooks/set-state-in-effect）。
     fetchWorkloads()
       .then((response) => {
         if (!cancelled) {
           setData(response)
           setError(null)
-          setLoading(false)
+          setLoadedToken(refreshToken)
         }
       })
       .catch((err: unknown) => {
@@ -40,7 +45,7 @@ export function WorkloadList({ selected, onSelect, refreshToken }: Props) {
           // 读不到集群时必须报错，不能显示空列表让人误以为“没有 Workload”。
           setError(err instanceof Error ? err.message : '无法获取 Workload 列表')
           setData(null)
-          setLoading(false)
+          setLoadedToken(refreshToken)
         }
       })
 
@@ -49,100 +54,154 @@ export function WorkloadList({ selected, onSelect, refreshToken }: Props) {
     }
   }, [refreshToken])
 
-  const isSelected = (item: WorkloadSummary): boolean =>
-    selected !== undefined &&
-    selected.cluster === item.workload_ref.cluster &&
-    selected.namespace === item.workload_ref.namespace &&
-    selected.kind === item.workload_ref.kind &&
-    selected.name === item.workload_ref.name
+  const loading = loadedToken !== refreshToken
 
   return (
-    <section className="panel">
-      <h2>工作负载 Workload</h2>
+    <section className="panel workload-panel">
+      <div className="row row-between row-wrap workload-panel-heading">
+        <h2>工作负载 Workload</h2>
+      </div>
 
-      {loading && <p className="muted">正在读取集群…</p>}
+      {loading && !data && <p className="muted">正在读取集群…</p>}
       {error && <p className="error-text">{error}</p>}
 
-      {data && (
-        <>
-          <p className="muted">
-            当前支持的类型：
-            {data.supported_kinds.map((kind) => (
-              <span key={kind} className="badge badge-neutral">
-                {kind}
-              </span>
-            ))}
-            {data.items.length > 0 && <span>（共 {data.items.length} 个）</span>}
-          </p>
-
-          {data.items.length === 0 ? (
-            <p className="muted">集群中未发现 Deployment。</p>
-          ) : (
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>命名空间</th>
-                  <th>类型</th>
-                  <th>名称</th>
-                  <th>副本</th>
-                  <th>声明镜像</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {data.items.map((item) => {
-                  const selectedRow = isSelected(item)
-                  const label = `${item.workload_ref.namespace}/${item.workload_ref.name}`
-
-                  return (
-                    <tr
-                      key={label}
-                      className={selectedRow ? 'row-selected' : undefined}
-                      // aria-selected 让辅助技术也能知道当前选中的是哪一行。
-                      aria-selected={selectedRow}
-                    >
-                      <td>{item.workload_ref.namespace}</td>
-                      <td>{item.workload_ref.kind}</td>
-                      <td>
-                        <strong>{item.workload_ref.name}</strong>
-                        {item.service_account_name && (
-                          <div className="muted small">
-                            服务账号：{item.service_account_name}
-                          </div>
-                        )}
-                      </td>
-                      <td>
-                        {item.replicas_ready ?? 0}/{item.replicas_desired ?? 0}
-                      </td>
-                      <td className="mono small">
-                        {item.requested_images && item.requested_images.length > 0
-                          ? item.requested_images.join('、')
-                          : '—'}
-                      </td>
-                      <td>
-                        {/*
-                          选中状态由 React selection state 通过 aria-pressed 驱动。
-                          不使用 :active —— 它只代表鼠标正在按下，鼠标移开就消失。
-                        */}
-                        <button
-                          type="button"
-                          aria-pressed={selectedRow}
-                          aria-label={
-                            selectedRow ? `已选择工作负载 ${label}` : `选择工作负载 ${label}`
-                          }
-                          onClick={() => onSelect(item)}
-                        >
-                          {selectedRow ? '已选择' : '选择'}
-                        </button>
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
-          )}
-        </>
-      )}
+      {data && <WorkloadListBody
+        data={data}
+        selected={selected}
+        onSelect={onSelect}
+        search={search}
+        page={page}
+        onSearchChange={(value) => { setSearch(value); setPage(1) }}
+        onPageChange={setPage}
+      />}
     </section>
+  )
+}
+
+/**
+ * 窄侧栏使用的紧凑列表主体。
+ *
+ * 独立导出以便在无 DOM / 无 useEffect 的 SSR 测试中直接验证：
+ * 身份字段完整、长文本具备完整内容入口、选中状态可访问。
+ */
+export function WorkloadListBody({
+  data,
+  selected,
+  onSelect,
+  search = '',
+  page = 1,
+  onSearchChange = () => {},
+  onPageChange = () => {},
+}: {
+  data: ListWorkloadsResponse
+  selected?: WorkloadRef
+  onSelect: (workload: WorkloadSummary) => void
+  search?: string
+  page?: number
+  onSearchChange?: (value: string) => void
+  onPageChange?: (page: number) => void
+}) {
+  const filteredItems = filterWorkloads(data.items, search)
+  const pageCount = Math.max(1, Math.ceil(filteredItems.length / WORKLOAD_PAGE_SIZE))
+  const currentPage = Math.min(Math.max(page, 1), pageCount)
+  const visibleItems = filteredItems.slice((currentPage - 1) * WORKLOAD_PAGE_SIZE, currentPage * WORKLOAD_PAGE_SIZE)
+
+  if (data.items.length === 0) {
+    return <p className="muted">集群中未发现 Deployment。</p>
+  }
+
+  return (
+    <>
+      <p className="muted small workload-hint">
+        当前支持的类型：
+        {data.supported_kinds.map((kind) => (
+          <span key={kind} className="badge badge-neutral">
+            {kind}
+          </span>
+        ))}
+      </p>
+
+      <label className="workload-search">
+        <span className="muted small">搜索 Namespace 或 Deployment</span>
+        <input
+          type="search"
+          aria-label="搜索 Namespace 或 Deployment"
+          value={search}
+          onChange={(event) => onSearchChange(event.target.value)}
+          placeholder="输入名称或 Namespace"
+        />
+      </label>
+      <div className="row row-between row-wrap workload-results-meta">
+        <span className="muted small">{search.trim() ? `筛选结果 ${filteredItems.length} / ${data.items.length} 个` : `共 ${data.items.length} 个`}</span>
+        <span className="muted small">第 {currentPage} / {pageCount} 页</span>
+      </div>
+
+      {filteredItems.length === 0 ? <p className="muted workload-empty">没有符合条件的 Workload。</p> : <>
+
+      <ul className="workload-list">
+        {visibleItems.map((item) => {
+          const selectedRow = isWorkloadSelected(item, selected)
+          const ref = item.workload_ref
+          const label = `${ref.namespace}/${ref.name}`
+          const identityKey = `${label}/${item.uid ?? ref.uid ?? 'uid-unknown'}`
+          const images = item.requested_images ?? []
+          const extraImages = images.length > 1 ? ` +${images.length - 1}` : ''
+
+          return (
+            <li key={identityKey}>
+              <button
+                type="button"
+                className={selectedRow ? 'workload-item workload-item-selected' : 'workload-item'}
+                // 整行可点击；选择状态由 aria-pressed 驱动（不依赖 :active）。
+                aria-pressed={selectedRow}
+                aria-label={selectedRow ? `已选择工作负载 ${label}` : `选择工作负载 ${label}`}
+                onClick={() => onSelect(item)}
+              >
+                <span className="workload-item-head">
+                  {/* title 提供完整名称；视觉上折行，不牺牲身份信息。 */}
+                  <span className="workload-item-name" title={ref.name}>
+                    {ref.name}
+                  </span>
+                  <span className={selectedRow ? 'badge badge-ok workload-item-action' : 'workload-item-action'}>
+                    {selectedRow ? '已选择' : '选择'}
+                  </span>
+                </span>
+
+                <span className="workload-item-meta">
+                  <span className="mono">{ref.namespace}</span>
+                  <span>{ref.kind}</span>
+                  <span>
+                    {item.replicas_ready ?? 0}/{item.replicas_desired ?? 0} 副本
+                  </span>
+                </span>
+
+                <span className="workload-item-sub mono" title={`集群：${ref.cluster}`}>
+                  集群 {ref.cluster}
+                </span>
+
+                {item.service_account_name && (
+                  <span className="workload-item-sub" title={`ServiceAccount：${item.service_account_name}`}>
+                    SA {item.service_account_name}
+                  </span>
+                )}
+
+                {images.length > 0 && (
+                  <span className="workload-item-sub mono" title={images.join('\n')}>
+                    {images[0]}
+                    {extraImages}
+                  </span>
+                )}
+              </button>
+            </li>
+          )
+        })}
+      </ul>
+      <div className="row row-between workload-pager" aria-label="工作负载分页">
+        <button type="button" className="secondary" onClick={() => onPageChange(currentPage - 1)} disabled={currentPage <= 1} aria-label="上一页工作负载">上一页</button>
+        <span className="muted small">{currentPage} / {pageCount}</span>
+        <button type="button" className="secondary" onClick={() => onPageChange(currentPage + 1)} disabled={currentPage >= pageCount} aria-label="下一页工作负载">下一页</button>
+      </div>
+      </>}
+    </>
   )
 }

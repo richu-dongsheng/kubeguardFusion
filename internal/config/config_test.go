@@ -140,6 +140,27 @@ func TestAgentAllowsRequestScopedProviderKeyWithoutProviderKeyEnvironmentName(t 
 	if err := cfg.Agent.Validate(); err == nil {
 		t.Fatal("Agent bearer token environment name must remain required")
 	}
+	cfg.Agent.LocalDemoMode = true
+	if err := cfg.Agent.Validate(); err != nil {
+		t.Fatalf("loopback demo mode must allow request-scoped Provider keys without a platform token: %v", err)
+	}
+}
+
+func TestLocalAgentDemoBindHostMustBeLiteralLoopbackIP(t *testing.T) {
+	for _, tc := range []struct {
+		host string
+		want bool
+	}{
+		{host: "127.0.0.1", want: true},
+		{host: "::1", want: true},
+		{host: "localhost", want: false},
+		{host: "0.0.0.0", want: false},
+		{host: "192.0.2.1", want: false},
+	} {
+		if got := config.IsLoopbackListenHost(tc.host); got != tc.want {
+			t.Errorf("IsLoopbackListenHost(%q) = %t, want %t", tc.host, got, tc.want)
+		}
+	}
 }
 
 // TestLoadCommittedExampleFile loads the real configs/app.example.yaml so the
@@ -197,6 +218,50 @@ func TestLoadCommittedExampleFile(t *testing.T) {
 	}
 	if got, want := cfg.EvidenceStore.MaxBytes, config.DefaultEvidenceMaxBytes; got != want {
 		t.Errorf("example max bytes = %d must equal the built-in default %d", got, want)
+	}
+}
+
+func TestLoadCompetitionDemoTemplateFromLocalDestination(t *testing.T) {
+	templatePath := filepath.Join("..", "..", "configs", "app.demo.yaml")
+	contents, err := os.ReadFile(templatePath)
+	if err != nil {
+		t.Fatalf("read demo template: %v", err)
+	}
+
+	root := t.TempDir()
+	configDir := filepath.Join(root, "configs", "local")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatalf("mkdir config dir: %v", err)
+	}
+	configPath := filepath.Join(configDir, "app.yaml")
+	if err := os.WriteFile(configPath, contents, 0o600); err != nil {
+		t.Fatalf("write demo config: %v", err)
+	}
+
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		t.Fatalf("load demo config: %v", err)
+	}
+	if got, want := cfg.Server.Addr(), "127.0.0.1:8080"; got != want {
+		t.Errorf("demo server address = %q, want %q", got, want)
+	}
+	if cfg.Cluster.ReadPlaneConfigured() {
+		t.Error("demo template must not configure a Kubernetes credential")
+	}
+	if cfg.Q1.TrivyExecutable != "" {
+		t.Errorf("demo Trivy executable = %q, want disabled", cfg.Q1.TrivyExecutable)
+	}
+	if cfg.Q2.PythonExecutable != "" || cfg.Q2.EngineDir != "" || cfg.Q2.SnapshotDir != "" {
+		t.Error("demo Q2 scanner must be fully disabled as one valid configuration unit")
+	}
+	if cfg.Agent.Enabled || cfg.Agent.LocalDemoMode || cfg.Response.Enabled {
+		t.Error("demo template must keep Agent and Response disabled")
+	}
+	if got, want := cfg.Storage.SQLitePath, filepath.Join(root, "var", "kubeguard-fusion.db"); got != want {
+		t.Errorf("demo sqlite path = %q, want %q", got, want)
+	}
+	if got, want := cfg.Storage.EvidenceDir, filepath.Join(root, "var", "evidence"); got != want {
+		t.Errorf("demo evidence path = %q, want %q", got, want)
 	}
 }
 
@@ -414,6 +479,48 @@ func TestQ1PathsResolveFromConfigDirectoryAndExactIdentityIsRequired(t *testing.
 
 // TestLoadRelativeKubeconfigMissingIsClearAndRedacted 覆盖第 7 项要求：
 // 文件不存在时给出清晰且脱敏的错误。
+func TestTrivyDatabaseMaintenanceDefaultsAndValidation(t *testing.T) {
+	cfg := config.Default()
+	if cfg.Q1.TrivyDBCheckIntervalSeconds != 12*60*60 {
+		t.Fatalf("Trivy DB check interval = %d, want 12 hours", cfg.Q1.TrivyDBCheckIntervalSeconds)
+	}
+	if len(cfg.Q1.TrivyDBRepositories) != 2 || cfg.Q1.TrivyDBRepositories[0] != "ghcr.io/aquasecurity/trivy-db:2" {
+		t.Fatalf("Trivy DB repositories = %#v, want GHCR first", cfg.Q1.TrivyDBRepositories)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("default config is invalid: %v", err)
+	}
+
+	for _, test := range []struct {
+		name   string
+		mutate func(*config.Config)
+	}{
+		{name: "negative interval", mutate: func(c *config.Config) { c.Q1.TrivyDBCheckIntervalSeconds = -1 }},
+		{name: "excessive interval", mutate: func(c *config.Config) { c.Q1.TrivyDBCheckIntervalSeconds = 31 * 24 * 60 * 60 }},
+		{name: "invalid repository", mutate: func(c *config.Config) { c.Q1.TrivyDBRepositories = []string{"https://ghcr.io/aquasecurity/trivy-db:2"} }},
+		{name: "duplicate repository", mutate: func(c *config.Config) {
+			c.Q1.TrivyDBRepositories = []string{"ghcr.io/aquasecurity/trivy-db:2", "ghcr.io/aquasecurity/trivy-db:2"}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			invalid := config.Default()
+			test.mutate(&invalid)
+			if err := invalid.Validate(); err == nil {
+				t.Fatal("Validate() accepted invalid Trivy DB maintenance settings")
+			}
+		})
+	}
+
+	path := writeConfig(t, "server:\n  host: 127.0.0.1\n  port: 8080\nq1:\n  trivy_executable: trivy\n")
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load legacy Q1 config without maintenance fields: %v", err)
+	}
+	if loaded.Q1.TrivyDBCheckIntervalSeconds != 12*60*60 || len(loaded.Q1.TrivyDBRepositories) == 0 {
+		t.Fatalf("legacy config did not inherit maintenance defaults: %+v", loaded.Q1)
+	}
+}
+
 func TestCosignTrustPolicyRequiresExactImageRepositoryScope(t *testing.T) {
 	valid := config.Default()
 	valid.Q1.CertificateIdentity = "https://github.com/kyverno/kyverno/.github/workflows/release.yaml@refs/tags/v1.19.1"

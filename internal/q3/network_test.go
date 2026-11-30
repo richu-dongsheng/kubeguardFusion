@@ -82,6 +82,59 @@ func TestNetworkAnalyzerServiceEndpointsAndPotentialRBACPath(t *testing.T) {
 	}
 }
 
+func TestPotentialPathPermissionEdgeUsesExactGrantedSecretVerbs(t *testing.T) {
+	tests := []struct {
+		name        string
+		verbs       []string
+		verbSummary string
+	}{
+		{name: "get only", verbs: []string{"get"}, verbSummary: "get"},
+		{name: "all read verbs", verbs: []string{"watch", "get", "list"}, verbSummary: "get/list/watch"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			permission := Permission{BindingKind: "RoleBinding", Binding: "read-secrets", Role: "Role/read-secrets", Namespace: "app", APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: test.verbs}
+			var finding *Risk
+			for _, risk := range risksFor(permission) {
+				if risk.ID == "Q3.RBAC.SECRET_READ" {
+					finding = &risk
+					break
+				}
+			}
+			if finding == nil {
+				t.Fatal("SECRET_READ finding missing for read permission")
+			}
+			ref := networkTestRef()
+			rbac := &Outcome{
+				Workload:              ref,
+				ServiceAccount:        cluster.ServiceAccountSnapshot{Namespace: ref.Namespace, Name: "reader", UID: "sa-1", ResourceVersion: "sa-rv"},
+				ServiceAccountVersion: resourceVersion(ref.Cluster, ref.Namespace, "ServiceAccount", "v1", "reader", "sa-1", 0, "sa-rv"),
+				Risks:                 []Risk{*finding},
+			}
+			outcome, err := (NetworkAnalyzer{Reader: fixedNetworkReader{snapshot: completeNetworkSnapshot()}}).Analyze(context.Background(), networkTestRequestWithRBAC(rbac))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(outcome.Paths) != 1 {
+				t.Fatalf("potential path count = %d, want 1", len(outcome.Paths))
+			}
+			for _, edge := range outcome.Paths[0].Edges {
+				if edge.Relation != "HAS_POTENTIAL_PERMISSION" {
+					continue
+				}
+				if edge.Reason != finding.Reason || !strings.Contains(edge.Reason, "secrets 的 "+test.verbSummary+" 能力") {
+					t.Fatalf("permission edge reason = %q, want exact granted verbs %q", edge.Reason, test.verbSummary)
+				}
+				if test.verbSummary == "get" && (strings.Contains(edge.Reason, "list") || strings.Contains(edge.Reason, "watch")) {
+					t.Fatalf("get-only grant overstates list/watch: %q", edge.Reason)
+				}
+				return
+			}
+			t.Fatal("HAS_POTENTIAL_PERMISSION edge missing")
+		})
+	}
+}
+
 func TestNetworkAnalyzerCreatesPotentialPathForVerifiedAllowedServicePortSubset(t *testing.T) {
 	snapshot := completeNetworkSnapshot()
 	secondPort := int32(9090)

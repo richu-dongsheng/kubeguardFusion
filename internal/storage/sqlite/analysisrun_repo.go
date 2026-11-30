@@ -315,6 +315,73 @@ func (r *AnalysisRunRepo) ListByWorkload(ctx context.Context, ref domain.Workloa
 		workloadKey(ref), normalizeLimit(limit))
 }
 
+// ListHistory returns a stable, database-paginated history for one Workload
+// UID. Legacy rows with an empty workload_uid are included only when their
+// persisted AnalysisBasis independently carries the requested UID.
+func (r *AnalysisRunRepo) ListHistory(ctx context.Context, ref domain.WorkloadRef, runIDPrefix string, offset, limit int) (storage.AnalysisRunHistoryPage, error) {
+	if err := requireContext(ctx); err != nil {
+		return storage.AnalysisRunHistoryPage{}, err
+	}
+	if r == nil || r.db == nil {
+		return storage.AnalysisRunHistoryPage{}, errors.New("sqlite: analysis run repository is not open")
+	}
+	if ref.IsZero() || ref.UID == "" || offset < 0 || limit < 1 || limit > 100 || len([]rune(runIDPrefix)) > 128 {
+		return storage.AnalysisRunHistoryPage{}, fmt.Errorf("%w: invalid analysis history query", storage.ErrInvalidArgument)
+	}
+
+	from := ` FROM analysis_runs r
+		LEFT JOIN analysis_bases b ON b.analysis_run_id = r.analysis_run_id`
+	where := ` WHERE r.workload_key = ? AND r.cluster = ? AND r.namespace = ? AND r.workload_kind = ? AND r.workload_name = ?
+		AND ((r.workload_uid = ? AND (b.analysis_run_id IS NULL OR b.workload_uid = '' OR b.workload_uid = ?))
+			OR (r.workload_uid = '' AND b.workload_uid = ?))`
+	args := []any{workloadKey(ref), ref.Cluster, ref.Namespace, ref.Kind, ref.Name, ref.UID, ref.UID, ref.UID}
+	if runIDPrefix != "" {
+		where += ` AND substr(r.analysis_run_id, 1, ?) = ?`
+		args = append(args, len([]rune(runIDPrefix)), runIDPrefix)
+	}
+
+	var total int
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*)`+from+where, args...).Scan(&total); err != nil {
+		return storage.AnalysisRunHistoryPage{}, fmt.Errorf("sqlite: count analysis run history: %w", err)
+	}
+
+	queryArgs := append(append([]any(nil), args...), limit, offset)
+	rows, err := r.db.QueryContext(ctx, `SELECT r.doc, b.doc,
+		CASE WHEN p.analysis_run_id IS NULL THEN 0 ELSE 1 END`+from+`
+		LEFT JOIN workload_profiles p ON p.analysis_run_id = r.analysis_run_id`+where+`
+		ORDER BY r.started_at DESC, r.analysis_run_id DESC LIMIT ? OFFSET ?`, queryArgs...)
+	if err != nil {
+		return storage.AnalysisRunHistoryPage{}, fmt.Errorf("sqlite: query analysis run history: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	page := storage.AnalysisRunHistoryPage{Items: make([]storage.AnalysisRunHistoryEntry, 0, limit), TotalCount: total}
+	for rows.Next() {
+		var doc string
+		var basisDoc sql.NullString
+		var snapshotAvailable int
+		if err := rows.Scan(&doc, &basisDoc, &snapshotAvailable); err != nil {
+			return storage.AnalysisRunHistoryPage{}, fmt.Errorf("sqlite: scan analysis run history: %w", err)
+		}
+		var run domain.AnalysisRun
+		if err := json.Unmarshal([]byte(doc), &run); err != nil {
+			return storage.AnalysisRunHistoryPage{}, fmt.Errorf("sqlite: decode analysis run history: %w", err)
+		}
+		if basisDoc.Valid {
+			var basis domain.AnalysisBasis
+			if err := json.Unmarshal([]byte(basisDoc.String), &basis); err != nil {
+				return storage.AnalysisRunHistoryPage{}, fmt.Errorf("sqlite: decode analysis basis history: %w", err)
+			}
+			run.InputBasis = &basis
+		}
+		page.Items = append(page.Items, storage.AnalysisRunHistoryEntry{Run: run, SnapshotAvailable: snapshotAvailable != 0})
+	}
+	if err := rows.Err(); err != nil {
+		return storage.AnalysisRunHistoryPage{}, fmt.Errorf("sqlite: iterate analysis run history: %w", err)
+	}
+	return page, nil
+}
+
 // ListByStatus returns runs in a given status, oldest first.
 func (r *AnalysisRunRepo) ListByStatus(ctx context.Context, status domain.AnalysisRunStatus, limit int) ([]domain.AnalysisRun, error) {
 	if err := requireContext(ctx); err != nil {

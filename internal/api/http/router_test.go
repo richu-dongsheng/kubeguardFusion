@@ -39,18 +39,27 @@ type fakeAPI struct {
 	profileErr error
 	q4Analysis *q4incident.Analysis
 
-	lastCreate analysis.CreateRequest
-	lastNS     string
-	lastRunID  string
+	lastCreate          analysis.CreateRequest
+	lastNS              string
+	lastRunID           string
+	lastProfileRef      domain.WorkloadRef
+	lastHistoryRef      domain.WorkloadRef
+	lastHistoryPrefix   string
+	lastHistoryPage     int
+	lastHistoryPageSize int
 }
 
 type fakeAgentAPI struct {
-	runID          string
-	task           agent.Task
-	providerAPIKey string
-	byokCalls      int
-	record         agent.Record
-	err            error
+	runID           string
+	task            agent.Task
+	providerAPIKey  string
+	byokCalls       int
+	chatCalls       int
+	chatMessage     string
+	chatHistory     []agent.ChatMessage
+	chatProviderKey string
+	record          agent.Record
+	err             error
 }
 
 func (f *fakeAgentAPI) Analyze(_ context.Context, runID string, task agent.Task) (agent.Record, error) {
@@ -64,9 +73,31 @@ func (f *fakeAgentAPI) AnalyzeWithProviderAPIKey(_ context.Context, runID string
 	return f.record, f.err
 }
 
+func (f *fakeAgentAPI) Chat(_ context.Context, runID, message string, history []agent.ChatMessage) (agent.Record, error) {
+	f.runID, f.chatMessage, f.chatHistory = runID, message, append([]agent.ChatMessage{}, history...)
+	f.chatCalls++
+	return f.record, f.err
+}
+
+func (f *fakeAgentAPI) ChatWithProviderAPIKey(_ context.Context, runID, message string, history []agent.ChatMessage, key string) (agent.Record, error) {
+	f.runID, f.chatMessage, f.chatHistory, f.chatProviderKey = runID, message, append([]agent.ChatMessage{}, history...), key
+	f.chatCalls++
+	return f.record, f.err
+}
+
 func (f *fakeAPI) ListWorkloads(_ context.Context, namespace string) ([]workload.Discovery, error) {
 	f.lastNS = namespace
 	return f.workloads, nil
+}
+
+func (f *fakeAPI) ListHistory(_ context.Context, ref domain.WorkloadRef, prefix string, page, pageSize int) (analysis.HistoryPage, error) {
+	f.lastHistoryRef, f.lastHistoryPrefix, f.lastHistoryPage, f.lastHistoryPageSize = ref, prefix, page, pageSize
+	return analysis.HistoryPage{Items: []analysis.HistoryItem{{
+		Run: domain.AnalysisRun{
+			AnalysisRunID: "run-history-1", RunType: domain.RunTypeFullAnalysis, WorkloadRef: ref,
+			StartedAt: time.Date(2026, 10, 20, 10, 0, 0, 0, time.UTC), Status: domain.RunStatusPartial,
+		}, SnapshotAvailable: true,
+	}}, TotalCount: 1, Page: page, PageSize: pageSize}, nil
 }
 
 func (f *fakeAPI) Create(_ context.Context, req analysis.CreateRequest) (analysis.CreateResult, error) {
@@ -85,7 +116,8 @@ func (f *fakeAPI) Get(_ context.Context, runID string) (domain.AnalysisRun, erro
 	return f.run, nil
 }
 
-func (f *fakeAPI) Profile(_ context.Context, _ domain.WorkloadRef) (analysis.ProfileSkeleton, error) {
+func (f *fakeAPI) Profile(_ context.Context, ref domain.WorkloadRef) (analysis.ProfileSkeleton, error) {
+	f.lastProfileRef = ref
 	if f.profileErr != nil {
 		return analysis.ProfileSkeleton{}, f.profileErr
 	}
@@ -102,6 +134,13 @@ func (f *fakeAPI) ProfileByRun(_ context.Context, runID string) (analysis.Profil
 		profile.Q4Scan = f.q4Analysis
 	}
 	return profile, nil
+}
+
+func (f *fakeAPI) ProfileForWorkloadRun(ctx context.Context, ref domain.WorkloadRef, runID string) (analysis.ProfileSkeleton, error) {
+	if f.profile.Profile.WorkloadRef.LogicalKey() != ref.LogicalKey() || f.profile.AnalysisRunID != runID {
+		return analysis.ProfileSkeleton{}, analysis.ErrRunNotFound
+	}
+	return f.ProfileByRun(ctx, runID)
 }
 
 // paymentRef 返回比赛主角 Workload 引用。
@@ -692,8 +731,10 @@ func TestErrorResponseShape(t *testing.T) {
 // TestProfileEndpointWithAnalysisRunQuery 验证按运行 ID 读取 Profile。
 func TestProfileEndpointWithAnalysisRunQuery(t *testing.T) {
 	api := &fakeAPI{profile: sampleProfile()}
+	api.profile.Profile.WorkloadRef.UID = "uid-payment-1"
+	api.profile.AnalysisBasis = &domain.AnalysisBasis{WorkloadUID: "uid-payment-1"}
 
-	target := "/api/v1/workloads/demo-cluster/payment/Deployment/payment-api/profile?analysis_run_id=run_01J8ZN00000000000000000001"
+	target := "/api/v1/workloads/demo-cluster/payment/Deployment/payment-api/profile?analysis_run_id=run_01J8ZN00000000000000000001&workload_uid=uid-payment-1"
 	recorder := doRequest(t, newServer(api), http.MethodGet, target, "")
 
 	if recorder.Code != http.StatusOK {
@@ -701,6 +742,48 @@ func TestProfileEndpointWithAnalysisRunQuery(t *testing.T) {
 	}
 	if api.lastRunID != "run_01J8ZN00000000000000000001" {
 		t.Errorf("run id passed to service = %q", api.lastRunID)
+	}
+}
+
+func TestProfileEndpointRequiresUIDForHistoricalRun(t *testing.T) {
+	api := &fakeAPI{profile: sampleProfile()}
+	target := "/api/v1/workloads/demo-cluster/payment/Deployment/payment-api/profile?analysis_run_id=run_01J8ZN00000000000000000001"
+	recorder := doRequest(t, newServer(api), http.MethodGet, target, "")
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (body=%s)", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestLatestProfileEndpointPassesWorkloadUID(t *testing.T) {
+	api := &fakeAPI{profile: sampleProfile()}
+	target := "/api/v1/workloads/demo-cluster/payment/Deployment/payment-api/profile?workload_uid=uid-payment-1"
+	recorder := doRequest(t, newServer(api), http.MethodGet, target, "")
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", recorder.Code, recorder.Body.String())
+	}
+	if api.lastProfileRef.UID != "uid-payment-1" {
+		t.Fatalf("workload UID passed to Profile = %q, want uid-payment-1", api.lastProfileRef.UID)
+	}
+}
+
+func TestWorkloadAnalysisHistoryRequiresUIDAndUsesBoundedQuery(t *testing.T) {
+	api := &fakeAPI{}
+	base := "/api/v1/workloads/demo-cluster/payment/Deployment/payment-api/analysis-runs"
+	missingUID := doRequest(t, newServer(api), http.MethodGet, base, "")
+	if missingUID.Code != http.StatusBadRequest {
+		t.Fatalf("missing UID status = %d, want 400", missingUID.Code)
+	}
+
+	recorder := doRequest(t, newServer(api), http.MethodGet,
+		base+"?workload_uid=uid-payment-1&run_id_prefix=run_01&page=2&page_size=5", "")
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", recorder.Code, recorder.Body.String())
+	}
+	if api.lastHistoryRef.UID != "uid-payment-1" || api.lastHistoryPrefix != "run_01" || api.lastHistoryPage != 2 || api.lastHistoryPageSize != 5 {
+		t.Fatalf("history query was not passed intact: ref=%+v prefix=%q page=%d size=%d", api.lastHistoryRef, api.lastHistoryPrefix, api.lastHistoryPage, api.lastHistoryPageSize)
+	}
+	if !strings.Contains(recorder.Body.String(), `"snapshot_available":true`) || !strings.Contains(recorder.Body.String(), `"analysis_run_id":"run-history-1"`) {
+		t.Fatalf("history response omitted persisted metadata: %s", recorder.Body.String())
 	}
 }
 
@@ -734,6 +817,98 @@ func TestAgentEndpointRequiresIndependentBearerAndBindsRunFromPath(t *testing.T)
 	}
 	if !strings.Contains(got.Body.String(), `"ai_advisory":{"status":"UNVERIFIED","language":"zh-CN","text":"AI 自由说明"}`) {
 		t.Fatalf("additive AI advisory field was omitted from API response: %s", got.Body)
+	}
+}
+
+func TestAgentChatRequiresExistingBearerAndBindsValidatedScopeFromPath(t *testing.T) {
+	const bearer = "agent-chat-bearer-token"
+	fake := &fakeAgentAPI{record: agent.Record{
+		RequestID: "agent_chat_request", AnalysisRunID: "run_test", WorkloadUID: "workload-test", Status: "SUCCEEDED", AIGenerated: true, NonAuthoritative: true,
+		Result: &agent.Result{Summary: "Q5 非权威。", AIAdvisory: &agent.AIAdvisory{Status: "UNVERIFIED", Language: "zh-CN", Text: "建议人工复核。", Citations: []agent.Citation{{Kind: "FINDING", ID: "fnd_test"}}}},
+	}}
+	handler := httpapi.New(httpapi.Options{Agent: fake, AgentBearerToken: bearer}).Routes()
+	call := func(auth, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/analyses/run_test/agent/chat", strings.NewReader(body))
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		return response
+	}
+	if got := call("", `{"message":"问题"}`); got.Code != http.StatusUnauthorized || fake.chatCalls != 0 {
+		t.Fatalf("chat bypassed Bearer authentication: status=%d body=%s calls=%d", got.Code, got.Body, fake.chatCalls)
+	}
+	if got := call("Bearer wrong", `{"message":"问题"}`); got.Code != http.StatusUnauthorized || fake.chatCalls != 0 {
+		t.Fatalf("chat accepted an invalid Bearer token: status=%d body=%s", got.Code, got.Body)
+	}
+	if got := call("Bearer "+bearer, `{"message":"问题","analysis_run_id":"run_other"}`); got.Code != http.StatusBadRequest || fake.chatCalls != 0 {
+		t.Fatalf("client-supplied Run scope was accepted: status=%d body=%s", got.Code, got.Body)
+	}
+	got := call("Bearer "+bearer, `{"message":"Q2 有什么发现？","history":[{"role":"user","content":"上一轮问题"},{"role":"assistant","content":"未验证建议"}]}`)
+	if got.Code != http.StatusOK || fake.chatCalls != 1 || fake.runID != "run_test" || fake.chatMessage != "Q2 有什么发现？" || len(fake.chatHistory) != 2 {
+		t.Fatalf("authorized chat did not bind URL Run and preserve bounded history: status=%d body=%s fake=%+v", got.Code, got.Body, fake)
+	}
+	if !strings.Contains(got.Body.String(), `"advisory_status":"UNVERIFIED"`) || !strings.Contains(got.Body.String(), `"non_authoritative":true`) || !strings.Contains(got.Body.String(), `"scope_notice":"Q5 非权威。"`) {
+		t.Fatalf("chat response omitted non-authoritative scope contract: %s", got.Body)
+	}
+}
+
+func TestAgentChatBYOKUsesSameOriginLoopbackAndTransportChecks(t *testing.T) {
+	const bearer = "agent-chat-bearer-token"
+	const providerKey = "deepseek-chat-provider-key"
+	fake := &fakeAgentAPI{record: agent.Record{RequestID: "agent_chat_byok", AnalysisRunID: "run_test", Status: "SUCCEEDED", AIGenerated: true, NonAuthoritative: true}}
+	handler := httpapi.New(httpapi.Options{Agent: fake, AgentBearerToken: bearer}).Routes()
+	call := func(remote, host string, secure bool) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(httpapi.AgentChatRequest{Message: "问题", ProviderAPIKey: providerKey})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/analyses/run_test/agent/chat", strings.NewReader(string(body)))
+		req.RemoteAddr, req.Host = remote, host
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		if secure {
+			req.TLS = &tls.ConnectionState{}
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		return response
+	}
+	if got := call("203.0.113.50:5100", "api.example.com", false); got.Code != http.StatusForbidden || fake.chatCalls != 0 {
+		t.Fatalf("remote plaintext BYOK was accepted: status=%d body=%s", got.Code, got.Body)
+	}
+	if got := call("127.0.0.1:5100", "localhost:8080", false); got.Code != http.StatusOK || fake.chatCalls != 1 || fake.chatProviderKey != providerKey {
+		t.Fatalf("loopback BYOK failed: status=%d body=%s calls=%d", got.Code, got.Body, fake.chatCalls)
+	}
+	if got := call("203.0.113.50:5100", "api.example.com", true); got.Code != http.StatusOK || fake.chatCalls != 2 {
+		t.Fatalf("TLS BYOK failed: status=%d body=%s calls=%d", got.Code, got.Body, fake.chatCalls)
+	}
+	if strings.Contains(fake.record.RequestID, providerKey) {
+		t.Fatal("test audit record unexpectedly contains Provider credentials")
+	}
+}
+
+func TestAgentChatLocalDemoRequiresSameOriginLoopback(t *testing.T) {
+	fake := &fakeAgentAPI{record: agent.Record{RequestID: "agent_chat_local", Status: "SUCCEEDED", AIGenerated: true, NonAuthoritative: true}}
+	handler := httpapi.New(httpapi.Options{Agent: fake, AgentLocalDemoMode: true}).Routes()
+	call := func(remote, host, origin, marker string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/analyses/run_test/agent/chat", strings.NewReader(`{"message":"问题"}`))
+		req.RemoteAddr, req.Host = remote, host
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if marker != "" {
+			req.Header.Set("X-KGF-Agent-Request", marker)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		return response
+	}
+	if got := call("203.0.113.9:5100", "localhost:5173", "http://localhost:5173", "browser"); got.Code != http.StatusForbidden || fake.chatCalls != 0 {
+		t.Fatalf("remote client passed local demo guard: status=%d body=%s", got.Code, got.Body)
+	}
+	if got := call("127.0.0.1:5100", "localhost:5173", "http://localhost:5174", "browser"); got.Code != http.StatusForbidden || fake.chatCalls != 0 {
+		t.Fatalf("cross-origin request passed local demo guard: status=%d body=%s", got.Code, got.Body)
+	}
+	if got := call("127.0.0.1:5100", "localhost:5173", "http://localhost:5173", "browser"); got.Code != http.StatusOK || fake.chatCalls != 1 {
+		t.Fatalf("same-origin loopback request was rejected: status=%d body=%s", got.Code, got.Body)
 	}
 }
 
@@ -786,6 +961,53 @@ func TestAgentBYOKRequiresAgentBearerAndTLSOrLoopback(t *testing.T) {
 	response := call("Bearer "+bearer, "127.0.0.1:5100", false, providerKey, "", "localhost:8080")
 	if strings.Contains(response.Body.String(), providerKey) || strings.Contains(response.Body.String(), bearer) {
 		t.Fatalf("Agent response leaked credentials: %s", response.Body)
+	}
+}
+
+func TestAgentLocalDemoRequiresLoopbackSameOriginBrowserRequest(t *testing.T) {
+	const providerKey = "deepseek-provider-key-secret"
+	fake := &fakeAgentAPI{record: agent.Record{RequestID: "agent_local_demo", AnalysisRunID: "run_test", Status: "SUCCEEDED", AIGenerated: true, NonAuthoritative: true}}
+	handler := httpapi.New(httpapi.Options{Agent: fake, AgentLocalDemoMode: true}).Routes()
+	call := func(remote, host, origin, fetchSite, marker string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"task": "EXPLAIN_POSTURE", "provider_api_key": providerKey})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/analyses/run_test/agent", strings.NewReader(string(body)))
+		req.RemoteAddr = remote
+		req.Host = host
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if fetchSite != "" {
+			req.Header.Set("Sec-Fetch-Site", fetchSite)
+		}
+		if marker != "" {
+			req.Header.Set("X-KGF-Agent-Request", marker)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		return response
+	}
+	blocked := []struct {
+		name, remote, host, origin, fetchSite, marker string
+	}{
+		{name: "missing origin", remote: "127.0.0.1:5100", host: "localhost:5173", marker: "browser"},
+		{name: "different origin port", remote: "127.0.0.1:5100", host: "localhost:5173", origin: "http://localhost:5174", marker: "browser"},
+		{name: "untrusted origin", remote: "127.0.0.1:5100", host: "localhost:5173", origin: "http://attacker.example", marker: "browser"},
+		{name: "remote client", remote: "203.0.113.20:5100", host: "localhost:5173", origin: "http://localhost:5173", marker: "browser"},
+		{name: "public host", remote: "127.0.0.1:5100", host: "api.example.com", origin: "http://api.example.com", marker: "browser"},
+		{name: "missing request marker", remote: "127.0.0.1:5100", host: "localhost:5173", origin: "http://localhost:5173"},
+		{name: "cross-site fetch metadata", remote: "127.0.0.1:5100", host: "localhost:5173", origin: "http://localhost:5173", fetchSite: "cross-site", marker: "browser"},
+	}
+	for _, tc := range blocked {
+		t.Run(tc.name, func(t *testing.T) {
+			got := call(tc.remote, tc.host, tc.origin, tc.fetchSite, tc.marker)
+			if got.Code != http.StatusForbidden || fake.byokCalls != 0 {
+				t.Fatalf("unsafe local Agent request passed: status=%d body=%s calls=%d", got.Code, got.Body, fake.byokCalls)
+			}
+		})
+	}
+	got := call("127.0.0.1:5100", "localhost:5173", "http://localhost:5173", "same-origin", "browser")
+	if got.Code != http.StatusOK || fake.byokCalls != 1 || fake.providerAPIKey != providerKey {
+		t.Fatalf("same-origin loopback BYOK request failed: status=%d body=%s calls=%d", got.Code, got.Body, fake.byokCalls)
 	}
 }
 

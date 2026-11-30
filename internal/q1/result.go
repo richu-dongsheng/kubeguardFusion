@@ -287,6 +287,7 @@ func safeDiagnostic(value string) string {
 		DiagnosticTrustScopeMismatch,
 		DiagnosticCosignUnavailable, DiagnosticCosignToolError, DiagnosticInvalidSeverity, DiagnosticUnknownSeverity, DiagnosticBasisMismatch,
 		DiagnosticNoVulnerabilityTargets, DiagnosticDatabaseMetadataMissing, DiagnosticDatabaseStale,
+		DiagnosticDatabaseUpdateFailed, DiagnosticDatabaseUpdateTimeout, DiagnosticDatabaseUpdateInProgress, DiagnosticDatabaseDownloadUnavailable, DiagnosticDatabaseVersionUnsupported,
 		"TRIVY_IDENTITY_MISMATCH", "TRIVY_CANCELLED", "COSIGN_TIMEOUT", "COSIGN_CANCELLED":
 		return value
 	default:

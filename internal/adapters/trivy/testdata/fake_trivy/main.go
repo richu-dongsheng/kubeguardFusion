@@ -4,21 +4,32 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
 func main() {
 	args := os.Args[1:]
+	cacheDir := ""
 	if len(args) > 0 && args[0] == "--cache-dir" {
-		if len(args) < 3 || !strings.Contains(args[1], "cache with spaces") {
+		if len(args) < 3 {
 			fmt.Fprintln(os.Stderr, "cache directory argument missing")
 			os.Exit(2)
 		}
+		cacheDir = args[1]
 		args = args[2:]
 	}
+	if cacheDir != "" {
+		_ = os.MkdirAll(cacheDir, 0700)
+		_ = appendLine(filepath.Join(cacheDir, "calls.log"), strings.Join(args, " "))
+	}
 	if len(args) == 1 && args[0] == "--version" {
-		fmt.Printf("Version: 0.75.0\nVulnerability DB:\n  Version: 2\n  UpdatedAt: %s\n", time.Now().UTC().Format(time.RFC3339Nano))
+		printVersion(cacheDir)
+		return
+	}
+	if len(args) > 0 && args[0] == "image" && contains(args, "--download-db-only") {
+		updateDatabase(cacheDir)
 		return
 	}
 	target := ""
@@ -52,6 +63,95 @@ func main() {
 	default:
 		writeReport(target)
 	}
+}
+
+func printVersion(cacheDir string) {
+	state := readState(cacheDir)
+	fmt.Print("Version: 0.75.0\n")
+	if state == "missing" {
+		return
+	}
+	updatedAt := time.Now().UTC().Add(-time.Minute)
+	if state == "stale" || state == "stale-after-update" || state == "update-failure" || state == "network-failure" || state == "update-timeout" || state == "update-slow" {
+		updatedAt = updatedAt.Add(-48 * time.Hour)
+	}
+	databaseVersion := "2"
+	if state == "unsupported" || state == "unsupported-after-update" {
+		databaseVersion = "99"
+	}
+	nextUpdate := updatedAt.Add(24 * time.Hour)
+	downloadedAt := time.Now().UTC().Add(-2 * time.Minute)
+	fmt.Printf("Vulnerability DB:\n  Version: %s\n  UpdatedAt: %s\n  NextUpdate: %s\n  DownloadedAt: %s\n",
+		databaseVersion, updatedAt.Format(time.RFC3339Nano), nextUpdate.Format(time.RFC3339Nano), downloadedAt.Format(time.RFC3339Nano))
+}
+
+func updateDatabase(cacheDir string) {
+	if cacheDir == "" {
+		fmt.Fprintln(os.Stderr, "cache directory argument missing")
+		os.Exit(2)
+	}
+	state := readState(cacheDir)
+	count := readUpdateCount(cacheDir) + 1
+	_ = os.WriteFile(filepath.Join(cacheDir, "update-count"), []byte(fmt.Sprint(count)), 0600)
+	switch state {
+	case "update-failure":
+		fmt.Fprintln(os.Stderr, "database update failed")
+		os.Exit(1)
+	case "network-failure":
+		fmt.Fprintln(os.Stderr, "failed to connect: no such host")
+		os.Exit(1)
+	case "update-timeout":
+		time.Sleep(5 * time.Second)
+	case "update-slow":
+		time.Sleep(300 * time.Millisecond)
+		_ = os.WriteFile(filepath.Join(cacheDir, "fake-db-state"), []byte("fresh"), 0600)
+	case "stale-after-update":
+		return
+	case "unsupported-after-update":
+		return
+	default:
+		_ = os.WriteFile(filepath.Join(cacheDir, "fake-db-state"), []byte("fresh"), 0600)
+	}
+}
+
+func readState(cacheDir string) string {
+	if cacheDir == "" {
+		return "fresh"
+	}
+	data, err := os.ReadFile(filepath.Join(cacheDir, "fake-db-state"))
+	if err != nil {
+		return "fresh"
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func readUpdateCount(cacheDir string) int {
+	data, err := os.ReadFile(filepath.Join(cacheDir, "update-count"))
+	if err != nil {
+		return 0
+	}
+	var count int
+	_, _ = fmt.Sscan(string(data), &count)
+	return count
+}
+
+func appendLine(path, line string) error {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	_, err = fmt.Fprintln(file, line)
+	return err
+}
+
+func contains(values []string, value string) bool {
+	for _, candidate := range values {
+		if candidate == value {
+			return true
+		}
+	}
+	return false
 }
 
 func writeReport(target string) {

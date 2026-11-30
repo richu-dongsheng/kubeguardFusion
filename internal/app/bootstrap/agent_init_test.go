@@ -66,6 +66,46 @@ func TestInitAgentWithoutProviderEnvironmentKeyAllowsRequestScopedDeepSeekKey(t 
 	}
 }
 
+func TestInitAgentLocalDemoDoesNotRequirePlatformOrServerProviderCredentials(t *testing.T) {
+	store, err := sqlite.Open(context.Background(), sqlite.Options{Path: filepath.Join(t.TempDir(), "agent-local-demo.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cfg := config.Default()
+	cfg.Agent.Enabled = true
+	cfg.Agent.LocalDemoMode = true
+	cfg.Agent.ProviderURL = "https://api.deepseek.com"
+	cfg.Agent.ProviderModel = "deepseek-flash"
+	cfg.Agent.ProviderAllowedDomains = []string{"api.deepseek.com"}
+	cfg.Agent.ProviderAPIKeyEnv = ""
+	cfg.Agent.APIBearerTokenEnv = ""
+	app := &App{Config: cfg, Analysis: &analysis.Service{}, SQLite: store}
+	if err := app.initAgent(); err != nil {
+		t.Fatalf("loopback demo Agent initialization: %v", err)
+	}
+	if app.Agent == nil || app.AgentBearerToken != "" {
+		t.Fatal("local demo Agent should initialize without storing a server or platform token")
+	}
+}
+
+func TestInitAgentLocalDemoRejectsNonLoopbackServerBind(t *testing.T) {
+	cfg := config.Default()
+	cfg.Agent.Enabled = true
+	cfg.Agent.LocalDemoMode = true
+	cfg.Agent.ProviderURL = "https://api.deepseek.com"
+	cfg.Agent.ProviderModel = "deepseek-flash"
+	cfg.Agent.ProviderAllowedDomains = []string{"api.deepseek.com"}
+	cfg.Agent.ProviderAPIKeyEnv = ""
+	cfg.Agent.APIBearerTokenEnv = ""
+	cfg.Server.Host = "0.0.0.0"
+	app := &App{Config: cfg}
+	err := app.initAgent()
+	if err == nil || agentInitDiagnostic(err).Code != "AGENT_LOCAL_DEMO_REQUIRES_LOOPBACK" {
+		t.Fatalf("non-loopback bind must reject local Agent mode with a fixed diagnosis, got %v", err)
+	}
+}
+
 func TestInitAgentDiagnosticsDoNotContainSecrets(t *testing.T) {
 	store, err := sqlite.Open(context.Background(), sqlite.Options{Path: filepath.Join(t.TempDir(), "agent.db")})
 	if err != nil {

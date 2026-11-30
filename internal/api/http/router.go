@@ -23,6 +23,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/agent"
@@ -37,10 +39,12 @@ import (
 // 也让 HTTP 层可以在没有真实集群的情况下被完整测试。
 type AnalysisAPI interface {
 	ListWorkloads(ctx context.Context, namespace string) ([]workload.Discovery, error)
+	ListHistory(ctx context.Context, ref domain.WorkloadRef, runIDPrefix string, page, pageSize int) (analysis.HistoryPage, error)
 	Create(ctx context.Context, req analysis.CreateRequest) (analysis.CreateResult, error)
 	Get(ctx context.Context, analysisRunID string) (domain.AnalysisRun, error)
 	Profile(ctx context.Context, ref domain.WorkloadRef) (analysis.ProfileSkeleton, error)
 	ProfileByRun(ctx context.Context, analysisRunID string) (analysis.ProfileSkeleton, error)
+	ProfileForWorkloadRun(ctx context.Context, ref domain.WorkloadRef, analysisRunID string) (analysis.ProfileSkeleton, error)
 }
 
 // Options 配置 HTTP Handler。
@@ -51,6 +55,9 @@ type Options struct {
 	Agent AgentAPI
 	// AgentBearerToken is independent from any Provider API key.
 	AgentBearerToken string
+	// AgentLocalDemoMode enables the loopback-only, same-origin browser
+	// authentication path. It is intended only for a locally bound demo server.
+	AgentLocalDemoMode bool
 	// Response is the trusted, operator-controlled response gateway. It is
 	// independent from the read-only Agent service.
 	Response ResponseGateway
@@ -70,11 +77,20 @@ type AgentAPIWithProviderAPIKey interface {
 	AnalyzeWithProviderAPIKey(context.Context, string, agent.Task, string) (agent.Record, error)
 }
 
+type AgentChatAPI interface {
+	Chat(context.Context, string, string, []agent.ChatMessage) (agent.Record, error)
+}
+
+type AgentChatAPIWithProviderAPIKey interface {
+	ChatWithProviderAPIKey(context.Context, string, string, []agent.ChatMessage, string) (agent.Record, error)
+}
+
 // Handlers 持有 HTTP 层依赖。
 type Handlers struct {
 	api                 AnalysisAPI
 	agent               AgentAPI
 	agentBearerToken    string
+	agentLocalDemoMode  bool
 	response            ResponseGateway
 	operatorBearerToken string
 	logger              *slog.Logger
@@ -86,7 +102,7 @@ func New(opts Options) *Handlers {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Handlers{api: opts.API, agent: opts.Agent, agentBearerToken: opts.AgentBearerToken, response: opts.Response, operatorBearerToken: opts.OperatorBearerToken, logger: logger}
+	return &Handlers{api: opts.API, agent: opts.Agent, agentBearerToken: opts.AgentBearerToken, agentLocalDemoMode: opts.AgentLocalDemoMode, response: opts.Response, operatorBearerToken: opts.OperatorBearerToken, logger: logger}
 }
 
 // Routes 返回挂载了 API 路径的 mux。
@@ -161,7 +177,7 @@ func (h *Handlers) handleWorkloadProfile(w http.ResponseWriter, r *http.Request)
 	}
 
 	segments := splitPath(strings.TrimPrefix(r.URL.Path, "/api/v1/workloads/"))
-	if len(segments) != 5 || segments[4] != "profile" {
+	if len(segments) != 5 {
 		writeError(w, http.StatusNotFound, "unknown path")
 		return
 	}
@@ -171,6 +187,15 @@ func (h *Handlers) handleWorkloadProfile(w http.ResponseWriter, r *http.Request)
 		Namespace: segments[1],
 		Kind:      segments[2],
 		Name:      segments[3],
+		UID:       strings.TrimSpace(r.URL.Query().Get("workload_uid")),
+	}
+	if segments[4] == "analysis-runs" {
+		h.handleWorkloadAnalysisHistory(w, r, ref)
+		return
+	}
+	if segments[4] != "profile" {
+		writeError(w, http.StatusNotFound, "unknown path")
+		return
 	}
 
 	var (
@@ -178,7 +203,11 @@ func (h *Handlers) handleWorkloadProfile(w http.ResponseWriter, r *http.Request)
 		err     error
 	)
 	if runID := strings.TrimSpace(r.URL.Query().Get("analysis_run_id")); runID != "" {
-		profile, err = h.api.ProfileByRun(r.Context(), runID)
+		if ref.UID == "" {
+			writeError(w, http.StatusBadRequest, "workload_uid is required for historical Profile reads")
+			return
+		}
+		profile, err = h.api.ProfileForWorkloadRun(r.Context(), ref, runID)
 	} else {
 		profile, err = h.api.Profile(r.Context(), ref)
 	}
@@ -187,6 +216,71 @@ func (h *Handlers) handleWorkloadProfile(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, profile)
+}
+
+func (h *Handlers) handleWorkloadAnalysisHistory(w http.ResponseWriter, r *http.Request, ref domain.WorkloadRef) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if h.api == nil {
+		writeError(w, http.StatusServiceUnavailable, "analysis service is unavailable")
+		return
+	}
+	if ref.UID == "" {
+		writeError(w, http.StatusBadRequest, "workload_uid is required for AnalysisRun history")
+		return
+	}
+
+	query := r.URL.Query()
+	page, pageSize := 1, 10
+	var err error
+	if raw := query.Get("page"); raw != "" {
+		page, err = strconv.Atoi(raw)
+		if err != nil || page < 1 {
+			writeError(w, http.StatusBadRequest, "page must be a positive integer")
+			return
+		}
+	}
+	if raw := query.Get("page_size"); raw != "" {
+		pageSize, err = strconv.Atoi(raw)
+		if err != nil || pageSize < 1 || pageSize > analysis.MaxHistoryPageSize {
+			writeError(w, http.StatusBadRequest, "page_size must be between 1 and 100")
+			return
+		}
+	}
+	runIDPrefix := strings.TrimSpace(query.Get("run_id_prefix"))
+	if len([]rune(runIDPrefix)) > 128 {
+		writeError(w, http.StatusBadRequest, "run_id_prefix is too long")
+		return
+	}
+
+	pageResult, err := h.api.ListHistory(r.Context(), ref, runIDPrefix, page, pageSize)
+	if err != nil {
+		h.writeServiceError(w, r, err)
+		return
+	}
+	response := AnalysisRunHistoryResponse{
+		Items:      make([]AnalysisRunHistoryItem, 0, len(pageResult.Items)),
+		TotalCount: pageResult.TotalCount,
+		Page:       pageResult.Page,
+		PageSize:   pageResult.PageSize,
+	}
+	for _, item := range pageResult.Items {
+		run := item.Run
+		response.Items = append(response.Items, AnalysisRunHistoryItem{
+			AnalysisRunID:     run.AnalysisRunID,
+			RunType:           run.RunType,
+			WorkloadRef:       run.WorkloadRef,
+			StartedAt:         run.StartedAt,
+			CompletedAt:       run.CompletedAt,
+			Status:            run.Status,
+			StageStatuses:     run.StageStatuses,
+			FailureReason:     run.Error,
+			SnapshotAvailable: item.SnapshotAvailable,
+		})
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 // handleAnalyses 处理 POST /api/v1/analyses。
@@ -222,6 +316,10 @@ func (h *Handlers) handleAnalyses(w http.ResponseWriter, r *http.Request) {
 // handleAnalysisByID 处理 GET /api/v1/analyses/{id}。
 func (h *Handlers) handleAnalysisByID(w http.ResponseWriter, r *http.Request) {
 	segments := splitPath(strings.TrimPrefix(r.URL.Path, "/api/v1/analyses/"))
+	if len(segments) == 3 && segments[1] == "agent" && segments[2] == "chat" {
+		h.handleAgentChat(w, r, segments[0])
+		return
+	}
 	if len(segments) == 2 && segments[1] == "agent" {
 		h.handleAgent(w, r, segments[0])
 		return
@@ -290,19 +388,7 @@ func (h *Handlers) handleAgent(w http.ResponseWriter, r *http.Request, runID str
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if h.agent == nil || h.agentBearerToken == "" {
-		writeError(w, http.StatusServiceUnavailable, "read-only Agent is unavailable")
-		return
-	}
-	provided := strings.TrimSpace(r.Header.Get("Authorization"))
-	const prefix = "Bearer "
-	if !strings.HasPrefix(provided, prefix) {
-		writeError(w, http.StatusUnauthorized, "Agent bearer token is required")
-		return
-	}
-	providedToken := strings.TrimSpace(strings.TrimPrefix(provided, prefix))
-	if len(providedToken) != len(h.agentBearerToken) || subtle.ConstantTimeCompare([]byte(providedToken), []byte(h.agentBearerToken)) != 1 {
-		writeError(w, http.StatusUnauthorized, "Agent bearer token is invalid")
+	if !h.authorizeAgent(w, r) {
 		return
 	}
 	var request struct {
@@ -314,18 +400,18 @@ func (h *Handlers) handleAgent(w http.ResponseWriter, r *http.Request, runID str
 	decoder.DisallowUnknownFields()
 	decodeErr := decoder.Decode(&request)
 	var trailing any
-	if decodeErr != nil || decoder.Decode(&trailing) != io.EOF || !request.Task.Valid() {
+	if decodeErr != nil || decoder.Decode(&trailing) != io.EOF || !request.Task.Valid() || request.Task == agent.TaskChatAdvisory {
 		writeError(w, http.StatusBadRequest, "invalid Agent task")
 		return
 	}
 	var record agent.Record
 	var err error
 	if request.ProviderAPIKey != "" {
-		if strings.TrimSpace(request.ProviderAPIKey) == "" || len(request.ProviderAPIKey) > 8192 || strings.ContainsAny(request.ProviderAPIKey, "\r\n\x00") {
+		if !validProviderAPIKey(request.ProviderAPIKey) {
 			writeError(w, http.StatusBadRequest, "invalid Provider API key")
 			return
 		}
-		if r.TLS == nil && !(isLoopbackRemoteAddr(r.RemoteAddr) && isLocalRequestHost(r.Host)) {
+		if !providerKeyTransportAllowed(r) {
 			writeError(w, http.StatusForbidden, "Provider API keys require HTTPS or a localhost connection")
 			return
 		}
@@ -366,6 +452,131 @@ func (h *Handlers) handleAgent(w http.ResponseWriter, r *http.Request, runID str
 	writeJSON(w, http.StatusOK, record)
 }
 
+func (h *Handlers) handleAgentChat(w http.ResponseWriter, r *http.Request, runID string) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	if !h.authorizeAgent(w, r) {
+		return
+	}
+	chatAPI, ok := h.agent.(AgentChatAPI)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "read-only Agent chat is unavailable")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	var request AgentChatRequest
+	decodeErr := decoder.Decode(&request)
+	var trailing any
+	if decodeErr != nil || decoder.Decode(&trailing) != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid Agent chat request")
+		return
+	}
+	if request.ProviderAPIKey != "" {
+		if !validProviderAPIKey(request.ProviderAPIKey) {
+			writeError(w, http.StatusBadRequest, "invalid Provider API key")
+			return
+		}
+		if !providerKeyTransportAllowed(r) {
+			writeError(w, http.StatusForbidden, "Provider API keys require HTTPS or a localhost connection")
+			return
+		}
+		if len(request.ProviderAPIKey) == len(h.agentBearerToken) && subtle.ConstantTimeCompare([]byte(request.ProviderAPIKey), []byte(h.agentBearerToken)) == 1 {
+			writeError(w, http.StatusBadRequest, "Agent and Provider credentials must be different")
+			return
+		}
+		byok, supportsBYOK := h.agent.(AgentChatAPIWithProviderAPIKey)
+		if !supportsBYOK {
+			writeError(w, http.StatusBadRequest, "request-scoped Provider credentials are unavailable")
+			return
+		}
+		record, err := byok.ChatWithProviderAPIKey(r.Context(), runID, request.Message, request.History, request.ProviderAPIKey)
+		h.writeAgentChatResult(w, record, err)
+		return
+	}
+	record, err := chatAPI.Chat(r.Context(), runID, request.Message, request.History)
+	h.writeAgentChatResult(w, record, err)
+}
+
+func (h *Handlers) authorizeAgent(w http.ResponseWriter, r *http.Request) bool {
+	if h.agent == nil || (!h.agentLocalDemoMode && h.agentBearerToken == "") {
+		writeError(w, http.StatusServiceUnavailable, "read-only Agent is unavailable")
+		return false
+	}
+	if h.agentLocalDemoMode {
+		if !isSameOriginLoopbackAgentRequest(r) {
+			writeError(w, http.StatusForbidden, "local Agent requests require a same-origin loopback browser request")
+			return false
+		}
+		return true
+	}
+	provided := strings.TrimSpace(r.Header.Get("Authorization"))
+	const prefix = "Bearer "
+	if !strings.HasPrefix(provided, prefix) {
+		writeError(w, http.StatusUnauthorized, "Agent bearer token is required")
+		return false
+	}
+	providedToken := strings.TrimSpace(strings.TrimPrefix(provided, prefix))
+	if len(providedToken) != len(h.agentBearerToken) || subtle.ConstantTimeCompare([]byte(providedToken), []byte(h.agentBearerToken)) != 1 {
+		writeError(w, http.StatusUnauthorized, "Agent bearer token is invalid")
+		return false
+	}
+	return true
+}
+
+func validProviderAPIKey(key string) bool {
+	return strings.TrimSpace(key) != "" && len(key) <= 8192 && !strings.ContainsAny(key, "\r\n\x00")
+}
+
+func providerKeyTransportAllowed(r *http.Request) bool {
+	return r != nil && (r.TLS != nil || (isLoopbackRemoteAddr(r.RemoteAddr) && isLocalRequestHost(r.Host)))
+}
+
+func (h *Handlers) writeAgentChatResult(w http.ResponseWriter, record agent.Record, err error) {
+	if err != nil {
+		if record.RequestID != "" {
+			writeJSON(w, http.StatusUnprocessableEntity, toAgentChatResponse(record))
+			return
+		}
+		switch {
+		case errors.Is(err, agent.ErrInvalidRequest):
+			writeError(w, http.StatusBadRequest, "invalid Agent chat request")
+		case errors.Is(err, agent.ErrRunUnavailable):
+			writeError(w, http.StatusNotFound, "analysis run is unavailable")
+		case errors.Is(err, agent.ErrScopeMismatch):
+			writeError(w, http.StatusConflict, "analysis identity or basis validation failed")
+		case errors.Is(err, agent.ErrPersistence):
+			writeError(w, http.StatusInternalServerError, "Agent audit persistence failed")
+		case errors.Is(err, agent.ErrUnavailable):
+			writeError(w, http.StatusServiceUnavailable, "read-only Agent chat is unavailable")
+		default:
+			writeError(w, http.StatusUnprocessableEntity, "Agent chat failed")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, toAgentChatResponse(record))
+}
+
+func toAgentChatResponse(record agent.Record) AgentChatResponse {
+	response := AgentChatResponse{
+		RequestID: record.RequestID, AnalysisRunID: record.AnalysisRunID, WorkloadUID: record.WorkloadUID,
+		Status: record.Status, Citations: []agent.Citation{}, AdvisoryStatus: agent.AIAdvisoryStatusUnverified,
+		Usage: record.Usage, ErrorCode: record.ErrorCode, AIGenerated: record.AIGenerated, NonAuthoritative: record.NonAuthoritative,
+	}
+	if record.Result != nil {
+		response.ScopeNotice = record.Result.Summary
+		if advisory := record.Result.AIAdvisory; advisory != nil {
+			response.Answer = advisory.Text
+			response.Citations = append(response.Citations[:0], advisory.Citations...)
+			response.AdvisoryStatus = advisory.Status
+		}
+	}
+	return response
+}
+
 func isLoopbackRemoteAddr(remoteAddr string) bool {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
@@ -373,6 +584,66 @@ func isLoopbackRemoteAddr(remoteAddr string) bool {
 	}
 	ip := net.ParseIP(strings.Trim(host, "[]"))
 	return ip != nil && ip.IsLoopback()
+}
+
+func isSameOriginLoopbackAgentRequest(r *http.Request) bool {
+	if r == nil || !isLoopbackRemoteAddr(r.RemoteAddr) || !isLocalRequestHost(r.Host) ||
+		r.Header.Get("X-KGF-Agent-Request") != "browser" {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Opaque != "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		(parsed.Path != "" && parsed.Path != "/") || parsed.Host == "" {
+		return false
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if !strings.EqualFold(parsed.Scheme, scheme) || !isLocalRequestHost(parsed.Host) || !sameOriginAuthority(parsed.Host, r.Host, scheme) {
+		return false
+	}
+	if fetchSite := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); fetchSite != "" && !strings.EqualFold(fetchSite, "same-origin") {
+		return false
+	}
+	return true
+}
+
+func sameOriginAuthority(left, right, scheme string) bool {
+	leftHost, leftPort, leftOK := parseOriginAuthority(left, scheme)
+	rightHost, rightPort, rightOK := parseOriginAuthority(right, scheme)
+	return leftOK && rightOK && leftHost == rightHost && leftPort == rightPort
+}
+
+func parseOriginAuthority(authority, scheme string) (host, port string, ok bool) {
+	parsed, err := url.Parse("//" + authority)
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", "", false
+	}
+	host = strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	port = parsed.Port()
+	if port == "" {
+		if strings.HasSuffix(parsed.Host, ":") {
+			return "", "", false
+		}
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		default:
+			return "", "", false
+		}
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return "", "", false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	}
+	return host, strconv.Itoa(portNumber), true
 }
 
 func isLocalRequestHost(hostport string) bool {
@@ -395,6 +666,10 @@ func isLocalRequestHost(hostport string) bool {
 // 其余一律返回通用文案，内部细节只进日志。
 func (h *Handlers) writeServiceError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, analysis.ErrInvalidHistoryRequest):
+		writeError(w, http.StatusBadRequest, "invalid AnalysisRun history request")
+	case errors.Is(err, analysis.ErrHistoryUnavailable):
+		writeError(w, http.StatusServiceUnavailable, "AnalysisRun history is unavailable")
 	case errors.Is(err, analysis.ErrInvalidRequest):
 		writeError(w, http.StatusBadRequest, "invalid request: workload cluster, namespace, kind and name are required")
 	case errors.Is(err, analysis.ErrWorkloadNotFound):

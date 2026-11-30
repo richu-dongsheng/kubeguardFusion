@@ -33,14 +33,20 @@ const (
 	DefaultServerHost = "127.0.0.1"
 	DefaultServerPort = 8080
 
-	DefaultSQLitePath  = "./var/kubeguard-fusion.db"
-	DefaultEvidenceDir = "./var/evidence"
+	DefaultSQLitePath                  = "./var/kubeguard-fusion.db"
+	DefaultEvidenceDir                 = "./var/evidence"
+	DefaultTrivyDBCheckIntervalSeconds = 12 * 60 * 60
 
 	// DefaultEvidenceMaxBytes bounds a single raw artifact. Raw tool output can
 	// be large, but unbounded writes into the evidence store are a denial-of-
 	// service risk for a competition box.
 	DefaultEvidenceMaxBytes int64 = 64 << 20 // 64 MiB
 )
+
+var defaultTrivyDBRepositories = []string{
+	"ghcr.io/aquasecurity/trivy-db:2",
+	"mirror.gcr.io/aquasec/trivy-db:2",
+}
 
 // Config is the root application configuration.
 type Config struct {
@@ -141,6 +147,8 @@ type Q2Config struct {
 type Q1Config struct {
 	TrivyExecutable                string   `yaml:"trivy_executable"`
 	TrivyCacheDir                  string   `yaml:"trivy_cache_dir"`
+	TrivyDBCheckIntervalSeconds    int      `yaml:"trivy_db_check_interval_seconds"`
+	TrivyDBRepositories            []string `yaml:"trivy_db_repositories"`
 	CosignExecutable               string   `yaml:"cosign_executable"`
 	CosignPublicKeyPath            string   `yaml:"cosign_public_key_path"`
 	CertificateIdentity            string   `yaml:"certificate_identity"`
@@ -173,10 +181,16 @@ type HubbleConfig struct {
 
 func (c HubbleConfig) Configured() bool { return c.Enabled }
 
-// AgentConfig enables the explicitly opt-in, read-only LLM assistant. Secret
-// values are read only from the named environment variables at bootstrap.
+// AgentConfig enables the explicitly opt-in, read-only LLM assistant. Normal
+// mode reads platform/provider fallback secrets from named environment
+// variables at bootstrap; local demo mode accepts only request-scoped provider
+// keys and does not read either environment variable.
 type AgentConfig struct {
-	Enabled                bool     `yaml:"enabled"`
+	Enabled bool `yaml:"enabled"`
+	// LocalDemoMode removes the independent Agent bearer credential only for a
+	// server explicitly bound to a loopback IP. The HTTP layer additionally
+	// requires a same-origin browser request.
+	LocalDemoMode          bool     `yaml:"local_demo_mode"`
 	ProviderURL            string   `yaml:"provider_url"`
 	ProviderModel          string   `yaml:"provider_model"`
 	ProviderAllowedDomains []string `yaml:"provider_allowed_domains"`
@@ -248,6 +262,10 @@ func Default() Config {
 			EvidenceDir: DefaultEvidenceDir,
 		},
 		Cluster: ClusterConfig{},
+		Q1: Q1Config{
+			TrivyDBCheckIntervalSeconds: DefaultTrivyDBCheckIntervalSeconds,
+			TrivyDBRepositories:         append([]string(nil), defaultTrivyDBRepositories...),
+		},
 		EvidenceStore: EvidenceStoreConfig{
 			MaxBytes: DefaultEvidenceMaxBytes,
 		},
@@ -386,6 +404,22 @@ func (c Config) Validate() error {
 		strings.ContainsRune(c.Q1.CosignRepository, '\x00') {
 		return errors.New("config: q1 settings contain an invalid character")
 	}
+	if c.Q1.TrivyDBCheckIntervalSeconds < 0 || c.Q1.TrivyDBCheckIntervalSeconds > 30*24*60*60 {
+		return errors.New("config: q1.trivy_db_check_interval_seconds must be between 0 and 30 days")
+	}
+	if len(c.Q1.TrivyDBRepositories) > 8 {
+		return errors.New("config: q1.trivy_db_repositories accepts at most 8 entries")
+	}
+	seenTrivyDBRepositories := make(map[string]struct{}, len(c.Q1.TrivyDBRepositories))
+	for _, repository := range c.Q1.TrivyDBRepositories {
+		if !validTrivyDBRepository(repository) {
+			return errors.New("config: q1.trivy_db_repositories entries must be exact OCI repository references")
+		}
+		if _, duplicate := seenTrivyDBRepositories[repository]; duplicate {
+			return errors.New("config: q1.trivy_db_repositories entries must be unique")
+		}
+		seenTrivyDBRepositories[repository] = struct{}{}
+	}
 	if strings.TrimSpace(c.Q4.RuntimeImportDir) == "" || strings.ContainsRune(c.Q4.RuntimeImportDir, '\x00') {
 		return errors.New("config: q4.runtime_import_dir must be a valid directory path")
 	}
@@ -433,7 +467,7 @@ func (c AgentConfig) Validate() error {
 	if strings.TrimSpace(c.ProviderURL) == "" || strings.TrimSpace(c.ProviderModel) == "" || len(c.ProviderModel) > 128 || strings.ContainsAny(c.ProviderModel, "\r\n\x00") {
 		return errors.New("config: agent requires provider_url and provider_model when enabled")
 	}
-	if strings.TrimSpace(c.APIBearerTokenEnv) == "" || (strings.TrimSpace(c.ProviderAPIKeyEnv) != "" && c.ProviderAPIKeyEnv == c.APIBearerTokenEnv) {
+	if !c.LocalDemoMode && (strings.TrimSpace(c.APIBearerTokenEnv) == "" || (strings.TrimSpace(c.ProviderAPIKeyEnv) != "" && c.ProviderAPIKeyEnv == c.APIBearerTokenEnv)) {
 		return errors.New("config: agent requires an api_bearer_token_env distinct from any configured provider_api_key_env")
 	}
 	for _, name := range []string{c.ProviderAPIKeyEnv, c.APIBearerTokenEnv} {
@@ -476,6 +510,14 @@ func (c AgentConfig) Validate() error {
 		}
 	}
 	return nil
+}
+
+// IsLoopbackListenHost accepts only literal loopback IP addresses for the
+// unauthenticated local demo mode. Hostnames are deliberately rejected to
+// avoid DNS rebinding and resolver-dependent bind behavior.
+func IsLoopbackListenHost(host string) bool {
+	ip := net.ParseIP(strings.TrimSpace(host))
+	return ip != nil && ip.IsLoopback()
 }
 
 func validEnvName(value string) bool {
@@ -763,6 +805,10 @@ func validRegistryRepository(value string) bool {
 		}
 	}
 	return true
+}
+
+func validTrivyDBRepository(value string) bool {
+	return value == strings.TrimSpace(value) && !strings.Contains(value, ",") && validRegistryRepository(value)
 }
 
 func redactIfSet(v string) string {

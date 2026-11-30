@@ -14,6 +14,11 @@ import (
 // Q5 for current vulnerability assessments and their Trivy database snapshot.
 const DefaultVulnerabilityFreshnessMaxAge = 24 * time.Hour
 
+// SupportedTrivyDatabaseVersion is the vulnerability DB schema consumed by
+// the pinned competition Trivy release line. Update this only with a reviewed
+// Trivy compatibility change.
+const SupportedTrivyDatabaseVersion = "2"
+
 const (
 	ScanStatusCompleted = "COMPLETED"
 	ScanStatusPartial   = "PARTIAL"
@@ -30,27 +35,32 @@ const (
 )
 
 const (
-	DiagnosticIdentityUnresolved      = "IMAGE_IDENTITY_UNRESOLVED"
-	DiagnosticDeclaredDigestOnly      = "RUNTIME_IDENTITY_UNCONFIRMED"
-	DiagnosticRepositoryUnknown       = "IMAGE_REPOSITORY_UNKNOWN"
-	DiagnosticNoRunningImages         = "NO_RUNNING_IMAGES"
-	DiagnosticScannerUnavailable      = "TRIVY_UNAVAILABLE"
-	DiagnosticScanFailed              = "TRIVY_SCAN_FAILED"
-	DiagnosticDatabaseUnavailable     = "TRIVY_DB_UNAVAILABLE"
-	DiagnosticRegistryUnavailable     = "REGISTRY_UNAVAILABLE"
-	DiagnosticScanTimeout             = "TRIVY_TIMEOUT"
-	DiagnosticScanOutputTooLarge      = "TRIVY_OUTPUT_LIMIT"
-	DiagnosticTrustNotConfigured      = "COSIGN_TRUST_NOT_CONFIGURED"
-	DiagnosticTrustScopeMismatch      = "COSIGN_TRUST_SCOPE_MISMATCH"
-	DiagnosticSignatureFailed         = "COSIGN_VERIFY_FAILED"
-	DiagnosticCosignUnavailable       = "COSIGN_UNAVAILABLE"
-	DiagnosticCosignToolError         = "COSIGN_TOOL_ERROR"
-	DiagnosticInvalidSeverity         = "TRIVY_INVALID_SEVERITY"
-	DiagnosticUnknownSeverity         = "UNKNOWN_SEVERITY"
-	DiagnosticBasisMismatch           = "ANALYSIS_BASIS_MISMATCH"
-	DiagnosticNoVulnerabilityTargets  = "TRIVY_NO_VULNERABILITY_TARGETS"
-	DiagnosticDatabaseMetadataMissing = "TRIVY_DB_METADATA_MISSING"
-	DiagnosticDatabaseStale           = "TRIVY_DB_STALE"
+	DiagnosticIdentityUnresolved          = "IMAGE_IDENTITY_UNRESOLVED"
+	DiagnosticDeclaredDigestOnly          = "RUNTIME_IDENTITY_UNCONFIRMED"
+	DiagnosticRepositoryUnknown           = "IMAGE_REPOSITORY_UNKNOWN"
+	DiagnosticNoRunningImages             = "NO_RUNNING_IMAGES"
+	DiagnosticScannerUnavailable          = "TRIVY_UNAVAILABLE"
+	DiagnosticScanFailed                  = "TRIVY_SCAN_FAILED"
+	DiagnosticDatabaseUnavailable         = "TRIVY_DB_UNAVAILABLE"
+	DiagnosticRegistryUnavailable         = "REGISTRY_UNAVAILABLE"
+	DiagnosticScanTimeout                 = "TRIVY_TIMEOUT"
+	DiagnosticScanOutputTooLarge          = "TRIVY_OUTPUT_LIMIT"
+	DiagnosticTrustNotConfigured          = "COSIGN_TRUST_NOT_CONFIGURED"
+	DiagnosticTrustScopeMismatch          = "COSIGN_TRUST_SCOPE_MISMATCH"
+	DiagnosticSignatureFailed             = "COSIGN_VERIFY_FAILED"
+	DiagnosticCosignUnavailable           = "COSIGN_UNAVAILABLE"
+	DiagnosticCosignToolError             = "COSIGN_TOOL_ERROR"
+	DiagnosticInvalidSeverity             = "TRIVY_INVALID_SEVERITY"
+	DiagnosticUnknownSeverity             = "UNKNOWN_SEVERITY"
+	DiagnosticBasisMismatch               = "ANALYSIS_BASIS_MISMATCH"
+	DiagnosticNoVulnerabilityTargets      = "TRIVY_NO_VULNERABILITY_TARGETS"
+	DiagnosticDatabaseMetadataMissing     = "TRIVY_DB_METADATA_MISSING"
+	DiagnosticDatabaseStale               = "TRIVY_DB_STALE"
+	DiagnosticDatabaseUpdateFailed        = "TRIVY_DB_UPDATE_FAILED"
+	DiagnosticDatabaseUpdateTimeout       = "TRIVY_DB_UPDATE_TIMEOUT"
+	DiagnosticDatabaseUpdateInProgress    = "TRIVY_DB_UPDATE_IN_PROGRESS"
+	DiagnosticDatabaseDownloadUnavailable = "TRIVY_DB_DOWNLOAD_UNAVAILABLE"
+	DiagnosticDatabaseVersionUnsupported  = "TRIVY_DB_VERSION_UNSUPPORTED"
 )
 
 // ScannerMetadata is collected from the configured Trivy binary before image scans.

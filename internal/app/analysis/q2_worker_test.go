@@ -417,6 +417,9 @@ func TestAnalysisRunExposesOnlyAllowlistedQ1FailureDiagnostic(t *testing.T) {
 		want        string
 	}{
 		{name: "specific safe diagnostic", diagnostics: []q1module.Diagnostic{{Code: q1module.DiagnosticRegistryUnavailable}}, want: "Q1 scan failed: REGISTRY_UNAVAILABLE"},
+		{name: "database metadata missing diagnostic", diagnostics: []q1module.Diagnostic{{Code: q1module.DiagnosticDatabaseMetadataMissing}}, want: "Q1 scan failed: TRIVY_DB_METADATA_MISSING"},
+		{name: "stale database diagnostic", diagnostics: []q1module.Diagnostic{{Code: q1module.DiagnosticDatabaseStale}}, want: "Q1 scan failed: TRIVY_DB_STALE"},
+		{name: "database update in progress diagnostic", diagnostics: []q1module.Diagnostic{{Code: q1module.DiagnosticDatabaseUpdateInProgress}}, want: "Q1 scan failed: TRIVY_DB_UPDATE_IN_PROGRESS"},
 		{name: "unknown diagnostic falls back", diagnostics: []q1module.Diagnostic{{Code: "proxy=http://user:password@private.invalid"}}, want: "Trivy scan returned FAILED"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

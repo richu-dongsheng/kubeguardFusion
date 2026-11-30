@@ -96,6 +96,27 @@ func TestAgentAuditStoresIncompleteAdvisoryWithinOutputLimit(t *testing.T) {
 	}
 }
 
+func TestAgentAuditPersistsChatTurnWithoutPersistingClientHistory(t *testing.T) {
+	store := newStore(t)
+	ctx := context.Background()
+	const runID = "run_agent_chat_audit"
+	saveRunFor(t, store, runID)
+	record := agentRecord(runID, "agent_request_chat")
+	record.Task = agent.TaskChatAdvisory
+	record.Result.Summary = "此回答仅依据当前快照；Q5 非权威，不能据此认定安全。"
+	record.Result.AIAdvisory.Text = "建议人工复核已记录的 Finding。"
+	record.Result.AIAdvisory.Citations = []agent.Citation{{Kind: "FINDING", ID: "fnd_agent"}}
+	saved, err := store.AgentRuns().Save(ctx, record)
+	if err != nil {
+		t.Fatalf("save chat audit record: %v", err)
+	}
+	loaded, found, err := store.AgentRuns().GetByRequestID(ctx, record.RequestID)
+	if err != nil || !found || saved.Task != agent.TaskChatAdvisory || loaded.Task != agent.TaskChatAdvisory ||
+		len(loaded.Result.AIAdvisory.Citations) != 1 || loaded.Result.AIAdvisory.Citations[0].ID != "fnd_agent" {
+		t.Fatalf("chat audit record did not round-trip: found=%t err=%v record=%+v", found, err, loaded)
+	}
+}
+
 func agentRecord(runID, requestID string) agent.Record {
 	ref := paymentWorkload()
 	return agent.Record{

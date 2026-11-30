@@ -338,7 +338,7 @@ func risksForWithDefaultDiscovery(p Permission, defaultDiscoveryGrant bool) []Ri
 	mutates := mutatesNamed || mutatesCollection
 	var risks []Risk
 	if resourceInGroups([]string{""}, "secrets") && any(p.Verbs, "get", "list", "watch") {
-		risks = append(risks, Risk{ID: "Q3.RBAC.SECRET_READ", Title: "ServiceAccount 可读取 Secret", Reason: "绑定规则授予 secrets 的 get/list/watch 能力；该结论表示潜在权限，不证明已读取 Secret。", Severity: domain.RiskLevelHigh, Permission: p})
+		risks = append(risks, Risk{ID: "Q3.RBAC.SECRET_READ", Title: "ServiceAccount 可读取 Secret", Reason: secretReadReason(p), Severity: domain.RiskLevelHigh, Permission: p})
 	}
 	if resourceInGroups([]string{""}, "serviceaccounts/token") && verb("create") {
 		risks = append(risks, Risk{ID: "Q3.RBAC.SERVICEACCOUNT_TOKEN", Title: "ServiceAccount 可创建 ServiceAccount Token", Reason: "绑定规则授予 serviceaccounts/token create 能力。", Severity: domain.RiskLevelHigh, Permission: p})
@@ -375,6 +375,24 @@ func risksForWithDefaultDiscovery(p Permission, defaultDiscoveryGrant bool) []Ri
 		risks = append(risks, Risk{ID: "Q3.RBAC.WILDCARD", Title: "ServiceAccount 拥有通配 RBAC 权限", Reason: reason, Severity: severity, Permission: p})
 	}
 	return risks
+}
+
+func secretReadReason(permission Permission) string {
+	verbs := make([]string, 0, len(permission.Verbs))
+	seen := make(map[string]struct{}, len(permission.Verbs))
+	for _, verb := range permission.Verbs {
+		if _, ok := seen[verb]; ok {
+			continue
+		}
+		seen[verb] = struct{}{}
+		verbs = append(verbs, verb)
+	}
+	sort.Strings(verbs)
+	verbSummary := strings.Join(verbs, "/")
+	if _, wildcard := seen["*"]; wildcard {
+		verbSummary = "*（通配全部动词）"
+	}
+	return fmt.Sprintf("绑定规则授予 secrets 的 %s 能力；该结论表示潜在权限，不证明已读取 Secret。", verbSummary)
 }
 
 // isDefaultAPIDiscoveryGrant recognizes only the exact Kubernetes bootstrap

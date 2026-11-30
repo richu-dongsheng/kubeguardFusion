@@ -22,7 +22,9 @@ export default defineConfig({
     proxy: {
       '/api': {
         target: apiTarget,
-        changeOrigin: true,
+        // Preserve the browser's loopback Host so the local-demo Agent can
+        // verify that Origin and Host describe the same origin.
+        changeOrigin: false,
       },
       '/health': {
         target: apiTarget,

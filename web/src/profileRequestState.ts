@@ -4,7 +4,7 @@ export type ProfileLoadState = 'idle' | 'loading' | 'ready' | 'not-found' | 'err
 
 export function workloadKey(workload: WorkloadSummary): string {
   const ref = workload.workload_ref
-  return JSON.stringify([ref.cluster, ref.namespace, ref.kind, ref.name])
+  return JSON.stringify([ref.cluster, ref.namespace, ref.kind, ref.name, workload.uid || ref.uid || ''])
 }
 
 /** Prevent an older asynchronous response from replacing the selected workload's state. */

@@ -1268,6 +1268,67 @@ func TestProfileByRunStorageFailureIsNotReportedAsNotReady(t *testing.T) {
 	}
 }
 
+func TestHistoricalProfileRequiresExactWorkloadUIDAndRunScope(t *testing.T) {
+	h := newHarness(t, 1, 8)
+	created, err := h.service.Create(context.Background(), analysis.CreateRequest{Ref: testRef()})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	run, status := h.waitForStatus(t, created.AnalysisRunID, domain.RunStatusSucceeded, domain.RunStatusPartial, domain.RunStatusFailed)
+	if status == domain.RunStatusFailed {
+		t.Fatalf("fixture AnalysisRun failed: %s", run.Error)
+	}
+	if run.InputBasis == nil || run.InputBasis.WorkloadUID == "" {
+		t.Fatal("fixture AnalysisRun has no persisted Workload UID")
+	}
+
+	ref := run.WorkloadRef
+	ref.UID = run.InputBasis.WorkloadUID
+	profile, err := h.service.ProfileForWorkloadRun(context.Background(), ref, run.AnalysisRunID)
+	if err != nil {
+		t.Fatalf("ProfileForWorkloadRun: %v", err)
+	}
+	if profile.AnalysisRunID != run.AnalysisRunID || profile.Profile.WorkloadRef.LogicalKey() != ref.LogicalKey() {
+		t.Fatalf("historical profile identity mismatch: run=%q ref=%+v", profile.AnalysisRunID, profile.Profile.WorkloadRef)
+	}
+
+	recreatedRef := ref
+	recreatedRef.UID = "recreated-workload-uid"
+	if _, err := h.service.ProfileForWorkloadRun(context.Background(), recreatedRef, run.AnalysisRunID); !errors.Is(err, analysis.ErrRunNotFound) {
+		t.Fatalf("recreated Workload UID error = %v, want ErrRunNotFound", err)
+	}
+	otherName := ref
+	otherName.Name = "different-deployment"
+	if _, err := h.service.ProfileForWorkloadRun(context.Background(), otherName, run.AnalysisRunID); !errors.Is(err, analysis.ErrRunNotFound) {
+		t.Fatalf("different Workload identity error = %v, want ErrRunNotFound", err)
+	}
+}
+
+func TestHistoricalProfileDoesNotFallBackToLatestWhenRunSnapshotIsMissing(t *testing.T) {
+	h := newHarness(t, 1, 8)
+	created, err := h.service.Create(context.Background(), analysis.CreateRequest{Ref: testRef()})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	run, status := h.waitForStatus(t, created.AnalysisRunID, domain.RunStatusSucceeded, domain.RunStatusPartial, domain.RunStatusFailed)
+	if status == domain.RunStatusFailed || run.InputBasis == nil || run.InputBasis.WorkloadUID == "" {
+		t.Fatalf("fixture AnalysisRun is not usable: status=%s run=%+v", status, run)
+	}
+
+	ref := run.WorkloadRef
+	ref.UID = run.InputBasis.WorkloadUID
+	h.profiles.mu.Lock()
+	latest := h.profiles.byID[created.AnalysisRunID]
+	delete(h.profiles.byID, created.AnalysisRunID)
+	latest.AnalysisRunID = "different-latest-run"
+	h.profiles.byID[latest.AnalysisRunID] = latest
+	h.profiles.mu.Unlock()
+
+	if _, err := h.service.ProfileForWorkloadRun(context.Background(), ref, created.AnalysisRunID); !errors.Is(err, analysis.ErrProfileNotReady) {
+		t.Fatalf("missing historical snapshot error = %v, want ErrProfileNotReady", err)
+	}
+}
+
 // TestGetUnknownRunReturnsNotFound 验证查询不存在的运行报 404 语义错误。
 func TestGetUnknownRunReturnsNotFound(t *testing.T) {
 	h := newHarness(t, 1, 8)

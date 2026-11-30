@@ -163,6 +163,7 @@ func TestAnalyzerRequiresFreshTrivyDatabaseMetadata(t *testing.T) {
 		want string
 	}{
 		{name: "missing metadata", meta: ScannerMetadata{Version: "0.75.0"}, want: DiagnosticDatabaseMetadataMissing},
+		{name: "unsupported DB schema", meta: ScannerMetadata{Version: "0.75.0", DatabaseVersion: "99", DatabaseUpdatedAt: time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano)}, want: DiagnosticDatabaseVersionUnsupported},
 		{name: "expired database", meta: func() ScannerMetadata {
 			m := validScannerMetadata()
 			m.DatabaseUpdatedAt = time.Now().UTC().Add(-DefaultVulnerabilityFreshnessMaxAge - time.Second).Format(time.RFC3339Nano)

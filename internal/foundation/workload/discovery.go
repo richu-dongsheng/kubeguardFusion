@@ -30,12 +30,14 @@ import (
 // 这里使用字符串常量而不是枚举，是为了让“不支持”成为一种显式运行时判断：
 // 未来扩展 Workload kind 时不需要改动已冻结的 Domain 枚举。
 const (
-	WorkloadKindDeployment  = "Deployment"
-	WorkloadKindReplicaSet  = "ReplicaSet"
-	WorkloadKindStatefulSet = "StatefulSet"
-	WorkloadKindDaemonSet   = "DaemonSet"
-	WorkloadKindJob         = "Job"
-	WorkloadKindCronJob     = "CronJob"
+	WorkloadKindDeployment    = "Deployment"
+	WorkloadKindReplicaSet    = "ReplicaSet"
+	WorkloadKindStatefulSet   = "StatefulSet"
+	WorkloadKindDaemonSet     = "DaemonSet"
+	WorkloadKindJob           = "Job"
+	WorkloadKindCronJob       = "CronJob"
+	workloadDiscoveryPageSize = 500
+	maxWorkloadDiscoveryPages = 1000
 )
 
 // ErrUnsupportedKind 表示遇到的 Workload kind 不在本阶段支持范围内。
@@ -114,14 +116,35 @@ func (s *DiscoveryService) List(ctx context.Context, namespace string) ([]Discov
 		return nil, errors.New("workload: discovery service is not initialized")
 	}
 
-	result, err := s.reader.ListWorkloads(ctx, cluster.ListOptions{Namespace: strings.TrimSpace(namespace)})
-	if err != nil {
-		return nil, fmt.Errorf("workload: list workloads: %w", err)
+	items := make([]cluster.WorkloadSnapshot, 0)
+	continueToken := ""
+	seenTokens := make(map[string]struct{})
+	for page := 0; ; page++ {
+		if page >= maxWorkloadDiscoveryPages {
+			return nil, errors.New("workload: discovery exceeded the pagination safety bound")
+		}
+		result, err := s.reader.ListWorkloads(ctx, cluster.ListOptions{
+			Namespace: strings.TrimSpace(namespace),
+			Limit:     workloadDiscoveryPageSize,
+			Continue:  continueToken,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("workload: list workloads: %w", err)
+		}
+		items = append(items, result.Items...)
+		if result.Continue == "" {
+			break
+		}
+		if _, seen := seenTokens[result.Continue]; seen || result.Continue == continueToken {
+			return nil, errors.New("workload: discovery returned a repeated continuation token")
+		}
+		seenTokens[result.Continue] = struct{}{}
+		continueToken = result.Continue
 	}
 
-	out := make([]Discovery, 0, len(result.Items))
-	for i := range result.Items {
-		item := &result.Items[i]
+	out := make([]Discovery, 0, len(items))
+	for i := range items {
+		item := &items[i]
 		out = append(out, discoveryFromSnapshot(item))
 	}
 

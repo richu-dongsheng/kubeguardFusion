@@ -151,6 +151,7 @@ type App struct {
 	// Analysis is the M1-002 application orchestration service
 	// (AnalysisRun → WorkloadContext → Profile Skeleton).
 	Analysis         *analysis.Service
+	trivyAdapter     *trivyadapter.Adapter
 	Agent            *agent.Service
 	AgentBearerToken string
 	// AgentDiagnostic is a fixed, non-sensitive startup diagnosis. It never
@@ -169,6 +170,10 @@ type App struct {
 
 	// healthInterval 是后台探测周期。
 	healthInterval time.Duration
+
+	trivyMaintenanceMu     sync.Mutex
+	trivyMaintenanceCancel context.CancelFunc
+	trivyMaintenanceDone   chan struct{}
 }
 
 // KubernetesHealth 是 Read Plane 的运行健康快照。
@@ -207,6 +212,15 @@ func (a *App) ReadPlaneConfigured() bool { return a != nil && a.Cluster != nil }
 // 这是"能力是否存在"的判断；它可用还要求 Read Plane 与持久化都健康，
 // 因此不能单独用来回答运行健康问题（见 KubernetesHealth）。
 func (a *App) AnalysisAvailable() bool { return a != nil && a.Analysis != nil }
+
+// TrivyDatabaseMaintenanceStatus returns a non-sensitive operational snapshot.
+func (a *App) TrivyDatabaseMaintenanceStatus() *trivyadapter.DatabaseMaintenanceSnapshot {
+	if a == nil || a.trivyAdapter == nil {
+		return nil
+	}
+	snapshot := a.trivyAdapter.Snapshot()
+	return &snapshot
+}
 
 // SafeProbeError 把一次 Read Plane 探测的失败原因归类为**可安全记录**的固定文案。
 //
@@ -516,6 +530,11 @@ func New(ctx context.Context, opts Options) (*App, error) {
 		}
 		logger.Warn("operator response plane unavailable; write actions remain fail-closed")
 	}
+	if app.Config.Q1.Configured() {
+		if err := app.initTrivyAdapter(); err != nil {
+			logger.Warn("Trivy database maintenance unavailable", "diagnostic", "TRIVY_UNAVAILABLE")
+		}
+	}
 
 	// ---------------------------------------------------------------------
 	// Kubernetes read plane
@@ -553,6 +572,7 @@ func New(ctx context.Context, opts Options) (*App, error) {
 	} else if app.Config.Agent.Enabled {
 		app.AgentDiagnostic = "AVAILABLE"
 	}
+	app.startTrivyDatabaseMaintenance(ctx)
 
 	ok = true
 	return app, nil
@@ -566,19 +586,25 @@ func (a *App) initAgent() error {
 	if err := a.Config.Agent.Validate(); err != nil {
 		return &agentInitError{code: "AGENT_CONFIG_INVALID", reason: "agent configuration failed validation"}
 	}
+	if a.Config.Agent.LocalDemoMode && !config.IsLoopbackListenHost(a.Config.Server.Host) {
+		return &agentInitError{code: "AGENT_LOCAL_DEMO_REQUIRES_LOOPBACK", reason: "local demo mode requires a loopback server bind address"}
+	}
 	if a.Analysis == nil || a.SQLite == nil {
 		return &agentInitError{code: "AGENT_DEPENDENCY_UNAVAILABLE", reason: "analysis or persistence dependency is unavailable"}
 	}
 	providerKey := ""
-	if strings.TrimSpace(a.Config.Agent.ProviderAPIKeyEnv) != "" {
+	if !a.Config.Agent.LocalDemoMode && strings.TrimSpace(a.Config.Agent.ProviderAPIKeyEnv) != "" {
 		providerKey = os.Getenv(a.Config.Agent.ProviderAPIKeyEnv)
 	}
-	apiToken := os.Getenv(a.Config.Agent.APIBearerTokenEnv)
-	if strings.TrimSpace(apiToken) == "" || len(apiToken) < 32 {
-		return &agentInitError{code: "AGENT_CREDENTIAL_MISSING", reason: "Agent API bearer credential must be configured"}
-	}
-	if strings.TrimSpace(providerKey) != "" && providerKey == apiToken {
-		return &agentInitError{code: "AGENT_CREDENTIALS_NOT_INDEPENDENT", reason: "provider and Agent credentials must be different"}
+	apiToken := ""
+	if !a.Config.Agent.LocalDemoMode {
+		apiToken = os.Getenv(a.Config.Agent.APIBearerTokenEnv)
+		if strings.TrimSpace(apiToken) == "" || len(apiToken) < 32 {
+			return &agentInitError{code: "AGENT_CREDENTIAL_MISSING", reason: "Agent API bearer credential must be configured"}
+		}
+		if strings.TrimSpace(providerKey) != "" && providerKey == apiToken {
+			return &agentInitError{code: "AGENT_CREDENTIALS_NOT_INDEPENDENT", reason: "provider and Agent credentials must be different"}
+		}
 	}
 	provider, err := llmadapter.New(llmadapter.Config{
 		BaseURL:        a.Config.Agent.ProviderURL,
@@ -663,7 +689,7 @@ func (a *App) initResponse() error {
 	if len(token) < 32 {
 		return errors.New("operator credentials are unavailable")
 	}
-	if a.Config.Agent.Enabled && strings.TrimSpace(os.Getenv(a.Config.Agent.APIBearerTokenEnv)) == token {
+	if a.Config.Agent.Enabled && !a.Config.Agent.LocalDemoMode && strings.TrimSpace(os.Getenv(a.Config.Agent.APIBearerTokenEnv)) == token {
 		return errors.New("operator and Agent credentials are not independent")
 	}
 	writer, err := responseexecutor.New(responseexecutor.Options{
@@ -1041,8 +1067,7 @@ func (a *App) initQ1Services() (analysis.LiveQ1Scanner, analysis.Q1ResultProcess
 	if err != nil {
 		return nil, nil, fmt.Errorf("bootstrap: initialize Q1 result service: %w", err)
 	}
-	scanner, err := trivyadapter.New(trivyadapter.Config{Executable: a.Config.Q1.TrivyExecutable, CacheDir: a.Config.Q1.TrivyCacheDir})
-	if err != nil {
+	if err := a.initTrivyAdapter(); err != nil {
 		return nil, nil, fmt.Errorf("bootstrap: initialize Trivy adapter: %w", err)
 	}
 	policy := q1module.TrustPolicy{
@@ -1054,7 +1079,72 @@ func (a *App) initQ1Services() (analysis.LiveQ1Scanner, analysis.Q1ResultProcess
 	if policy.Configured() && strings.TrimSpace(a.Config.Q1.CosignExecutable) != "" {
 		verifier, _ = cosignadapter.New(cosignadapter.Config{Executable: a.Config.Q1.CosignExecutable, Policy: policy})
 	}
-	return q1ScannerAdapter{analyzer: q1module.NewAnalyzer(scanner, verifier, policy)}, q1ResultProcessorAdapter{service: results}, nil
+	return q1ScannerAdapter{analyzer: q1module.NewAnalyzer(a.trivyAdapter, verifier, policy)}, q1ResultProcessorAdapter{service: results}, nil
+}
+
+func (a *App) initTrivyAdapter() error {
+	if a.trivyAdapter != nil {
+		return nil
+	}
+	scanner, err := trivyadapter.New(trivyadapter.Config{
+		Executable: a.Config.Q1.TrivyExecutable, CacheDir: a.Config.Q1.TrivyCacheDir,
+		DBRepositories: a.Config.Q1.TrivyDBRepositories,
+	})
+	if err != nil {
+		return err
+	}
+	a.trivyAdapter = scanner
+	return nil
+}
+
+func (a *App) startTrivyDatabaseMaintenance(parent context.Context) {
+	if a == nil || a.trivyAdapter == nil || parent == nil {
+		return
+	}
+	intervalSeconds := a.Config.Q1.TrivyDBCheckIntervalSeconds
+	if intervalSeconds <= 0 {
+		intervalSeconds = config.DefaultTrivyDBCheckIntervalSeconds
+	}
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	a.trivyMaintenanceMu.Lock()
+	if a.trivyMaintenanceDone != nil {
+		a.trivyMaintenanceMu.Unlock()
+		cancel()
+		return
+	}
+	a.trivyMaintenanceCancel = cancel
+	a.trivyMaintenanceDone = done
+	a.trivyMaintenanceMu.Unlock()
+
+	go func() {
+		defer close(done)
+		a.trivyAdapter.RunMaintenanceLoop(ctx, time.Duration(intervalSeconds)*time.Second, func(err error) {
+			snapshot := a.trivyAdapter.Snapshot()
+			if err != nil {
+				a.Logger.Warn("Trivy vulnerability database is not ready", "diagnostic", snapshot.DiagnosticCode)
+				return
+			}
+			a.Logger.Info("Trivy vulnerability database is ready", "database_version", snapshot.DatabaseVersion)
+		})
+	}()
+}
+
+func (a *App) stopTrivyDatabaseMaintenance() {
+	if a == nil {
+		return
+	}
+	a.trivyMaintenanceMu.Lock()
+	cancel, done := a.trivyMaintenanceCancel, a.trivyMaintenanceDone
+	a.trivyMaintenanceCancel = nil
+	a.trivyMaintenanceDone = nil
+	a.trivyMaintenanceMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 type q1ScannerAdapter struct{ analyzer *q1module.Analyzer }
@@ -1199,13 +1289,13 @@ func (a *App) Close() error {
 	if a == nil {
 		return nil
 	}
+	a.stopTrivyDatabaseMaintenance()
 	// 先停 worker pool：让正在执行的分析有机会把 AnalysisRun 落为终态，
 	// 再关闭数据库句柄。
 	if a.Analysis != nil {
 		a.Analysis.Close()
 		a.Analysis = nil
 	}
-
 	var errs []error
 	if a.SQLite != nil {
 		if err := a.SQLite.Close(); err != nil {

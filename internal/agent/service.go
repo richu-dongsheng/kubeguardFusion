@@ -77,7 +77,7 @@ func (s *Service) analyze(ctx context.Context, runID string, task Task, provider
 	if s == nil || s.snapshots == nil || s.provider == nil || s.repository == nil {
 		return Record{}, ErrUnavailable
 	}
-	if strings.TrimSpace(runID) == "" || len(runID) > 128 || !task.Valid() {
+	if strings.TrimSpace(runID) == "" || len(runID) > 128 || !task.Valid() || task == TaskChatAdvisory {
 		return Record{}, ErrInvalidRequest
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.limits.Timeout)

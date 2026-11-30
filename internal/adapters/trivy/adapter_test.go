@@ -3,11 +3,13 @@ package trivy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -47,7 +49,25 @@ func testImage(repository string) domain.ImageRef {
 
 func newTestAdapter(t *testing.T, timeout time.Duration) *Adapter {
 	t.Helper()
-	adapter, err := New(Config{Executable: helperExecutable, Timeout: timeout, MaxStdout: 1024, MaxStderr: 1024, MaxConcurrency: 1})
+	return newTestAdapterWithState(t, timeout, "")
+}
+
+func newTestAdapterWithState(t *testing.T, timeout time.Duration, state string) *Adapter {
+	return newTestAdapterWithStateAndConcurrency(t, timeout, state, 1)
+}
+
+func newTestAdapterWithStateAndConcurrency(t *testing.T, timeout time.Duration, state string, concurrency int) *Adapter {
+	t.Helper()
+	cacheDir := filepath.Join(t.TempDir(), "cache with spaces")
+	if err := os.MkdirAll(cacheDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if state != "" {
+		if err := os.WriteFile(filepath.Join(cacheDir, "fake-db-state"), []byte(state), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	adapter, err := New(Config{Executable: helperExecutable, CacheDir: cacheDir, Timeout: timeout, MaxStdout: 1024, MaxStderr: 1024, MaxConcurrency: concurrency})
 	if err != nil {
 		t.Fatalf("New(): %v", err)
 	}
@@ -97,6 +117,422 @@ func TestCommandArgsPassCachePathAsOneArgumentBeforeFixedCommand(t *testing.T) {
 	if len(args) != 4 || args[0] != "--cache-dir" || args[1] != adapter.cfg.CacheDir || args[2] != "image" || args[3] != "--skip-db-update" {
 		t.Fatalf("commandArgs() = %#v", args)
 	}
+}
+
+func TestEnsureDatabaseFreshCacheDoesNotUpdate(t *testing.T) {
+	adapter := newTestAdapter(t, 3*time.Second)
+	status, err := adapter.EnsureDatabase(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != DatabaseMaintenanceReady || updateCount(t, adapter.cfg.CacheDir) != 0 {
+		t.Fatalf("EnsureDatabase() = %s, update count = %d; want READY without update", status, updateCount(t, adapter.cfg.CacheDir))
+	}
+	snapshot := adapter.Snapshot()
+	if snapshot.State != DatabaseStateReady || snapshot.DatabaseVersion != "2" || snapshot.UpdatedAt == "" || snapshot.NextUpdate == "" || snapshot.LastCheckedAt == "" {
+		t.Fatalf("fresh cache status is incomplete: %+v", snapshot)
+	}
+}
+
+func TestEnsureDatabaseUpdatesMissingAndStaleCaches(t *testing.T) {
+	for _, state := range []string{"missing", "stale"} {
+		t.Run(state, func(t *testing.T) {
+			adapter := newTestAdapterWithState(t, 3*time.Second, state)
+			status, err := adapter.EnsureDatabase(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status != DatabaseMaintenanceUpdated || updateCount(t, adapter.cfg.CacheDir) != 1 {
+				t.Fatalf("EnsureDatabase() = %s, update count = %d; want UPDATED once", status, updateCount(t, adapter.cfg.CacheDir))
+			}
+			metadata, err := adapter.Metadata(context.Background())
+			if err != nil || q1.DatabaseFreshnessDiagnostic(metadata, time.Now().UTC()) != "" {
+				t.Fatalf("updated DB did not pass freshness verification: metadata=%+v err=%v", metadata, err)
+			}
+		})
+	}
+}
+
+func TestEnsureDatabaseUpdatesIncompatibleSchemaAndRejectsUnsupportedUpdate(t *testing.T) {
+	tests := []struct {
+		state string
+		want  string
+	}{
+		{state: "unsupported", want: ""},
+		{state: "unsupported-after-update", want: q1.DiagnosticDatabaseVersionUnsupported},
+	}
+	for _, test := range tests {
+		t.Run(test.state, func(t *testing.T) {
+			adapter := newTestAdapterWithState(t, 3*time.Second, test.state)
+			status, err := adapter.EnsureDatabase(context.Background())
+			if test.want != "" {
+				if err == nil || status != "" || q1.FailureCode(err) != test.want {
+					t.Fatalf("EnsureDatabase() = %s, %v; want %s", status, err, test.want)
+				}
+			} else if err != nil || status != DatabaseMaintenanceUpdated {
+				t.Fatalf("compatible update result = %s, %v; want UPDATED", status, err)
+			}
+		})
+	}
+}
+
+func TestEnsureDatabaseUpdateFailureAndStillStaleRemainFailures(t *testing.T) {
+	tests := []struct {
+		state string
+		want  string
+	}{
+		{state: "update-failure", want: q1.DiagnosticDatabaseUpdateFailed},
+		{state: "network-failure", want: q1.DiagnosticDatabaseDownloadUnavailable},
+		{state: "stale-after-update", want: q1.DiagnosticDatabaseStale},
+	}
+	for _, test := range tests {
+		t.Run(test.state, func(t *testing.T) {
+			adapter := newTestAdapterWithState(t, 4*time.Second, test.state)
+			status, err := adapter.EnsureDatabase(context.Background())
+			if err == nil || status != "" || q1.FailureCode(err) != test.want {
+				t.Fatalf("EnsureDatabase() = %s, %v; want diagnostic %s", status, err, test.want)
+			}
+			if strings.Contains(strings.ToLower(err.Error()), "no such host") || strings.Contains(strings.ToLower(err.Error()), "failed to connect") {
+				t.Fatalf("database update error leaked raw stderr: %v", err)
+			}
+			if updateCount(t, adapter.cfg.CacheDir) != defaultDBUpdateAttempts {
+				t.Fatalf("update attempts = %d, want %d", updateCount(t, adapter.cfg.CacheDir), defaultDBUpdateAttempts)
+			}
+			cachedState, readErr := os.ReadFile(filepath.Join(adapter.cfg.CacheDir, "fake-db-state"))
+			if readErr != nil || string(cachedState) != test.state {
+				t.Fatalf("failed update changed existing cache state: state=%q err=%v", cachedState, readErr)
+			}
+		})
+	}
+}
+
+func TestEnsureDatabaseUpdateTimeoutHasFixedDiagnostic(t *testing.T) {
+	adapter := newTestAdapterWithState(t, time.Second, "update-timeout")
+	status, err := adapter.EnsureDatabase(context.Background())
+	if err == nil || status != "" || q1.FailureCode(err) != q1.DiagnosticDatabaseUpdateTimeout {
+		t.Fatalf("EnsureDatabase() = %s, %v; want %s", status, err, q1.DiagnosticDatabaseUpdateTimeout)
+	}
+}
+
+func TestEnsureDatabaseSerializesConcurrentMaintenance(t *testing.T) {
+	adapter := newTestAdapterWithState(t, 4*time.Second, "stale")
+	const workers = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	statuses := make(chan DatabaseMaintenanceStatus, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			status, err := adapter.EnsureDatabase(context.Background())
+			statuses <- status
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	close(statuses)
+	inProgress := 0
+	for err := range errs {
+		if err != nil {
+			if q1.FailureCode(err) != q1.DiagnosticDatabaseUpdateInProgress {
+				t.Fatal(err)
+			}
+			inProgress++
+		}
+	}
+	updated := 0
+	for status := range statuses {
+		if status == DatabaseMaintenanceUpdated {
+			updated++
+		} else if status != DatabaseMaintenanceReady && status != "" {
+			t.Fatalf("unexpected maintenance status %q", status)
+		}
+	}
+	if updated != 1 || updateCount(t, adapter.cfg.CacheDir) != 1 {
+		t.Fatalf("updated status count=%d, database updates=%d; want one update", updated, updateCount(t, adapter.cfg.CacheDir))
+	}
+	if updated+inProgress > workers {
+		t.Fatalf("maintenance outcomes exceed worker count: updated=%d in_progress=%d", updated, inProgress)
+	}
+}
+
+func TestDatabaseMaintenanceExcludesConcurrentImageScan(t *testing.T) {
+	adapter := newTestAdapterWithState(t, 3*time.Second, "update-slow")
+	maintenanceDone := make(chan error, 1)
+	go func() {
+		_, err := adapter.EnsureDatabase(context.Background())
+		maintenanceDone <- err
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for updateCount(t, adapter.cfg.CacheDir) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if updateCount(t, adapter.cfg.CacheDir) == 0 {
+		t.Fatal("database update did not start")
+	}
+	scanDone := make(chan error, 1)
+	go func() {
+		_, err := adapter.ScanImage(context.Background(), testImage("safe"))
+		scanDone <- err
+	}()
+	if err := <-maintenanceDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-scanDone; err != nil {
+		t.Fatal(err)
+	}
+	calls, err := os.ReadFile(filepath.Join(adapter.cfg.CacheDir, "calls.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(calls)), "\n")
+	updateIndex, scanIndex := -1, -1
+	for i, line := range lines {
+		if strings.Contains(line, "--download-db-only") {
+			updateIndex = i
+		}
+		if strings.Contains(line, "--skip-db-update") {
+			scanIndex = i
+		}
+	}
+	if updateIndex < 0 || scanIndex <= updateIndex {
+		t.Fatalf("scan was not serialized behind database update: %q", calls)
+	}
+}
+
+func TestDatabaseUpdateAndImageScanUseSameCacheDirectory(t *testing.T) {
+	adapter := newTestAdapterWithState(t, 4*time.Second, "stale")
+	if _, err := adapter.EnsureDatabase(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.ScanImage(context.Background(), testImage("safe")); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := os.ReadFile(filepath.Join(adapter.cfg.CacheDir, "calls.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(calls)
+	if !strings.Contains(text, "image --download-db-only") || !strings.Contains(text, "image --format json --scanners vuln --skip-db-update") {
+		t.Fatalf("maintenance and scan commands were not both recorded: %s", text)
+	}
+}
+
+func TestScanImageChecksDatabaseAndRunsAfterSuccessfulUpdate(t *testing.T) {
+	adapter := newTestAdapterWithState(t, 3*time.Second, "stale")
+	if _, err := adapter.ScanImage(context.Background(), testImage("safe")); err != nil {
+		t.Fatalf("ScanImage() after controlled update: %v", err)
+	}
+	if got := updateCount(t, adapter.cfg.CacheDir); got != 1 {
+		t.Fatalf("database update count = %d, want one", got)
+	}
+	calls, err := os.ReadFile(filepath.Join(adapter.cfg.CacheDir, "calls.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(calls)), "\n")
+	updateIndex, scanIndex := -1, -1
+	for i, line := range lines {
+		if strings.Contains(line, "--download-db-only") {
+			updateIndex = i
+		}
+		if strings.Contains(line, "--skip-db-update") {
+			scanIndex = i
+		}
+	}
+	if updateIndex < 0 || scanIndex <= updateIndex {
+		t.Fatalf("Q1 scan did not run after DB update: %q", calls)
+	}
+	if got := adapter.Snapshot(); got.State != DatabaseStateReady || got.LastMaintenanceAt == "" || got.LastSuccessfulUpdateAt == "" {
+		t.Fatalf("successful maintenance status is incomplete: %+v", got)
+	}
+}
+
+func TestScanImageRefusesStaleOfflineDatabaseBeforeScannerInvocation(t *testing.T) {
+	adapter := newTestAdapterWithState(t, 5*time.Second, "network-failure")
+	_, err := adapter.ScanImage(context.Background(), testImage("safe"))
+	if got := q1.FailureCode(err); got != q1.DiagnosticDatabaseDownloadUnavailable {
+		t.Fatalf("ScanImage failure code = %q, want %q (err=%v)", got, q1.DiagnosticDatabaseDownloadUnavailable, err)
+	}
+	calls, readErr := os.ReadFile(filepath.Join(adapter.cfg.CacheDir, "calls.log"))
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if strings.Contains(string(calls), "--skip-db-update") {
+		t.Fatalf("scan ran with stale DB after failed update: %q", calls)
+	}
+	if got := adapter.Snapshot(); got.State != DatabaseStateUpdateFailed || got.DiagnosticCode != q1.DiagnosticDatabaseDownloadUnavailable {
+		t.Fatalf("failed update status = %+v", got)
+	}
+}
+
+func TestConfiguredDBRepositoryPriorityIsPassedToUpdate(t *testing.T) {
+	adapter := newTestAdapterWithState(t, 3*time.Second, "stale")
+	adapter.cfg.DBRepositories = []string{"ghcr.io/aquasecurity/trivy-db:2", "mirror.gcr.io/aquasec/trivy-db:2"}
+	if _, err := adapter.EnsureDatabase(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := os.ReadFile(filepath.Join(adapter.cfg.CacheDir, "calls.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(calls), "--db-repository ghcr.io/aquasecurity/trivy-db:2,mirror.gcr.io/aquasec/trivy-db:2") {
+		t.Fatalf("configured repository priority was not passed to Trivy: %s", calls)
+	}
+}
+
+func TestMaintenanceLoopChecksOnStartupAndAtConfiguredInterval(t *testing.T) {
+	t.Run("fresh startup and periodic check do not update", func(t *testing.T) {
+		adapter := newTestAdapter(t, 4*time.Second)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			adapter.RunMaintenanceLoop(ctx, 25*time.Millisecond, nil)
+		}()
+		waitForMaintenanceState(t, adapter, DatabaseStateReady)
+		firstChecked := adapter.Snapshot().LastCheckedAt
+		waitFor(t, time.Second, func() bool { return adapter.Snapshot().LastCheckedAt != firstChecked })
+		if got := updateCount(t, adapter.cfg.CacheDir); got != 0 {
+			t.Fatalf("fresh DB was needlessly updated %d times", got)
+		}
+		cancel()
+		<-done
+	})
+
+	t.Run("expired startup and periodic recovery", func(t *testing.T) {
+		adapter := newTestAdapterWithState(t, 5*time.Second, "stale")
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			adapter.RunMaintenanceLoop(ctx, 35*time.Millisecond, nil)
+		}()
+		waitForMaintenanceState(t, adapter, DatabaseStateReady)
+		if got := updateCount(t, adapter.cfg.CacheDir); got != 1 {
+			t.Fatalf("expired startup update count = %d, want 1", got)
+		}
+		if err := os.WriteFile(filepath.Join(adapter.cfg.CacheDir, "fake-db-state"), []byte("stale"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 5*time.Second, func() bool {
+			return updateCount(t, adapter.cfg.CacheDir) >= 2 && adapter.Snapshot().State == DatabaseStateReady
+		})
+		cancel()
+		<-done
+	})
+}
+
+func TestMaintenanceLoopCancellationAndFailureRecovery(t *testing.T) {
+	t.Run("cancel update during shutdown", func(t *testing.T) {
+		adapter := newTestAdapterWithState(t, 8*time.Second, "update-timeout")
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			adapter.RunMaintenanceLoop(ctx, time.Hour, nil)
+		}()
+		waitFor(t, time.Second, func() bool { return updateCount(t, adapter.cfg.CacheDir) > 0 })
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("maintenance loop did not stop after context cancellation")
+		}
+		if got := adapter.Snapshot(); got.State != DatabaseStateUpdateFailed || got.DiagnosticCode != "TRIVY_CANCELLED" {
+			t.Fatalf("cancelled update status = %+v", got)
+		}
+	})
+
+	t.Run("network failure recovers on later check", func(t *testing.T) {
+		adapter := newTestAdapterWithState(t, 5*time.Second, "network-failure")
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			adapter.RunMaintenanceLoop(ctx, 35*time.Millisecond, nil)
+		}()
+		waitFor(t, 5*time.Second, func() bool { return adapter.Snapshot().State == DatabaseStateUpdateFailed })
+		if got := adapter.Snapshot().DiagnosticCode; got != q1.DiagnosticDatabaseDownloadUnavailable {
+			t.Fatalf("network failure diagnostic = %q", got)
+		}
+		if err := os.WriteFile(filepath.Join(adapter.cfg.CacheDir, "fake-db-state"), []byte("fresh"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, 5*time.Second, func() bool { return adapter.Snapshot().State == DatabaseStateReady })
+		cancel()
+		<-done
+	})
+}
+
+func TestConcurrentScansShareOneDatabaseUpdate(t *testing.T) {
+	const workers = 5
+	adapter := newTestAdapterWithStateAndConcurrency(t, 15*time.Second, "stale", workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := adapter.ScanImage(context.Background(), testImage("safe"))
+			errs <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := updateCount(t, adapter.cfg.CacheDir); got != 1 {
+		t.Fatalf("concurrent scan DB update count = %d, want one", got)
+	}
+	calls, err := os.ReadFile(filepath.Join(adapter.cfg.CacheDir, "calls.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(calls), "--skip-db-update"); got != workers {
+		t.Fatalf("successful Q1 scan count = %d, want %d: %s", got, workers, calls)
+	}
+}
+
+func waitForMaintenanceState(t *testing.T, adapter *Adapter, state DatabaseMaintenanceState) {
+	t.Helper()
+	waitFor(t, 5*time.Second, func() bool { return adapter.Snapshot().State == state })
+}
+
+func waitFor(t *testing.T, timeout time.Duration, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if condition() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("condition was not met before timeout")
+}
+
+func updateCount(t *testing.T, cacheDir string) int {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(cacheDir, "update-count"))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if _, err := fmt.Sscan(string(data), &count); err != nil {
+		t.Fatal(err)
+	}
+	return count
 }
 
 func TestSafeEnvironmentPassesProxyAliasesAndFiltersSecrets(t *testing.T) {

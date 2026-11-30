@@ -32,10 +32,11 @@ const (
 	TaskExplainPosture        Task = "EXPLAIN_POSTURE"
 	TaskAnalyzeRiskChain      Task = "ANALYZE_RISK_CHAIN"
 	TaskRecommendRemediations Task = "RECOMMEND_REMEDIATIONS"
+	TaskChatAdvisory          Task = "CHAT_ADVISORY"
 )
 
 func (t Task) Valid() bool {
-	return t == TaskExplainPosture || t == TaskAnalyzeRiskChain || t == TaskRecommendRemediations
+	return t == TaskExplainPosture || t == TaskAnalyzeRiskChain || t == TaskRecommendRemediations || t == TaskChatAdvisory
 }
 
 type Citation struct {
@@ -78,9 +79,17 @@ type Result struct {
 // AIAdvisory is untrusted model-authored prose. The fixed status and language
 // are assigned by the backend; only Text comes from the provider.
 type AIAdvisory struct {
-	Status   string `json:"status"`
-	Language string `json:"language"`
-	Text     string `json:"text"`
+	Status    string     `json:"status"`
+	Language  string     `json:"language"`
+	Text      string     `json:"text"`
+	Citations []Citation `json:"citations,omitempty"`
+}
+
+// ChatMessage is client-supplied conversation context. It is never treated as
+// a trusted fact or persisted as a conversation transcript.
+type ChatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
 }
 
 type ToolCallSummary struct {
@@ -209,7 +218,7 @@ type ToolDefinition struct {
 type ProviderRequest struct {
 	Model          string            `json:"model"`
 	Messages       []ProviderMessage `json:"messages"`
-	Tools          []ToolDefinition  `json:"tools"`
+	Tools          []ToolDefinition  `json:"tools,omitempty"`
 	ToolChoice     string            `json:"tool_choice,omitempty"`
 	MaxTokens      int               `json:"max_tokens"`
 	ResponseFormat map[string]string `json:"response_format,omitempty"`

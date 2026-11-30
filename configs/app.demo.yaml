@@ -1,0 +1,51 @@
+# Competition demo template. The launcher copies this file to
+# configs/local/app.yaml on first use. Relative paths below are resolved from
+# that destination directory.
+server:
+  host: "127.0.0.1"
+  port: 8080
+
+storage:
+  sqlite_path: "../../var/kubeguard-fusion.db"
+  evidence_dir: "../../var/evidence"
+
+cluster:
+  read_kubeconfig_path: ""
+  write_kubeconfig_path: ""
+  write_enabled: false
+  write_cluster_server: ""
+  write_cluster_identity: ""
+  write_allowed_namespace: ""
+  write_allowed_deployment_name: ""
+  write_allowed_deployment_uid: ""
+  context: ""
+  write_context: ""
+
+q1:
+  trivy_executable: ""
+  trivy_cache_dir: "../../var/trivy-cache"
+  trivy_db_check_interval_seconds: 43200
+  cosign_executable: ""
+  cosign_public_key_path: ""
+  certificate_identity: ""
+  oidc_issuer: ""
+  cosign_repository: ""
+  cosign_trusted_image_repositories: []
+
+q2:
+  python_executable: ""
+  engine_dir: ""
+  snapshot_dir: ""
+
+q4:
+  runtime_import_dir: "../../var/runtime-imports"
+
+hubble:
+  enabled: false
+
+agent:
+  enabled: false
+  local_demo_mode: false
+
+response:
+  enabled: false

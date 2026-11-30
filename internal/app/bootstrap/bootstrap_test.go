@@ -5,8 +5,12 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/bootstrap"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/config"
@@ -93,6 +97,59 @@ func TestNewWiresInfrastructureWithoutACluster(t *testing.T) {
 	}
 	if _, err := os.Stat(app.Config.Storage.EvidenceDir); err != nil {
 		t.Errorf("evidence directory was not created: %v", err)
+	}
+}
+
+func TestBootstrapStartsAndStopsTrivyDatabaseMaintenance(t *testing.T) {
+	base := t.TempDir()
+	executable := filepath.Join(base, "fake-trivy")
+	if runtime.GOOS == "windows" {
+		executable += ".exe"
+	}
+	build := exec.Command("go", "build", "-o", executable, filepath.Join("..", "..", "adapters", "trivy", "testdata", "fake_trivy", "main.go"))
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build fake Trivy: %v: %s", err, strings.TrimSpace(string(output)))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cfg := testConfig(t)
+	cfg.Q1.TrivyExecutable = executable
+	cfg.Q1.TrivyCacheDir = filepath.Join(base, "trivy-cache")
+	cfg.Q1.TrivyDBCheckIntervalSeconds = 1
+	if err := os.MkdirAll(cfg.Q1.TrivyCacheDir, 0700); err != nil {
+		t.Fatalf("create fake Trivy cache: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Q1.TrivyCacheDir, "fake-db-state"), []byte("stale"), 0600); err != nil {
+		t.Fatalf("seed stale fake Trivy cache: %v", err)
+	}
+	app, err := bootstrap.New(ctx, bootstrap.Options{Config: cfg, Logger: quietLogger()})
+	if err != nil {
+		cancel()
+		t.Fatalf("bootstrap.New: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		status := app.TrivyDatabaseMaintenanceStatus()
+		if status != nil && status.State == "READY" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	status := app.TrivyDatabaseMaintenanceStatus()
+	if status == nil || status.State != "READY" || status.DatabaseVersion != "2" {
+		cancel()
+		_ = app.Close()
+		t.Fatalf("startup maintenance did not report ready metadata: %+v", status)
+	}
+	updates, err := os.ReadFile(filepath.Join(cfg.Q1.TrivyCacheDir, "update-count"))
+	if err != nil || strings.TrimSpace(string(updates)) != "1" {
+		cancel()
+		_ = app.Close()
+		t.Fatalf("startup maintenance update count = %q, err=%v; want one update", updates, err)
+	}
+	cancel()
+	if err := app.Close(); err != nil {
+		t.Fatalf("App.Close after maintenance cancellation: %v", err)
 	}
 }
 

@@ -55,8 +55,8 @@ func (f *fakeProvider) Model() string { return "mock-model" }
 func (f *fakeProvider) Complete(ctx context.Context, req ProviderRequest) (ProviderResponse, error) {
 	f.calls++
 	f.requests = append(f.requests, req)
-	if len(req.Tools) != 5 {
-		return ProviderResponse{}, errors.New("expected fixed tool registry")
+	if len(req.Tools) != 0 && len(req.Tools) != 5 {
+		return ProviderResponse{}, errors.New("unexpected tool registry")
 	}
 	for _, tool := range req.Tools {
 		f.names = append(f.names, tool.Function.Name)

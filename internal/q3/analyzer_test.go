@@ -3,6 +3,8 @@ package q3
 import (
 	"context"
 	"errors"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
@@ -190,6 +192,53 @@ func TestRiskRulesRespectAPIGroupAndResourceNamesForCreate(t *testing.T) {
 	updateNamed.Verbs = []string{"update"}
 	if risks := risksFor(updateNamed); !hasRisk(risks, "Q3.RBAC.WORKLOAD_MUTATION") {
 		t.Fatalf("resourceNames-constrained update should remain a workload mutation risk: %#v", risks)
+	}
+}
+
+func TestSecretReadFindingDescribesOnlyGrantedVerbs(t *testing.T) {
+	tests := []struct {
+		name        string
+		verbs       []string
+		verbSummary string
+	}{
+		{name: "get only", verbs: []string{"get"}, verbSummary: "get"},
+		{name: "all read verbs", verbs: []string{"watch", "get", "list"}, verbSummary: "get/list/watch"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			reader := fakeRBAC{
+				sas:      []cluster.ServiceAccountSnapshot{{Name: "reader", Namespace: "app", UID: "sa-uid", ResourceVersion: "sa-rv"}},
+				roles:    []cluster.RoleSnapshot{{Name: "secret-reader", Namespace: "app", UID: "role-uid", ResourceVersion: "role-rv", Rules: []cluster.RBACRuleSnapshot{{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: test.verbs}}}},
+				bindings: []cluster.RoleBindingSnapshot{{Name: "secret-reader", Namespace: "app", UID: "binding-uid", ResourceVersion: "binding-rv", RoleRefKind: "Role", RoleRefName: "secret-reader", Subjects: []cluster.RBACSubjectSnapshot{{Kind: "ServiceAccount", Name: "reader", Namespace: "app"}}}},
+			}
+			outcome, err := (Analyzer{Reader: reader}).Analyze(context.Background(), domain.WorkloadRef{Cluster: "lab", Namespace: "app", Kind: "Deployment", Name: "demo", UID: "workload-uid"}, "reader")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var finding *Risk
+			for i := range outcome.Risks {
+				if outcome.Risks[i].ID == "Q3.RBAC.SECRET_READ" {
+					finding = &outcome.Risks[i]
+					break
+				}
+			}
+			if finding == nil {
+				t.Fatalf("SECRET_READ finding missing: %+v", outcome.Risks)
+			}
+			wantReason := "绑定规则授予 secrets 的 " + test.verbSummary + " 能力；该结论表示潜在权限，不证明已读取 Secret。"
+			if finding.Reason != wantReason {
+				t.Fatalf("finding reason = %q, want %q", finding.Reason, wantReason)
+			}
+			if !reflect.DeepEqual(finding.Permission.Verbs, test.verbs) || finding.Severity != domain.RiskLevelHigh {
+				t.Fatalf("finding changed source verbs or severity: %+v", finding)
+			}
+			if len(outcome.Permissions) != 1 || !reflect.DeepEqual(outcome.Permissions[0].Verbs, test.verbs) {
+				t.Fatalf("effective permission verbs were not preserved: %+v", outcome.Permissions)
+			}
+			if test.verbSummary == "get" && (strings.Contains(finding.Reason, "list") || strings.Contains(finding.Reason, "watch")) {
+				t.Fatalf("get-only grant overstates list/watch: %q", finding.Reason)
+			}
+		})
 	}
 }
 

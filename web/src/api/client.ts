@@ -9,7 +9,10 @@
 
 import type {
   AnalysisRunResponse,
+  AnalysisRunHistoryResponse,
   AnalysisRunStatus,
+  AgentChatMessage,
+  AgentChatResponse,
   AgentRunResponse,
   CreateAnalysisResponse,
   HealthResponse,
@@ -62,15 +65,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T
 }
 
-/** Run EXPLAIN_POSTURE with in-memory Agent and Provider credentials. */
-export async function analyzePostureWithAgent(runId: string, token: string, providerAPIKey: string): Promise<AgentRunResponse> {
+/** Run EXPLAIN_POSTURE with a request-scoped Provider key held in app memory. */
+export async function analyzePostureWithAgent(runId: string, providerAPIKey: string): Promise<AgentRunResponse> {
   let response: Response
   try {
     response = await fetch(`${API_BASE}/analyses/${encodeURIComponent(runId)}/agent`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
+        'X-KGF-Agent-Request': 'browser',
       },
       body: JSON.stringify({ task: 'EXPLAIN_POSTURE', provider_api_key: providerAPIKey }),
     })
@@ -94,9 +97,52 @@ export async function analyzePostureWithAgent(runId: string, token: string, prov
   throw new ApiError(response.status, message)
 }
 
+/** Send one safe chat turn; history exists only in component memory. */
+export async function chatWithAgent(
+  runId: string,
+  message: string,
+  history: AgentChatMessage[],
+  providerAPIKey: string,
+): Promise<AgentChatResponse> {
+  let response: Response
+  try {
+    response = await fetch(`${API_BASE}/analyses/${encodeURIComponent(runId)}/agent/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-KGF-Agent-Request': 'browser',
+      },
+      body: JSON.stringify({ message, history, provider_api_key: providerAPIKey }),
+    })
+  } catch {
+    throw new ApiError(0, '无法连接到后端服务')
+  }
+
+  let body: unknown
+  try {
+    body = await response.json()
+  } catch {
+    throw new ApiError(response.status, `请求失败（HTTP ${response.status}）`)
+  }
+  if (isAgentChatResponse(body) && (response.ok || response.status === 422)) {
+    return body
+  }
+  const messageText =
+    typeof body === 'object' && body !== null && 'error' in body && typeof body.error === 'string'
+      ? body.error
+      : `请求失败（HTTP ${response.status}）`
+  throw new ApiError(response.status, messageText)
+}
+
 function isAgentRunResponse(value: unknown): value is AgentRunResponse {
   if (typeof value !== 'object' || value === null) return false
   const record = value as Partial<AgentRunResponse>
+  return typeof record.request_id === 'string' && (record.status === 'SUCCEEDED' || record.status === 'FAILED')
+}
+
+function isAgentChatResponse(value: unknown): value is AgentChatResponse {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Partial<AgentChatResponse>
   return typeof record.request_id === 'string' && (record.status === 'SUCCEEDED' || record.status === 'FAILED')
 }
 
@@ -121,6 +167,24 @@ export function fetchWorkloads(namespace?: string): Promise<ListWorkloadsRespons
   return request<ListWorkloadsResponse>(`/workloads${query}`)
 }
 
+/** List persisted AnalysisRuns for one exact Kubernetes Workload UID. */
+export function fetchAnalysisRunHistory(
+  ref: WorkloadRef,
+  query: { runIDPrefix?: string; page: number; pageSize?: number },
+): Promise<AnalysisRunHistoryResponse> {
+  if (!ref.uid) throw new Error('workload UID is required to read AnalysisRun history')
+  const params = new URLSearchParams({
+    workload_uid: ref.uid,
+    page: String(query.page),
+    page_size: String(query.pageSize ?? 10),
+  })
+  if (query.runIDPrefix?.trim()) params.set('run_id_prefix', query.runIDPrefix.trim())
+  const path = `/workloads/${encodeURIComponent(ref.cluster)}/${encodeURIComponent(
+    ref.namespace,
+  )}/${encodeURIComponent(ref.kind)}/${encodeURIComponent(ref.name)}/analysis-runs?${params.toString()}`
+  return request<AnalysisRunHistoryResponse>(path)
+}
+
 /** 创建一个分析运行，立即返回 analysis_run_id。 */
 export function createAnalysis(ref: WorkloadRef): Promise<CreateAnalysisResponse> {
   return request<CreateAnalysisResponse>('/analyses', {
@@ -140,11 +204,18 @@ export function fetchAnalysis(runId: string): Promise<AnalysisRunResponse> {
 }
 
 /** 查询某个 Workload 最新的 Profile。 */
-export function fetchProfile(ref: WorkloadRef): Promise<ProfileSkeleton> {
+export function fetchProfile(ref: WorkloadRef, analysisRunID?: string): Promise<ProfileSkeleton> {
   const path = `/workloads/${encodeURIComponent(ref.cluster)}/${encodeURIComponent(
     ref.namespace,
   )}/${encodeURIComponent(ref.kind)}/${encodeURIComponent(ref.name)}/profile`
-  return request<ProfileSkeleton>(path)
+  if (!analysisRunID) {
+    if (!ref.uid) return request<ProfileSkeleton>(path)
+    const params = new URLSearchParams({ workload_uid: ref.uid })
+    return request<ProfileSkeleton>(`${path}?${params.toString()}`)
+  }
+  if (!ref.uid) throw new Error('workload UID is required to read a historical Profile')
+  const params = new URLSearchParams({ analysis_run_id: analysisRunID, workload_uid: ref.uid })
+  return request<ProfileSkeleton>(`${path}?${params.toString()}`)
 }
 
 /** 轮询一次分析直到进入终态。 */

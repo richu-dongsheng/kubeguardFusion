@@ -37,7 +37,7 @@ func TestQ3ProfileReaderReturnsVerifiedPermissionsAndPotentialFindings(t *testin
 		t.Fatal(err)
 	}
 	permission := q3module.Permission{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"get"}, ResourceNames: []string{"db-creds"}, BindingKind: "RoleBinding", Binding: "read-secrets", Namespace: "payments", Role: "Role/read-secrets"}
-	outcome := q3module.Outcome{Workload: ref, ServiceAccount: cluster.ServiceAccountSnapshot{Name: "runtime", Namespace: "payments", UID: "sa-uid", ResourceVersion: "sa-rv"}, ServiceAccountVersion: sa, RBACVersions: []domain.ResourceVersion{binding}, Permissions: []q3module.Permission{permission}, Risks: []q3module.Risk{{ID: "Q3.RBAC.SECRET_READ", Title: "ServiceAccount 可读取 Secret", Reason: "绑定规则授予 secrets 的 get/list/watch 能力；该结论表示潜在权限，不证明已读取 Secret。", Severity: domain.RiskLevelHigh, Permission: permission}}, Complete: true}
+	outcome := q3module.Outcome{Workload: ref, ServiceAccount: cluster.ServiceAccountSnapshot{Name: "runtime", Namespace: "payments", UID: "sa-uid", ResourceVersion: "sa-rv"}, ServiceAccountVersion: sa, RBACVersions: []domain.ResourceVersion{binding}, Permissions: []q3module.Permission{permission}, Risks: []q3module.Risk{{ID: "Q3.RBAC.SECRET_READ", Title: "ServiceAccount 可读取 Secret", Reason: "绑定规则授予 secrets 的 get 能力；该结论表示潜在权限，不证明已读取 Secret。", Severity: domain.RiskLevelHigh, Permission: permission}}, Complete: true}
 	clk := clock.System{}
 	processor := q3module.ResultService{Mapper: q3module.ResultMapper{IDs: idgen.New(clk), Clock: clk}, Raw: fs, Writer: db}
 	persisted, err := processor.Process(ctx, run, outcome)

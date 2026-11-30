@@ -7,10 +7,37 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/agent"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/workload"
 )
+
+// AgentChatRequest is a single non-persistent conversation turn. The URL
+// AnalysisRun is authoritative for scope; client history is untrusted context.
+type AgentChatRequest struct {
+	Message        string              `json:"message"`
+	History        []agent.ChatMessage `json:"history,omitempty"`
+	ProviderAPIKey string              `json:"provider_api_key,omitempty"`
+}
+
+// AgentChatResponse keeps the model answer separate from verified snapshot
+// references. Citation membership is validated server-side; answer text stays
+// AI-generated and non-authoritative.
+type AgentChatResponse struct {
+	RequestID        string           `json:"request_id"`
+	AnalysisRunID    string           `json:"analysis_run_id"`
+	WorkloadUID      string           `json:"workload_uid"`
+	Status           string           `json:"status"`
+	Answer           string           `json:"answer,omitempty"`
+	Citations        []agent.Citation `json:"citations"`
+	ScopeNotice      string           `json:"scope_notice,omitempty"`
+	AdvisoryStatus   string           `json:"advisory_status"`
+	Usage            agent.Usage      `json:"usage"`
+	ErrorCode        string           `json:"error_code,omitempty"`
+	AIGenerated      bool             `json:"ai_generated"`
+	NonAuthoritative bool             `json:"non_authoritative"`
+}
 
 // 本文件定义 HTTP 传输 DTO 与通用编解码工具。
 //
@@ -114,6 +141,25 @@ type AnalysisRunResponse struct {
 
 	// Profile 在运行到达终态后附带，前端无需二次请求。
 	Profile *analysis.ProfileSkeleton `json:"profile,omitempty"`
+}
+
+type AnalysisRunHistoryItem struct {
+	AnalysisRunID     string                   `json:"analysis_run_id"`
+	RunType           domain.AnalysisRunType   `json:"run_type"`
+	WorkloadRef       domain.WorkloadRef       `json:"workload_ref"`
+	StartedAt         time.Time                `json:"started_at"`
+	CompletedAt       *time.Time               `json:"completed_at,omitempty"`
+	Status            domain.AnalysisRunStatus `json:"status"`
+	StageStatuses     []domain.StageRunStatus  `json:"stage_statuses"`
+	FailureReason     string                   `json:"failure_reason,omitempty"`
+	SnapshotAvailable bool                     `json:"snapshot_available"`
+}
+
+type AnalysisRunHistoryResponse struct {
+	Items      []AnalysisRunHistoryItem `json:"items"`
+	TotalCount int                      `json:"total_count"`
+	Page       int                      `json:"page"`
+	PageSize   int                      `json:"page_size"`
 }
 
 // ErrorResponse 是统一的错误响应。

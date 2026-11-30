@@ -49,6 +49,10 @@ evidence_store:
 q1:
   trivy_executable: "trivy"
   trivy_cache_dir: "../var/trivy-cache" # optional; defaults to Trivy's platform cache
+  trivy_db_check_interval_seconds: 43200 # periodic metadata check; startup and pre-scan checks always run
+  trivy_db_repositories: # ordered fallback list; empty uses the Trivy defaults
+    - ghcr.io/aquasecurity/trivy-db:2
+    - mirror.gcr.io/aquasec/trivy-db:2
   cosign_executable: "cosign"
   cosign_public_key_path: ""
   certificate_identity: ""
@@ -84,12 +88,16 @@ hubble:
   client_key_file: ""
   server_name: ""
 
-# The read-only Agent is disabled by default. When enabled, configure one exact
-# public HTTPS hostname and set the Agent API bearer token in the process
-# environment. Provider keys can be supplied per request by the authenticated
-# user; provider_api_key_env is an optional local compatibility fallback.
+# The read-only Agent is disabled by default. In normal mode, configure one
+# exact public HTTPS hostname and an Agent API bearer token in the process
+# environment. Local demo mode is a separate loopback-only, same-origin path.
+# Provider keys can be supplied per request by the user; provider_api_key_env
+# is an optional compatibility fallback only in normal mode.
 agent:
   enabled: false
+  # Keep false outside a local demo. Enabling it requires a literal loopback
+  # server bind and same-origin checks on Agent requests.
+  local_demo_mode: false
   provider_url: ""
   provider_model: ""
   provider_allowed_domains: []

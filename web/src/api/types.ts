@@ -64,6 +64,25 @@ export interface ListWorkloadsResponse {
   supported_kinds: string[];
 }
 
+export interface AnalysisRunHistoryItem {
+  analysis_run_id: string;
+  run_type: string;
+  workload_ref: WorkloadRef;
+  started_at: string;
+  completed_at?: string;
+  status: AnalysisRunStatus;
+  stage_statuses: StageRunStatus[] | null;
+  failure_reason?: string;
+  snapshot_available: boolean;
+}
+
+export interface AnalysisRunHistoryResponse {
+  items: AnalysisRunHistoryItem[];
+  total_count: number;
+  page: number;
+  page_size: number;
+}
+
 export interface CreateAnalysisResponse {
   analysis_run_id: string;
   /** 创建后为 canonical 的 PENDING。 */
@@ -600,10 +619,36 @@ export interface AgentRunResponse {
   non_authoritative: boolean;
 }
 
+export interface AgentChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface AgentChatResponse {
+  request_id: string;
+  analysis_run_id: string;
+  workload_uid: string;
+  status: 'SUCCEEDED' | 'FAILED';
+  answer?: string;
+  citations: AgentCitation[];
+  scope_notice?: string;
+  advisory_status: 'UNVERIFIED' | 'INCOMPLETE';
+  usage: AgentRunResponse['usage'];
+  error_code?: string;
+  ai_generated: boolean;
+  non_authoritative: boolean;
+}
+
 export interface HealthResponse {
   status: string;
   service: string;
   persistence: string;
   read_plane: string;
   analysis: string;
+  /** 后端已返回、但旧版类型未声明的运行健康字段。 */
+  read_plane_configured?: boolean;
+  /** DISABLED | AVAILABLE | UNAVAILABLE（只读 Agent 的可用性）。 */
+  agent?: string;
+  /** 固定诊断码，例如 AGENT_DISABLED / AGENT_CREDENTIAL_MISSING。 */
+  agent_diagnostic?: string;
 }

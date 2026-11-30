@@ -23,10 +23,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	trivyadapter "github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/trivy"
 	httpapi "github.com/richu-dongsheng/kubeguard-fusion/internal/api/http"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/bootstrap"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/config"
@@ -80,9 +82,10 @@ type healthResponse struct {
 	// 它存在的唯一目的是让调用方看清：configured=true 且
 	// read_plane != AVAILABLE 意味着凭据/RBAC/网络出了问题，
 	// 而不是没有配置集群。
-	ReadPlaneConfigured bool   `json:"read_plane_configured"`
-	Agent               string `json:"agent"`
-	AgentDiagnostic     string `json:"agent_diagnostic"`
+	ReadPlaneConfigured bool                                      `json:"read_plane_configured"`
+	Agent               string                                    `json:"agent"`
+	AgentDiagnostic     string                                    `json:"agent_diagnostic"`
+	TrivyDatabase       *trivyadapter.DatabaseMaintenanceSnapshot `json:"trivy_db_maintenance,omitempty"`
 }
 
 func main() {
@@ -161,7 +164,7 @@ func main() {
 
 	server := &http.Server{
 		Addr:              cfg.Server.Addr(),
-		Handler:           newRouter(app),
+		Handler:           withStaticUI(newRouter(app), filepath.Join("web", "dist")),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	serverErrors := make(chan error, 1)
@@ -221,6 +224,7 @@ func newRouter(app *bootstrap.App) http.Handler {
 			ReadPlaneConfigured: k8s.Configured,
 			Agent:               agentState(app),
 			AgentDiagnostic:     agentDiagnostic(app),
+			TrivyDatabase:       app.TrivyDatabaseMaintenanceStatus(),
 			// 注意：响应体绝不包含底层 error、kubeconfig 路径或凭据信息。
 		}); err != nil {
 			log.Printf("encode health response: %v", err)
@@ -248,7 +252,8 @@ func newRouter(app *bootstrap.App) http.Handler {
 		responseAPI = app.Response
 		operatorToken = app.OperatorBearerToken
 	}
-	api := httpapi.New(httpapi.Options{API: analysisAPI, Agent: agentAPI, AgentBearerToken: agentToken, Response: responseAPI, OperatorBearerToken: operatorToken, Logger: logger})
+	localAgentDemoMode := app != nil && app.Config.Agent.LocalDemoMode
+	api := httpapi.New(httpapi.Options{API: analysisAPI, Agent: agentAPI, AgentBearerToken: agentToken, AgentLocalDemoMode: localAgentDemoMode, Response: responseAPI, OperatorBearerToken: operatorToken, Logger: logger})
 	mux.Handle("/api/v1/", api.Routes())
 
 	return mux

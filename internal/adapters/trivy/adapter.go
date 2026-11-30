@@ -22,22 +22,29 @@ import (
 )
 
 const (
-	defaultTimeout     = 10 * time.Minute
-	defaultMaxStdout   = 32 << 20
-	defaultMaxStderr   = 256 << 10
-	defaultConcurrency = 2
+	defaultTimeout          = 10 * time.Minute
+	defaultDBUpdateTimeout  = 5 * time.Minute
+	defaultDBUpdateAttempts = 2
+	defaultDBUpdateWait     = 30 * time.Second
+	defaultDBCheckInterval  = 12 * time.Hour
+	defaultMaxStdout        = 32 << 20
+	defaultMaxStderr        = 256 << 10
+	defaultConcurrency      = 2
 )
 
 var sha256Digest = regexp.MustCompile(`(?i)^sha256:[0-9a-f]{64}$`)
 var versionLine = regexp.MustCompile(`(?m)^Version:\s*v?([^\s]+)`)
 var databaseVersionLine = regexp.MustCompile(`(?m)^Vulnerability DB:\s*\n\s*Version:\s*(\d+)`)
 var databaseUpdatedLine = regexp.MustCompile(`(?m)^\s*UpdatedAt:\s*([^\r\n]+)`)
+var databaseNextUpdateLine = regexp.MustCompile(`(?m)^\s*NextUpdate:\s*([^\r\n]+)`)
+var databaseDownloadedAtLine = regexp.MustCompile(`(?m)^\s*DownloadedAt:\s*([^\r\n]+)`)
 
 // Config fixes the Trivy invocation to the image vulnerability scanner.
 // Executable must identify a local, trusted Trivy binary; no shell is used.
 type Config struct {
 	Executable     string
 	CacheDir       string
+	DBRepositories []string
 	Timeout        time.Duration
 	MaxStdout      int64
 	MaxStderr      int64
@@ -45,13 +52,67 @@ type Config struct {
 }
 
 type Adapter struct {
-	cfg Config
-	sem chan struct{}
+	cfg         Config
+	sem         chan struct{}
+	maintenance sync.RWMutex
+	statusMu    sync.RWMutex
+	status      DatabaseMaintenanceSnapshot
+}
+
+type DatabaseMaintenanceStatus string
+
+const (
+	DatabaseMaintenanceReady   DatabaseMaintenanceStatus = "READY"
+	DatabaseMaintenanceUpdated DatabaseMaintenanceStatus = "UPDATED"
+)
+
+type DatabaseMaintenanceState string
+
+const (
+	DatabaseStateUnknown      DatabaseMaintenanceState = "UNKNOWN"
+	DatabaseStateChecking     DatabaseMaintenanceState = "CHECKING"
+	DatabaseStateUpdating     DatabaseMaintenanceState = "UPDATING"
+	DatabaseStateReady        DatabaseMaintenanceState = "READY"
+	DatabaseStateStale        DatabaseMaintenanceState = "STALE"
+	DatabaseStateUpdateFailed DatabaseMaintenanceState = "UPDATE_FAILED"
+	DatabaseStateUnavailable  DatabaseMaintenanceState = "UNAVAILABLE"
+)
+
+// DatabaseMaintenanceSnapshot contains only non-sensitive DB status fields.
+type DatabaseMaintenanceSnapshot struct {
+	State                  DatabaseMaintenanceState `json:"state"`
+	DatabaseVersion        string                   `json:"database_version,omitempty"`
+	UpdatedAt              string                   `json:"updated_at,omitempty"`
+	NextUpdate             string                   `json:"next_update,omitempty"`
+	LastCheckedAt          string                   `json:"last_checked_at,omitempty"`
+	LastMaintenanceAt      string                   `json:"last_maintenance_at,omitempty"`
+	LastSuccessfulUpdateAt string                   `json:"last_successful_update_at,omitempty"`
+	DiagnosticCode         string                   `json:"diagnostic_code,omitempty"`
+}
+
+type databaseMetadata struct {
+	version      string
+	updatedAt    string
+	nextUpdate   string
+	downloadedAt string
 }
 
 func New(cfg Config) (*Adapter, error) {
 	if strings.TrimSpace(cfg.Executable) == "" || strings.ContainsRune(cfg.Executable, '\x00') || strings.ContainsRune(cfg.CacheDir, '\x00') {
 		return nil, errors.New("trivy adapter: executable is required")
+	}
+	if len(cfg.DBRepositories) > 8 {
+		return nil, errors.New("trivy adapter: too many DB repositories")
+	}
+	seenRepositories := make(map[string]struct{}, len(cfg.DBRepositories))
+	for _, repository := range cfg.DBRepositories {
+		if !validDBRepository(repository) {
+			return nil, errors.New("trivy adapter: invalid DB repository configuration")
+		}
+		if _, duplicate := seenRepositories[repository]; duplicate {
+			return nil, errors.New("trivy adapter: duplicate DB repository configuration")
+		}
+		seenRepositories[repository] = struct{}{}
 	}
 	if cfg.Timeout == 0 {
 		cfg.Timeout = defaultTimeout
@@ -68,18 +129,51 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.Timeout < time.Second || cfg.MaxStdout < 1024 || cfg.MaxStderr < 1024 || cfg.MaxConcurrency < 1 {
 		return nil, errors.New("trivy adapter: invalid resource limits")
 	}
-	return &Adapter{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency)}, nil
+	cfg.DBRepositories = append([]string(nil), cfg.DBRepositories...)
+	return &Adapter{cfg: cfg, sem: make(chan struct{}, cfg.MaxConcurrency), status: DatabaseMaintenanceSnapshot{State: DatabaseStateUnknown}}, nil
+}
+
+func validDBRepository(value string) bool {
+	if value == "" || value != strings.TrimSpace(value) || len(value) > 256 ||
+		strings.Contains(value, "://") || strings.ContainsAny(value, "@,*?[]\\\x00\r\n\t ") {
+		return false
+	}
+	parts := strings.Split(value, "/")
+	if len(parts) < 2 || parts[0] == "" || strings.HasPrefix(value, "-") {
+		return false
+	}
+	for _, part := range parts[1:] {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *Adapter) Metadata(ctx context.Context) (q1.ScannerMetadata, error) {
-	var metadata q1.ScannerMetadata
 	if a == nil || ctx == nil {
-		return metadata, q1.NewFailure(q1.DiagnosticScannerUnavailable, nil)
+		return q1.ScannerMetadata{}, q1.NewFailure(q1.DiagnosticScannerUnavailable, nil)
 	}
+	release, err := a.acquireFreshDatabase(ctx)
+	if err != nil {
+		return q1.ScannerMetadata{}, err
+	}
+	defer release()
+	return a.metadata(ctx)
+}
+
+func (a *Adapter) metadata(ctx context.Context) (q1.ScannerMetadata, error) {
+	metadata, _, err := a.inspectMetadata(ctx)
+	return metadata, err
+}
+
+func (a *Adapter) inspectMetadata(ctx context.Context) (q1.ScannerMetadata, databaseMetadata, error) {
+	var metadata q1.ScannerMetadata
+	var database databaseMetadata
 	operationCtx, cancel := context.WithTimeout(ctx, a.cfg.Timeout)
 	defer cancel()
 	if err := a.acquire(operationCtx); err != nil {
-		return metadata, q1.NewFailure(contextFailureCode(operationCtx), nil)
+		return metadata, database, q1.NewFailure(contextFailureCode(operationCtx), nil)
 	}
 	defer a.release()
 	stdout, _, err := a.run(operationCtx, a.cfg.Timeout, a.cfg.MaxStdout, a.cfg.MaxStderr, a.commandArgs("--version")...)
@@ -92,21 +186,276 @@ func (a *Adapter) Metadata(ctx context.Context) (q1.ScannerMetadata, error) {
 				code = q1.DiagnosticScannerUnavailable
 			}
 		}
-		return metadata, q1.NewFailure(code, nil)
+		return metadata, database, q1.NewFailure(code, nil)
 	}
 	text := string(stdout)
 	version := versionLine.FindStringSubmatch(text)
 	if len(version) != 2 || version[1] == "" {
-		return metadata, q1.NewFailure(q1.DiagnosticScannerUnavailable, nil)
+		return metadata, database, q1.NewFailure(q1.DiagnosticScannerUnavailable, nil)
 	}
 	metadata.Version = strings.TrimPrefix(version[1], "v")
 	if match := databaseVersionLine.FindStringSubmatch(text); len(match) == 2 {
 		metadata.DatabaseVersion = match[1]
+		database.version = match[1]
 	}
 	if match := databaseUpdatedLine.FindStringSubmatch(text); len(match) == 2 {
 		metadata.DatabaseUpdatedAt = strings.TrimSpace(match[1])
+		database.updatedAt = metadata.DatabaseUpdatedAt
 	}
-	return metadata, nil
+	if match := databaseNextUpdateLine.FindStringSubmatch(text); len(match) == 2 {
+		database.nextUpdate = strings.TrimSpace(match[1])
+	}
+	if match := databaseDownloadedAtLine.FindStringSubmatch(text); len(match) == 2 {
+		database.downloadedAt = strings.TrimSpace(match[1])
+	}
+	return metadata, database, nil
+}
+
+// EnsureDatabase checks the configured Trivy cache and updates it only when
+// metadata is missing or outside Q1's approved freshness window. The exclusive
+// lock prevents scans using this Adapter from sharing the cache during update.
+func (a *Adapter) EnsureDatabase(ctx context.Context) (DatabaseMaintenanceStatus, error) {
+	if a == nil || ctx == nil {
+		return "", q1.NewFailure(q1.DiagnosticScannerUnavailable, nil)
+	}
+	if !a.maintenance.TryRLock() {
+		return "", q1.NewFailure(q1.DiagnosticDatabaseUpdateInProgress, nil)
+	}
+
+	metadata, database, err := a.inspectMetadata(ctx)
+	if err != nil {
+		a.setMaintenanceSnapshot(DatabaseStateUnavailable, q1.FailureCode(err), database, true, false)
+		a.maintenance.RUnlock()
+		return "", err
+	}
+	code := q1.DatabaseFreshnessDiagnostic(metadata, time.Now().UTC())
+	if code == "" {
+		a.setMaintenanceSnapshot(DatabaseStateReady, "", database, true, false)
+		a.maintenance.RUnlock()
+		return DatabaseMaintenanceReady, nil
+	}
+	if !databaseNeedsUpdate(code) {
+		a.setMaintenanceSnapshot(DatabaseStateUnavailable, code, database, true, false)
+		a.maintenance.RUnlock()
+		return "", q1.NewFailure(code, nil)
+	}
+	if code == q1.DiagnosticDatabaseStale {
+		a.setMaintenanceSnapshot(DatabaseStateStale, code, database, true, false)
+	}
+	a.maintenance.RUnlock()
+	if !a.maintenance.TryLock() {
+		return "", q1.NewFailure(q1.DiagnosticDatabaseUpdateInProgress, nil)
+	}
+	defer a.maintenance.Unlock()
+	a.setMaintenanceSnapshot(DatabaseStateChecking, "", database, false, false)
+
+	// A second maintainer may have refreshed the cache between the read and
+	// exclusive-lock attempts. Recheck before downloading.
+	metadata, database, err = a.inspectMetadata(ctx)
+	if err != nil {
+		a.setMaintenanceSnapshot(DatabaseStateUnavailable, q1.FailureCode(err), database, true, false)
+		return "", err
+	}
+	code = q1.DatabaseFreshnessDiagnostic(metadata, time.Now().UTC())
+	if code == "" {
+		a.setMaintenanceSnapshot(DatabaseStateReady, "", database, true, false)
+		return DatabaseMaintenanceReady, nil
+	}
+	if !databaseNeedsUpdate(code) {
+		a.setMaintenanceSnapshot(DatabaseStateUnavailable, code, database, true, false)
+		return "", q1.NewFailure(code, nil)
+	}
+	a.setMaintenanceSnapshot(DatabaseStateUpdating, code, database, true, false)
+
+	lastCode := code
+	for attempt := 0; attempt < defaultDBUpdateAttempts; attempt++ {
+		if attempt > 0 {
+			if err := waitForRetry(ctx); err != nil {
+				lastCode = databaseUpdateContextCode(err)
+				a.setMaintenanceSnapshot(DatabaseStateUpdateFailed, lastCode, database, true, false)
+				return "", q1.NewFailure(lastCode, nil)
+			}
+		}
+		if err := a.downloadDatabase(ctx); err != nil {
+			lastCode = q1.FailureCode(err)
+			if ctx.Err() != nil || attempt+1 == defaultDBUpdateAttempts {
+				a.setMaintenanceSnapshot(DatabaseStateUpdateFailed, lastCode, database, true, false)
+				return "", err
+			}
+			continue
+		}
+
+		metadata, database, err = a.inspectMetadata(ctx)
+		if err != nil {
+			a.setMaintenanceSnapshot(DatabaseStateUnavailable, q1.FailureCode(err), database, true, false)
+			return "", err
+		}
+		lastCode = q1.DatabaseFreshnessDiagnostic(metadata, time.Now().UTC())
+		if lastCode == "" {
+			a.setMaintenanceSnapshot(DatabaseStateReady, "", database, true, true)
+			return DatabaseMaintenanceUpdated, nil
+		}
+		if !databaseNeedsUpdate(lastCode) {
+			a.setMaintenanceSnapshot(DatabaseStateUpdateFailed, lastCode, database, true, false)
+			return "", q1.NewFailure(lastCode, nil)
+		}
+	}
+	a.setMaintenanceSnapshot(DatabaseStateUpdateFailed, lastCode, database, true, false)
+	return "", q1.NewFailure(lastCode, nil)
+}
+
+func (a *Adapter) Snapshot() DatabaseMaintenanceSnapshot {
+	if a == nil {
+		return DatabaseMaintenanceSnapshot{State: DatabaseStateUnavailable, DiagnosticCode: q1.DiagnosticScannerUnavailable}
+	}
+	a.statusMu.RLock()
+	defer a.statusMu.RUnlock()
+	return a.status
+}
+
+func (a *Adapter) setMaintenanceSnapshot(state DatabaseMaintenanceState, diagnostic string, metadata databaseMetadata, checked, successfulUpdate bool) {
+	if a == nil {
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	a.statusMu.Lock()
+	defer a.statusMu.Unlock()
+	a.status.State = state
+	a.status.DiagnosticCode = diagnostic
+	if checked {
+		a.status.LastCheckedAt = now
+	}
+	if state == DatabaseStateUpdating {
+		a.status.LastMaintenanceAt = now
+	}
+	if metadata.version != "" {
+		a.status.DatabaseVersion = metadata.version
+	}
+	if updated := normalizedTrivyTimestamp(metadata.updatedAt); updated != "" {
+		a.status.UpdatedAt = updated
+	}
+	if next := normalizedTrivyTimestamp(metadata.nextUpdate); next != "" {
+		a.status.NextUpdate = next
+	}
+	if downloaded := normalizedTrivyTimestamp(metadata.downloadedAt); downloaded != "" {
+		a.status.LastSuccessfulUpdateAt = downloaded
+	} else if successfulUpdate {
+		a.status.LastSuccessfulUpdateAt = now
+	}
+}
+
+func normalizedTrivyTimestamp(value string) string {
+	parsed, ok := parseTrivyTimestamp(value)
+	if !ok {
+		return ""
+	}
+	return parsed.UTC().Format(time.RFC3339Nano)
+}
+
+func parseTrivyTimestamp(value string) (time.Time, bool) {
+	value = strings.TrimSpace(value)
+	if parsed, err := time.Parse(time.RFC3339Nano, value); err == nil {
+		return parsed.UTC(), true
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05.999999999 -0700 MST", "2006-01-02 15:04:05 -0700 MST"} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// RunMaintenanceLoop checks immediately and then at a bounded cadence. The
+// report callback receives fixed diagnostics only; process output is not exposed.
+func (a *Adapter) RunMaintenanceLoop(ctx context.Context, interval time.Duration, report func(error)) {
+	if a == nil || ctx == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = defaultDBCheckInterval
+	}
+	check := func() bool {
+		_, err := a.EnsureDatabase(ctx)
+		if report != nil {
+			report(err)
+		}
+		return ctx.Err() == nil
+	}
+	if !check() {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !check() {
+				return
+			}
+		}
+	}
+}
+
+func databaseNeedsUpdate(code string) bool {
+	return code == q1.DiagnosticDatabaseMetadataMissing || code == q1.DiagnosticDatabaseStale || code == q1.DiagnosticDatabaseVersionUnsupported
+}
+
+func (a *Adapter) downloadDatabase(ctx context.Context) error {
+	updateTimeout := min(a.cfg.Timeout, defaultDBUpdateTimeout)
+	operationCtx, cancel := context.WithTimeout(ctx, updateTimeout)
+	defer cancel()
+	if err := a.acquire(operationCtx); err != nil {
+		return q1.NewFailure(databaseUpdateContextCode(err), nil)
+	}
+	defer a.release()
+	args := []string{"image", "--download-db-only", "--timeout", updateTimeout.String()}
+	if len(a.cfg.DBRepositories) > 0 {
+		args = append(args, "--db-repository", strings.Join(a.cfg.DBRepositories, ","))
+	}
+	_, stderr, err := a.run(operationCtx, updateTimeout, a.cfg.MaxStdout, a.cfg.MaxStderr, a.commandArgs(args...)...)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, errOutputTooLarge) {
+		return q1.NewFailure(q1.DiagnosticScanOutputTooLarge, nil)
+	}
+	if operationCtx.Err() != nil {
+		return q1.NewFailure(databaseUpdateContextCode(operationCtx.Err()), nil)
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return q1.NewFailure(q1.DiagnosticScannerUnavailable, nil)
+	}
+	message := strings.ToLower(string(stderr))
+	for _, marker := range []string{"no such host", "connection refused", "network is unreachable", "i/o timeout", "tls handshake", "lookup ", "unauthorized", "denied", "connection reset"} {
+		if strings.Contains(message, marker) {
+			return q1.NewFailure(q1.DiagnosticDatabaseDownloadUnavailable, nil)
+		}
+	}
+	return q1.NewFailure(q1.DiagnosticDatabaseUpdateFailed, nil)
+}
+
+func databaseUpdateContextCode(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return q1.DiagnosticDatabaseUpdateTimeout
+	}
+	if errors.Is(err, context.Canceled) {
+		return "TRIVY_CANCELLED"
+	}
+	return q1.DiagnosticDatabaseUpdateFailed
+}
+
+func waitForRetry(ctx context.Context) error {
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (a *Adapter) ScanImage(ctx context.Context, image domain.ImageRef) (q1.ImageScanReport, error) {
@@ -119,6 +468,11 @@ func (a *Adapter) ScanImage(ctx context.Context, image domain.ImageRef) (q1.Imag
 	}
 	operationCtx, cancel := context.WithTimeout(ctx, a.cfg.Timeout)
 	defer cancel()
+	release, err := a.acquireFreshDatabase(operationCtx)
+	if err != nil {
+		return q1.ImageScanReport{}, err
+	}
+	defer release()
 	if err := a.acquire(operationCtx); err != nil {
 		return q1.ImageScanReport{}, q1.NewFailure(contextFailureCode(operationCtx), nil)
 	}
@@ -138,6 +492,69 @@ func (a *Adapter) ScanImage(ctx context.Context, image domain.ImageRef) (q1.Imag
 		return q1.ImageScanReport{}, q1.NewFailure("TRIVY_IDENTITY_MISMATCH", nil)
 	}
 	return report, nil
+}
+
+// acquireFreshDatabase returns with the shared maintenance lock held. A scan
+// therefore uses the exact cache state whose metadata it just validated.
+func (a *Adapter) acquireFreshDatabase(ctx context.Context) (func(), error) {
+	deadline := time.Now().Add(defaultDBUpdateWait)
+	for {
+		if !a.maintenance.TryRLock() {
+			if err := waitForMaintenanceRetry(ctx, time.Until(deadline)); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		metadata, database, err := a.inspectMetadata(ctx)
+		if err != nil {
+			a.setMaintenanceSnapshot(DatabaseStateUnavailable, q1.FailureCode(err), database, true, false)
+			a.maintenance.RUnlock()
+			return nil, err
+		}
+		code := q1.DatabaseFreshnessDiagnostic(metadata, time.Now().UTC())
+		if code == "" {
+			a.setMaintenanceSnapshot(DatabaseStateReady, "", database, true, false)
+			return a.maintenance.RUnlock, nil
+		}
+		state := DatabaseStateUnavailable
+		if code == q1.DiagnosticDatabaseStale {
+			state = DatabaseStateStale
+		}
+		a.setMaintenanceSnapshot(state, code, database, true, false)
+		a.maintenance.RUnlock()
+		if _, err := a.EnsureDatabase(ctx); err != nil {
+			if q1.FailureCode(err) != q1.DiagnosticDatabaseUpdateInProgress {
+				return nil, err
+			}
+			if err := waitForMaintenanceRetry(ctx, time.Until(deadline)); err != nil {
+				return nil, err
+			}
+		}
+	}
+}
+
+func waitForMaintenanceRetry(ctx context.Context, remaining time.Duration) error {
+	if ctx == nil {
+		return q1.NewFailure(q1.DiagnosticScannerUnavailable, nil)
+	}
+	if ctx.Err() != nil {
+		return q1.NewFailure(contextFailureCode(ctx), nil)
+	}
+	if remaining <= 0 {
+		return q1.NewFailure(q1.DiagnosticDatabaseUpdateInProgress, nil)
+	}
+	step := min(remaining, 25*time.Millisecond)
+	timer := time.NewTimer(step)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return q1.NewFailure(contextFailureCode(ctx), nil)
+	case <-timer.C:
+		if step == remaining {
+			return q1.NewFailure(q1.DiagnosticDatabaseUpdateInProgress, nil)
+		}
+		return nil
+	}
 }
 
 func (a *Adapter) acquire(ctx context.Context) error {

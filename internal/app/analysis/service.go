@@ -422,6 +422,10 @@ func (s *Service) Profile(ctx context.Context, ref domain.WorkloadRef) (ProfileS
 		}
 		return ProfileSkeleton{}, fmt.Errorf("analysis: read latest workload profile: %w", err)
 	}
+	if profile.Profile.WorkloadRef.LogicalKey() != ref.LogicalKey() ||
+		(ref.UID != "" && !profileIdentityHasUID(profile, ref.UID)) {
+		return ProfileSkeleton{}, fmt.Errorf("%w: profile identity does not match selected workload", ErrProfileNotReady)
+	}
 	return s.attachQ2Profile(ctx, profile)
 }
 
@@ -1126,16 +1130,23 @@ func safeExecutionFailure(err error) string {
 
 func q1FailureDiagnostic(outcome q1module.Outcome) string {
 	allowed := map[string]struct{}{
-		q1module.DiagnosticScannerUnavailable:  {},
-		q1module.DiagnosticScanFailed:          {},
-		q1module.DiagnosticDatabaseUnavailable: {},
-		q1module.DiagnosticRegistryUnavailable: {},
-		q1module.DiagnosticScanTimeout:         {},
-		q1module.DiagnosticScanOutputTooLarge:  {},
-		q1module.DiagnosticInvalidSeverity:     {},
-		q1module.DiagnosticBasisMismatch:       {},
-		"TRIVY_IDENTITY_MISMATCH":              {},
-		"TRIVY_CANCELLED":                      {},
+		q1module.DiagnosticScannerUnavailable:          {},
+		q1module.DiagnosticScanFailed:                  {},
+		q1module.DiagnosticDatabaseUnavailable:         {},
+		q1module.DiagnosticDatabaseMetadataMissing:     {},
+		q1module.DiagnosticDatabaseStale:               {},
+		q1module.DiagnosticDatabaseUpdateFailed:        {},
+		q1module.DiagnosticDatabaseUpdateTimeout:       {},
+		q1module.DiagnosticDatabaseUpdateInProgress:    {},
+		q1module.DiagnosticDatabaseDownloadUnavailable: {},
+		q1module.DiagnosticDatabaseVersionUnsupported:  {},
+		q1module.DiagnosticRegistryUnavailable:         {},
+		q1module.DiagnosticScanTimeout:                 {},
+		q1module.DiagnosticScanOutputTooLarge:          {},
+		q1module.DiagnosticInvalidSeverity:             {},
+		q1module.DiagnosticBasisMismatch:               {},
+		"TRIVY_IDENTITY_MISMATCH":                      {},
+		"TRIVY_CANCELLED":                              {},
 	}
 	for _, image := range outcome.Images {
 		if _, ok := allowed[image.TrivyErrorCode]; ok {

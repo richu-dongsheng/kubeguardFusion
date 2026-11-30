@@ -1,12 +1,11 @@
 import { useState } from 'react'
 import type { AnalysisRunResponse, ProfileSkeleton, Q3HubbleCaptureProfile, Q3HubbleEndpointProfile, StageAnalysisState, WorkloadSummary } from '../api/types'
 import {
-  NO_RISK_CONCLUSION,
-  NO_RISK_CONCLUSION_NOTE,
   confidenceLabel,
   freshnessLabel,
-  hasRiskConclusion,
+  formatTime,
   imageLabel,
+  riskConclusionForProfile,
   riskLevelLabel,
   runStatusLabel,
   shortDigest,
@@ -27,6 +26,7 @@ interface Props {
   error?: string
   onAnalyze: () => void
   onRefresh: () => void
+  historical?: { startedAt: string; analysisRunID: string }
 }
 
 type StageTab = 'overview' | 'Q1' | 'Q2' | 'Q3' | 'Q4' | 'Q5'
@@ -93,6 +93,11 @@ function stageFactsFor(profile?: ProfileSkeleton): Record<'Q1' | 'Q2' | 'Q3' | '
   })()
   const q4Incidents = Array.isArray(q4?.incidents) ? q4.incidents.length : undefined
   const referenceScore = q5?.reference_score
+  const q5DecisionLevel = q5?.decision?.unified_risk_level
+  const q5Authoritative = Boolean(q5?.authoritative &&
+    (q5DecisionLevel === 'LOW' || q5DecisionLevel === 'MEDIUM' || q5DecisionLevel === 'HIGH' || q5DecisionLevel === 'CRITICAL'))
+  const referenceRunEligible = profile?.run_status === 'PARTIAL' || profile?.run_status === 'SUCCEEDED'
+  const showQ5ReferenceScore = Boolean(referenceScore && q5?.authoritative === false && referenceRunEligible)
 
   // 新鲜度只来自 Q5 的阶段摘要（本次 Run 对 Q1–Q4 的评估输入），
   // 没有该摘要时不做任何推断。
@@ -111,9 +116,9 @@ function stageFactsFor(profile?: ProfileSkeleton): Record<'Q1' | 'Q2' | 'Q3' | '
 
   const q5Summary = (() => {
     if (!q5) return { summary: '未返回 Q5 评估', detail: '当前 Profile 没有 Q5 Risk/Gate 投影，统一风险未知。' }
-    if (q5.authoritative) return { summary: '已评估 · 权威结论', detail: 'Q5 已生成权威 RiskDecision。' }
+    if (q5Authoritative) return { summary: '已评估 · 权威结论', detail: 'Q5 已生成权威 RiskDecision。' }
     const blockers = Array.isArray(q5.blockers) ? q5.blockers.length : 0
-    if (referenceScore) {
+    if (showQ5ReferenceScore && referenceScore) {
       return {
         summary: `参考风险 ${referenceScore.score}/100 · 非权威`,
         detail: `已分析事实风险为 ${referenceScore.risk_level}，算法 ${referenceScore.algorithm_version}；覆盖不足仍阻止完整权威结论。`,
@@ -159,10 +164,10 @@ function stageFactsFor(profile?: ProfileSkeleton): Record<'Q1' | 'Q2' | 'Q3' | '
       warn: q4Coverage !== 'COMPLETE',
     },
     Q5: {
-      coverage: q5?.authoritative ? 'COMPLETE' : 'UNKNOWN',
+      coverage: q5Authoritative ? 'COMPLETE' : 'UNKNOWN',
       summary: q5Summary.summary,
       detail: q5Summary.detail,
-      warn: !q5?.authoritative,
+      warn: !q5Authoritative,
     },
   }
 }
@@ -177,6 +182,7 @@ export function ProfilePanel({
   error,
   onAnalyze,
   onRefresh,
+  historical,
 }: Props) {
   const [activeTab, setActiveTab] = useState<StageTab>('overview')
   const context = profile?.context ?? undefined
@@ -191,14 +197,14 @@ export function ProfilePanel({
   const shownRunStatus = run?.status ?? profile?.run_status
   const analysisRunID = run?.analysis_run_id ?? profile?.analysis_run_id
   const failureReason = run?.failure_reason ?? profile?.failure_reason
-  const hasAuthoritativeConclusion = hasRiskConclusion(profile?.profile?.unified_risk_level)
-  const riskConclusionTitle = hasAuthoritativeConclusion ? riskLevelLabel(profile?.profile?.unified_risk_level) : NO_RISK_CONCLUSION
-  const riskConclusionNote = NO_RISK_CONCLUSION_NOTE
+  // 风险结论的唯一推导入口：概览卡与 Q5 详情页共用，避免“尚未分析”与
+  // “暂不可判定”在同一页面出现两种说法。
+  const riskConclusion = riskConclusionForProfile(profile, shownRunStatus)
   const referenceScore = profile?.q5_risk?.reference_score
-  const canScoreRun = shownRunStatus === 'PARTIAL' || shownRunStatus === 'SUCCEEDED'
-  const showReferenceScore = Boolean(referenceScore && !hasAuthoritativeConclusion && profile?.q5_risk?.authoritative === false && canScoreRun)
-  const showNoReferenceScore = Boolean(profile?.q5_risk?.evaluated && !hasAuthoritativeConclusion &&
-    profile?.q5_risk?.authoritative === false && !referenceScore && canScoreRun)
+  const showReferenceScore = Boolean(referenceScore && profile?.q5_risk?.authoritative === false &&
+    (shownRunStatus === 'PARTIAL' || shownRunStatus === 'SUCCEEDED'))
+  const showNoReferenceScore = Boolean(profile?.q5_risk?.evaluated && profile?.q5_risk?.authoritative === false && !referenceScore &&
+    (shownRunStatus === 'PARTIAL' || shownRunStatus === 'SUCCEEDED'))
   const stageFacts = stageFactsFor(profile)
 
   const stageState = (stage: string): StageAnalysisState | 'UNKNOWN' => {
@@ -217,13 +223,19 @@ export function ProfilePanel({
           <h2 id="profile-heading">{workload.workload_ref.namespace}/{workload.workload_ref.name}</h2>
           <p className="muted small">{workload.workload_ref.cluster} · {workload.workload_ref.kind} · UID {workload.uid || workload.workload_ref.uid || '未知'}</p>
         </div>
-        <div className="row row-wrap">
+        {!historical && <div className="row row-wrap">
           <button type="button" onClick={onAnalyze} disabled={analyzing} aria-busy={analyzing}>
             {analyzing ? '分析运行中…' : '运行安全分析'}
           </button>
           <button type="button" className="secondary" onClick={onRefresh} disabled={analyzing}>刷新快照</button>
-        </div>
+        </div>}
       </div>
+
+      {historical && <div className="history-snapshot-banner" role="note">
+        <strong>历史快照 · 只读</strong>
+        <span className="mono break-word">Run ID：{historical.analysisRunID}</span>
+        <span>分析时间：{formatTime(historical.startedAt)}</span>
+      </div>}
 
       <div className="profile-status-strip" aria-live="polite">
         {shownRunStatus ? <span className="badge badge-neutral">AnalysisRun：{runStatusLabel(shownRunStatus)}</span> : null}
@@ -237,11 +249,14 @@ export function ProfilePanel({
       {shownRunStatus === 'PARTIAL' && (
         <p className="warn-text" role="status">分析部分完成。未返回或覆盖不足的阶段按 UNKNOWN 处理，不代表安全或零风险。</p>
       )}
-      {profileLoadState === 'loading' && !analyzing && <p className="muted" role="status">正在读取当前 Workload 的最新 Profile…</p>}
-      {profileLoadState === 'not-found' && !run && (
+      {profileLoadState === 'loading' && !analyzing && <p className="muted" role="status">{historical ? '正在读取所选 AnalysisRun 的历史快照…' : '正在读取当前 Workload 的最新 Profile…'}</p>}
+      {profileLoadState === 'not-found' && historical && (
+        <p className="warn-text" role="status">此 AnalysisRun 的历史详情不可恢复；未使用最新 Profile 替代。</p>
+      )}
+      {profileLoadState === 'not-found' && !historical && !run && (
         <p className="muted" role="status">尚无可显示的历史 AnalysisRun Profile。请运行分析；当前未发现历史结果不代表安全。</p>
       )}
-      {profileLoadState === 'not-found' && run && (
+      {profileLoadState === 'not-found' && run && !historical && (
         <p className="warn-text" role="status">当前运行没有附带可显示 Profile，风险结论与覆盖状态未知。</p>
       )}
       {profileLoadState === 'error' && <p className="error-text" role="alert">Profile 暂时无法读取：{profileLoadError ?? '请稍后刷新。'}</p>}
@@ -254,16 +269,16 @@ export function ProfilePanel({
               ? `${referenceScore.score}/100 · ${riskLevelLabel(referenceScore.risk_level)}`
               : showNoReferenceScore
                 ? '当前证据不足以形成参考评分'
-                : riskConclusionTitle}
+                : riskConclusion.title}
           </strong>
           <p className="muted small">
             {showReferenceScore && referenceScore
               ? `非权威参考 · 基于本次已验证分析证据；置信度 ${confidenceLabel(referenceScore.confidence)}。工作负载完整安全结论仍受覆盖与 Gate 限制。`
               : showNoReferenceScore
-                ? `${riskConclusionTitle}：${riskConclusionNote}`
-              : hasAuthoritativeConclusion
+                ? `${riskConclusion.title}：${riskConclusion.note}`
+              : riskConclusion.authoritative
               ? `决策状态：${profile?.profile?.decision_state ?? '未知'} · 置信度：${confidenceLabel(profile?.profile?.confidence)}`
-              : riskConclusionNote}
+              : riskConclusion.note}
           </p>
         </div>
         <div className="stage-grid stage-grid-compact" aria-label="Q1 到 Q5 阶段状态">
@@ -372,6 +387,7 @@ export function Q3Details({ profile, state }: { profile?: ProfileSkeleton; state
   const networkFindings = Array.isArray(q3?.network_findings) ? q3.network_findings : undefined
   const diagnostics = Array.isArray(q3?.diagnostics) ? q3.diagnostics : undefined
   const network = q3?.network ?? undefined
+  const networkDiagnostics = Array.isArray(network?.diagnostics) ? network.diagnostics : undefined
   const services = Array.isArray(network?.services) ? network.services : undefined
   const paths = Array.isArray(network?.potential_paths) ? network.potential_paths : undefined
   const policies = Array.isArray(network?.policies) ? network.policies : undefined
@@ -424,6 +440,7 @@ export function Q3Details({ profile, state }: { profile?: ProfileSkeleton; state
               <Metric label="Service" value={services ? String(services.length) : '未知'} />
               <Metric label="Potential Path" value={paths ? String(paths.length) : '未知'} />
             </div>
+            {networkDiagnostics && networkDiagnostics.some((code) => !diagnostics?.includes(code)) && <DiagnosticList title="网络采集诊断" values={networkDiagnostics.filter((code) => !diagnostics?.includes(code))} />}
             <HubbleFlowPanel capture={network.hubble} observed={network.hubble_observed} />
             {readStatus && readStatus.length > 0 && <div className="chip-list">{visibleReadStatus.map((item) => <span className="badge badge-neutral" key={item.resource}>{item.resource}: {item.complete ? '已读取' : item.code || '不完整'}</span>)}</div>}
             {readStatus && readStatus.length > visibleReadStatus.length && <p className="muted small">仅显示前 {visibleReadStatus.length} / {readStatus.length} 项资源读取状态。</p>}
@@ -442,7 +459,7 @@ export function Q3Details({ profile, state }: { profile?: ProfileSkeleton; state
             {services && services.length > visibleServices.length && <p className="muted small">仅显示前 {visibleServices.length} / {services.length} 个 Service。</p>}
             {networkFindings && networkFindings.length > 0 && <><h4>网络分析 Findings</h4><FindingList findings={visibleNetworkFindings} />{networkFindings.length > visibleNetworkFindings.length && <p className="muted small">仅显示前 {visibleNetworkFindings.length} / {networkFindings.length} 条 Finding。</p>}</>}
             <h4>Attack Path</h4>
-            {paths ? paths.length === 0 ? <p className="muted">当前没有返回实际 Attack Path 分析结果。</p> : <div className="detail-grid">{visiblePaths.map((path) => <article className="nested-card" key={path.path_id}>
+            {paths ? paths.length === 0 ? <p className="muted">{attackPathEmptyMessage(state, network.complete_coverage)}</p> : <div className="detail-grid">{visiblePaths.map((path) => <article className="nested-card" key={path.path_id}>
               <div className="row row-between row-wrap"><strong className="mono">{path.path_id}</strong><span className="badge badge-neutral">{path.assertion_level} · {path.reachability}</span></div>
               <p>规则：{path.sensitive_rule}</p>
               {path.nodes && path.nodes.length > 0 && <>
@@ -461,6 +478,29 @@ export function Q3Details({ profile, state }: { profile?: ProfileSkeleton; state
       </>}
     </div>
   )
+}
+
+function attackPathEmptyMessage(state: StageAnalysisState | 'UNKNOWN', completeCoverage: boolean): string {
+  switch (state) {
+    case 'NOT_ANALYZED':
+      return 'Q3 静态网络分析尚未执行；当前没有攻击路径结论。'
+    case 'PENDING':
+      return 'Q3 静态网络分析等待执行；当前没有攻击路径结论。'
+    case 'RUNNING':
+      return 'Q3 静态网络分析仍在执行；当前没有最终攻击路径结论。'
+    case 'FAILED':
+      return 'Q3 静态网络分析失败；当前没有可用的攻击路径结论。'
+    case 'STALE':
+      return '当前 Q3 网络结果已过期；不能据此判断攻击路径。'
+    case 'SKIPPED':
+      return 'Q3 静态网络分析本次未运行；当前没有攻击路径结论。'
+    case 'SUCCEEDED':
+      return completeCoverage
+        ? '当前快照未生成符合规则的静态潜在攻击路径，不代表不存在其他攻击路径。'
+        : '当前 Q3 网络覆盖不足，未形成符合规则的静态路径结论；未生成路径不代表不存在其他攻击路径。'
+    default:
+      return 'Q3 静态网络分析状态未知；当前没有可确认的攻击路径结论。'
+  }
 }
 
 function HubbleFlowPanel({ capture, observed }: { capture?: Q3HubbleCaptureProfile | null; observed: boolean }) {
@@ -578,17 +618,15 @@ export function Q5Details({ profile, state, runStatus }: { profile?: ProfileSkel
   const visibleBlockers = (blockers ?? []).slice(0, 10)
   const visibleRefreshRecommendations = (refreshRecommendations ?? []).slice(0, 5)
   // 与概览卡共用同一推导：只有 q5.authoritative 且存在 Decision 时才展示真实等级。
-  const q5HasAuthoritativeConclusion = Boolean(q5?.authoritative && hasRiskConclusion(profile?.profile?.unified_risk_level))
-  const q5RiskConclusionTitle = q5HasAuthoritativeConclusion ? riskLevelLabel(profile?.profile?.unified_risk_level) : NO_RISK_CONCLUSION
-  const q5RiskConclusionNote = NO_RISK_CONCLUSION_NOTE
+  const riskConclusion = riskConclusionForProfile(profile, runStatus ?? profile?.run_status)
   const decision =
-    q5?.authoritative && hasRiskConclusion(q5?.decision?.unified_risk_level) ? q5.decision : undefined
+    q5?.authoritative && riskConclusion.state === 'AUTHORITATIVE' ? q5.decision : undefined
   return (
     <div className="stage-detail" role="tabpanel">
       <StageHeading title="Q5 · Unified Risk" state={state} note="只有权威 RiskDecision 可显示统一风险等级；Gate 未通过时明确展示不可判定原因。" />
-      {!q5 ? <UnknownPanel message={`${q5RiskConclusionTitle}：${q5RiskConclusionNote}`} /> : <>
+      {!q5 ? <UnknownPanel message={`${riskConclusion.title}：${riskConclusion.note}`} /> : <>
         {decision ? <section className="detail-card q5-decision-card">
-          <div className="row row-between row-wrap"><div><p className="eyebrow">权威风险决策</p><h3>{q5RiskConclusionTitle}</h3></div>
+          <div className="row row-between row-wrap"><div><p className="eyebrow">权威风险决策</p><h3>{riskConclusion.title}</h3></div>
             <span className="badge badge-ok">AUTHORITATIVE</span>
           </div>
           <p>Posture：{riskLevelLabel(decision.posture_risk)} · Runtime：{riskLevelLabel(decision.runtime_threat)} · 优先级分数：{decision.priority_score} · 置信度：{confidenceLabel(decision.confidence)} · 状态：{decision.decision_state}</p>
@@ -605,14 +643,14 @@ export function Q5Details({ profile, state, runStatus }: { profile?: ProfileSkel
             {referenceDrivers.length > 0 && <div><h4>最高分依据</h4><ul className="compact-list">{referenceDrivers.map((ref) => <li key={`${ref.type}-${ref.id}`}><span className="mono">{ref.type} · {ref.id}</span></li>)}</ul></div>}
           </section>
           <section className="detail-card q5-authority-note">
-            <p className="eyebrow">完整工作负载安全结论</p><h3>{q5RiskConclusionTitle}</h3>
-            <p className="warn-text">{q5RiskConclusionNote}</p>
+            <p className="eyebrow">完整工作负载安全结论</p><h3>{riskConclusion.title}</h3>
+            <p className="warn-text">{riskConclusion.note}</p>
           </section>
         </> : <section className="detail-card q5-decision-card">
-          <div className="row row-between row-wrap"><div><p className="eyebrow">完整工作负载安全结论</p><h3>{q5RiskConclusionTitle}</h3></div>
+          <div className="row row-between row-wrap"><div><p className="eyebrow">完整工作负载安全结论</p><h3>{riskConclusion.title}</h3></div>
             <span className="badge badge-warn">NON-AUTHORITATIVE / UNKNOWN</span>
           </div>
-          <p className="warn-text">{q5RiskConclusionNote}</p>
+          <p className="warn-text">{riskConclusion.note}</p>
           {q5.evaluated && (runStatus ?? profile?.run_status) !== 'FAILED' &&
             <p className="muted">当前证据不足以形成参考评分；未覆盖或未知阶段不计为零风险。</p>}
         </section>}

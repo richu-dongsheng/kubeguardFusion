@@ -346,6 +346,9 @@ func DatabaseFreshnessDiagnostic(metadata ScannerMetadata, at time.Time) string 
 	if strings.TrimSpace(metadata.DatabaseVersion) == "" || strings.TrimSpace(metadata.DatabaseUpdatedAt) == "" || at.IsZero() {
 		return DiagnosticDatabaseMetadataMissing
 	}
+	if strings.TrimSpace(metadata.DatabaseVersion) != SupportedTrivyDatabaseVersion {
+		return DiagnosticDatabaseVersionUnsupported
+	}
 	updatedAt, err := parseDatabaseUpdatedAt(metadata.DatabaseUpdatedAt)
 	if err != nil || updatedAt.After(at) {
 		return DiagnosticDatabaseMetadataMissing
