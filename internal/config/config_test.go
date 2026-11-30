@@ -221,7 +221,7 @@ func TestLoadCommittedExampleFile(t *testing.T) {
 	}
 }
 
-func TestLoadCompetitionDemoTemplateFromLocalDestination(t *testing.T) {
+func TestLoadCompetitionStandaloneLiveTemplate(t *testing.T) {
 	templatePath := filepath.Join("..", "..", "configs", "app.demo.yaml")
 	contents, err := os.ReadFile(templatePath)
 	if err != nil {
@@ -229,11 +229,11 @@ func TestLoadCompetitionDemoTemplateFromLocalDestination(t *testing.T) {
 	}
 
 	root := t.TempDir()
-	configDir := filepath.Join(root, "configs", "local")
+	configDir := filepath.Join(root, "configs")
 	if err := os.MkdirAll(configDir, 0o755); err != nil {
 		t.Fatalf("mkdir config dir: %v", err)
 	}
-	configPath := filepath.Join(configDir, "app.yaml")
+	configPath := filepath.Join(configDir, "app.demo.yaml")
 	if err := os.WriteFile(configPath, contents, 0o600); err != nil {
 		t.Fatalf("write demo config: %v", err)
 	}
@@ -257,10 +257,10 @@ func TestLoadCompetitionDemoTemplateFromLocalDestination(t *testing.T) {
 	if cfg.Agent.Enabled || cfg.Agent.LocalDemoMode || cfg.Response.Enabled {
 		t.Error("demo template must keep Agent and Response disabled")
 	}
-	if got, want := cfg.Storage.SQLitePath, filepath.Join(root, "var", "kubeguard-fusion.db"); got != want {
+	if got, want := cfg.Storage.SQLitePath, filepath.Join(root, "var", "desktop-live", "fusion.db"); got != want {
 		t.Errorf("demo sqlite path = %q, want %q", got, want)
 	}
-	if got, want := cfg.Storage.EvidenceDir, filepath.Join(root, "var", "evidence"); got != want {
+	if got, want := cfg.Storage.EvidenceDir, filepath.Join(root, "var", "desktop-live", "evidence"); got != want {
 		t.Errorf("demo evidence path = %q, want %q", got, want)
 	}
 }
