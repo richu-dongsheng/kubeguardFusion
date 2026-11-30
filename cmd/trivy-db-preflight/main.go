@@ -12,6 +12,7 @@ import (
 	trivyadapter "github.com/richu-dongsheng/kubeguard-fusion/internal/adapters/trivy"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/config"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/platform/cachelock"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/q1"
 )
 
@@ -38,9 +39,15 @@ func run() int {
 		fmt.Fprintln(os.Stderr, q1.DiagnosticScannerUnavailable)
 		return 2
 	}
+	dir, release, err := cachelock.Trivy(cfg.Q1.TrivyCacheDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	defer release()
 	adapter, err := trivyadapter.New(trivyadapter.Config{
 		Executable:     executable,
-		CacheDir:       cfg.Q1.TrivyCacheDir,
+		CacheDir:       dir,
 		DBRepositories: cfg.Q1.TrivyDBRepositories,
 	})
 	if err != nil {

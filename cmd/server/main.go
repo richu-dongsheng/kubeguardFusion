@@ -20,6 +20,7 @@ import (
 	"errors"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -33,6 +34,7 @@ import (
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/bootstrap"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/config"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/platform/cachelock"
 )
 
 // defaultConfigPath is used when KUBEGUARD_CONFIG is not set.
@@ -117,6 +119,27 @@ func main() {
 		"cluster_configured", cfg.Cluster.ReadPlaneConfigured(),
 	)
 
+	listener, err := net.Listen("tcp", cfg.Server.Addr())
+	if err != nil {
+		logger.Error("cannot bind HTTP listener", "error", err)
+		os.Exit(1)
+	}
+	defer listener.Close()
+	ctx, cancelLaunch, err := managedLaunch(ctx, listener)
+	if err != nil {
+		logger.Error("invalid desktop launch", "error", err)
+		os.Exit(1)
+	}
+	defer cancelLaunch()
+	if cfg.Q1.Configured() {
+		dir, release, err := cachelock.Trivy(cfg.Q1.TrivyCacheDir)
+		if err != nil {
+			logger.Error("Q1 cannot reserve the shared Trivy cache", "error", err)
+			os.Exit(1)
+		}
+		defer release()
+		cfg.Q1.TrivyCacheDir = dir
+	}
 	app, err := bootstrap.New(ctx, bootstrap.Options{Config: cfg, Logger: logger})
 	if err != nil {
 		logger.Error("failed to initialize application", "error", err)
@@ -170,7 +193,7 @@ func main() {
 	serverErrors := make(chan error, 1)
 	go func() {
 		logger.Info("KubeGuard Fusion server listening", "addr", cfg.Server.Addr())
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErrors <- err
 		}
 	}()

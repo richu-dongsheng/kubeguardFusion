@@ -49,6 +49,7 @@ func run(args []string) int {
 	checkCluster := flags.Bool("check-cluster", false, "make read-only requests to the configured Kubernetes API")
 	namespace := flags.String("namespace", "", "target namespace for workload permission checks")
 	deployment := flags.String("deployment", "", "target Deployment for Q3/Q2 permission checks")
+	distribution := flags.Bool("distribution", false, "check the standalone UI and listening address")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -90,10 +91,18 @@ func run(args []string) int {
 	} else {
 		r.add("WARN", "CONFIG", "configuration file absent", "built-in defaults are active; live Kubernetes analysis and optional scanners may be disabled")
 	}
-	r.add("PASS", "GO", "toolchain", runtime.Version())
-	checkCommandVersion(r, "FRONTEND", "Node.js", "node", "frontend development server unavailable", "--version")
-	checkCommandVersion(r, "FRONTEND", "npm", "npm", "frontend package scripts unavailable", "--version")
-	checkPorts(r, cfg)
+	if *distribution {
+		if info, err := os.Stat(filepath.Join("web", "dist", "index.html")); err != nil || !info.Mode().IsRegular() {
+			r.add("FAIL", "FRONTEND", "production frontend missing", "extract web/dist alongside the executable")
+		} else {
+			r.add("PASS", "FRONTEND", "production frontend present", "standalone UI does not require a development toolchain")
+		}
+	} else {
+		r.add("PASS", "GO", "toolchain", runtime.Version())
+		checkCommandVersion(r, "FRONTEND", "Node.js", "node", "frontend development server unavailable", "--version")
+		checkCommandVersion(r, "FRONTEND", "npm", "npm", "frontend package scripts unavailable", "--version")
+	}
+	checkPorts(r, cfg, *distribution)
 	checkStoragePaths(r, cfg)
 	checkKubeconfig(r, cfg)
 	checkTrivy(r, cfg)
@@ -171,20 +180,26 @@ func checkCommandVersion(r *reporter, component, label, executable, impact strin
 	r.add("PASS", component, label, version)
 }
 
-func checkPorts(r *reporter, cfg config.Config) {
-	checkPort := func(component, address string) {
+func checkPorts(r *reporter, cfg config.Config, distribution bool) {
+	checkPort := func(component, address, occupiedLevel string) {
 		listener, err := net.Listen("tcp", address)
 		if err != nil {
-			r.add("WARN", component, "port is occupied", "identify the existing local listener before starting this service")
+			r.add(occupiedLevel, component, "port is unavailable", "identify the existing listener or invalid address before starting this service")
 			return
 		}
 		_ = listener.Close()
 		r.add("PASS", component, "port is available", "local bind check passed")
 	}
-	checkPort("BACKEND", cfg.Server.Addr())
-	checkPort("FRONTEND", "127.0.0.1:5173")
+	checkPort("BACKEND", cfg.Server.Addr(), "FAIL")
+	if !distribution {
+		checkPort("FRONTEND", "127.0.0.1:5173", "WARN")
+	}
 	if !config.IsLoopbackListenHost(cfg.Server.Host) {
-		r.add("WARN", "BACKEND", "non-loopback bind", "API is reachable beyond this machine; verify the intended network boundary and Agent authentication")
+		level := "WARN"
+		if distribution {
+			level = "FAIL"
+		}
+		r.add(level, "BACKEND", "non-loopback bind", "the desktop launcher requires a loopback address")
 	}
 }
 
@@ -228,12 +243,12 @@ func checkKubeconfig(r *reporter, cfg config.Config) {
 	}
 	info, err := os.Stat(cfg.Cluster.ReadKubeconfigPath)
 	if err != nil || info.IsDir() {
-		r.add("FAIL", "KUBERNETES", "kubeconfig unavailable", "configured read-plane path does not identify a readable file")
+		r.add("WARN", "KUBERNETES", "kubeconfig unavailable", "configured read-plane path does not identify a readable file")
 		return
 	}
 	data, err := clientcmd.LoadFromFile(cfg.Cluster.ReadKubeconfigPath)
 	if err != nil || data == nil {
-		r.add("FAIL", "KUBERNETES", "kubeconfig invalid", "file could not be parsed; credential contents are not displayed")
+		r.add("WARN", "KUBERNETES", "kubeconfig invalid", "file could not be parsed; credential contents are not displayed")
 		return
 	}
 	contextName := strings.TrimSpace(cfg.Cluster.Context)
@@ -242,7 +257,7 @@ func checkKubeconfig(r *reporter, cfg config.Config) {
 	}
 	ctx, ok := data.Contexts[contextName]
 	if !ok || ctx == nil || data.Clusters[ctx.Cluster] == nil {
-		r.add("FAIL", "KUBERNETES", "context invalid", "configured context or referenced cluster is absent")
+		r.add("WARN", "KUBERNETES", "context invalid", "configured context or referenced cluster is absent")
 		return
 	}
 	r.add("PASS", "KUBERNETES", "kubeconfig context", "configured context and cluster entry exist; API connectivity is checked only with -check-cluster")
@@ -386,12 +401,12 @@ func checkAgent(r *reporter, cfg config.Config) {
 
 func checkKubernetes(r *reporter, cfg config.Config, namespace, deployment string) {
 	if !cfg.Cluster.ReadPlaneConfigured() {
-		r.add("FAIL", "KUBERNETES", "read plane not configured", "cluster permission checks cannot run")
+		r.add("WARN", "KUBERNETES", "read plane not configured", "cluster permission checks cannot run")
 		return
 	}
 	reader, err := k8sadapter.Open(k8sadapter.Options{KubeconfigPath: cfg.Cluster.ReadKubeconfigPath, Context: cfg.Cluster.Context})
 	if err != nil {
-		r.add("FAIL", "KUBERNETES", "read plane initialization failed", "check kubeconfig credential plugin and context settings")
+		r.add("WARN", "KUBERNETES", "read plane initialization failed", "check kubeconfig credential plugin and context settings")
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -407,14 +422,14 @@ func checkKubernetes(r *reporter, cfg config.Config, namespace, deployment strin
 			check = "API credentials rejected"
 			impact = "refresh the configured read-only credential through the approved process"
 		}
-		r.add("FAIL", "KUBERNETES", check, impact)
+		r.add("WARN", "KUBERNETES", check, impact)
 		return
 	}
 	r.add("PASS", "KUBERNETES", "API server reachable", "read-only version probe succeeded")
 
 	check := func(label string, err error) bool {
 		if err != nil {
-			r.add("FAIL", "KUBERNETES", label+" forbidden/unavailable", resourceImpact(err))
+			r.add("WARN", "KUBERNETES", label+" forbidden/unavailable", resourceImpact(err))
 			return false
 		}
 		r.add("PASS", "KUBERNETES", label, "read-only API request succeeded")
@@ -426,18 +441,18 @@ func checkKubernetes(r *reporter, cfg config.Config, namespace, deployment strin
 	check("list Pods across namespaces", podErr)
 
 	_, workloadErr := reader.ListWorkloads(ctx, cluster.ListOptions{Namespace: namespace, Limit: 1})
-	check("list Deployments in target namespace", workloadErr)
-	if workloadErr != nil {
+	ok := check("list Deployments", workloadErr)
+	if !ok || deployment == "" {
 		return
 	}
 	object, err := reader.GetDeployment(ctx, namespace, deployment)
 	if err != nil {
-		r.add("FAIL", "KUBERNETES", "get target Deployment failed", resourceImpact(err))
+		r.add("WARN", "KUBERNETES", "get target Deployment failed", resourceImpact(err))
 		return
 	}
 	ref := domain.WorkloadRef{Cluster: reader.Cluster(), Namespace: object.Namespace, Kind: "Deployment", Name: object.Name, UID: string(object.UID), APIVersion: "apps/v1"}
 	if ref.UID == "" {
-		r.add("FAIL", "KUBERNETES", "target Deployment UID missing", "the object identity could not be verified")
+		r.add("WARN", "KUBERNETES", "target Deployment UID missing", "the object identity could not be verified")
 		return
 	}
 	r.add("PASS", "KUBERNETES", "target Deployment found", "UID was read from the current API object")
@@ -456,12 +471,12 @@ func checkKubernetes(r *reporter, cfg config.Config, namespace, deployment strin
 		_, err = rbac.ListClusterRoleBindings(ctx)
 		check("list ClusterRoleBindings", err)
 	} else {
-		r.add("FAIL", "Q3", "RBAC reader unavailable", "Q3 effective-permission analysis cannot run")
+		r.add("WARN", "Q3", "RBAC reader unavailable", "Q3 effective-permission analysis cannot run")
 	}
 	if network, ok := any(reader).(cluster.NetworkReader); ok {
 		snapshot, err := network.GetNetworkSnapshot(ctx, ref)
 		if err != nil {
-			r.add("FAIL", "Q3", "network snapshot failed", resourceImpact(err))
+			r.add("WARN", "Q3", "network snapshot failed", resourceImpact(err))
 			return
 		}
 		for _, status := range snapshot.ReadStatus {
@@ -476,7 +491,7 @@ func checkKubernetes(r *reporter, cfg config.Config, namespace, deployment strin
 			}
 		}
 	} else {
-		r.add("FAIL", "Q3", "network reader unavailable", "Q3 NetworkPolicy, Service and EndpointSlice analysis cannot run")
+		r.add("WARN", "Q3", "network reader unavailable", "Q3 NetworkPolicy, Service and EndpointSlice analysis cannot run")
 	}
 }
 

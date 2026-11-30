@@ -3,12 +3,15 @@ param(
     [string]$ConfigPath,
     [switch]$CheckCluster,
     [string]$Namespace,
-    [string]$Deployment
+    [string]$Deployment,
+    [switch]$Distribution
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-if (-not (Get-Command go -ErrorAction SilentlyContinue)) { throw 'Go is required to run the read-only doctor.' }
+$doctor = Join-Path $repoRoot 'KubeGuardDoctor.exe'
+$bundled = Test-Path -LiteralPath $doctor -PathType Leaf
+if (-not $bundled -and -not (Get-Command go -ErrorAction SilentlyContinue)) { throw 'KubeGuardDoctor.exe is missing and Go is unavailable.' }
 if (($Namespace -and -not $Deployment) -or ($Deployment -and -not $Namespace)) { throw 'Pass both -Namespace and -Deployment for workload permission checks.' }
 if (($Namespace -or $Deployment) -and -not $CheckCluster) { throw 'Workload checks require -CheckCluster.' }
 
@@ -34,16 +37,21 @@ try {
 
     Push-Location $repoRoot
     try {
-        $goArgs = @('run', './cmd/doctor')
+        $doctorArgs = @()
+        if ($bundled -or $Distribution) { $doctorArgs += '-distribution' }
+        if (-not $ConfigPath -and $Distribution -and -not (Test-Path -LiteralPath 'configs/local/app.yaml' -PathType Leaf)) {
+            $ConfigPath = 'configs/app.demo.yaml'
+        }
         if (-not [string]::IsNullOrWhiteSpace($ConfigPath)) {
             $candidate = $ConfigPath
             if (-not [IO.Path]::IsPathRooted($candidate)) { $candidate = Join-Path $repoRoot $candidate }
             if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { throw 'The requested Fusion configuration file does not exist.' }
-            $goArgs += @('-config', (Resolve-Path -LiteralPath $candidate).Path)
+            $doctorArgs += @('-config', (Resolve-Path -LiteralPath $candidate).Path)
         }
-        if ($CheckCluster) { $goArgs += '-check-cluster' }
-        if ($Namespace) { $goArgs += @('-namespace', $Namespace, '-deployment', $Deployment) }
-        & go @goArgs
+        if ($CheckCluster) { $doctorArgs += '-check-cluster' }
+        if ($Namespace) { $doctorArgs += @('-namespace', $Namespace, '-deployment', $Deployment) }
+        if ($bundled) { & $doctor @doctorArgs }
+        else { & go run ./cmd/doctor @doctorArgs }
         exit $LASTEXITCODE
     } finally { Pop-Location }
 } finally {
