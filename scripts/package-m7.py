@@ -7,6 +7,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import runpy
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -175,8 +176,14 @@ def main():
         (release / "E-版本变更.md").write_bytes(guides["M7-版本与验收.md"])
         (release / "E-验收记录.md").write_bytes(record)
         (release / "BUILD.json").write_bytes(runtime["BUILD.json"])
-        (release / "SHA256SUMS.txt").write_bytes(checksums({path.name: path.read_bytes() for path in release.iterdir()}))
-        release.rename(output)
+        manifest = checksums({path.name: path.read_bytes() for path in release.iterdir()})
+        # Antivirus can hold ZIP handles on Windows. Publish through new files
+        # and write the checksum manifest last so interrupted copies are visible.
+        output.mkdir()
+        for path in release.iterdir():
+            with path.open("rb") as source, (output / path.name).open("xb") as target:
+                shutil.copyfileobj(source, target)
+        (output / "SHA256SUMS.txt").write_bytes(manifest)
     print(f"Packaged revision {revision} and KubeGuard-Lite {pin}.")
 
 
