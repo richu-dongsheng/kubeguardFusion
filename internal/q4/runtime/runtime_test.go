@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +40,47 @@ func TestFalcoParserRetainsPriorityAndSanitizesProcess(t *testing.T) {
 	}
 	if strings.Contains(event.Process.Name, "secret") || strings.Contains(event.Process.ParentBinary, "secret") {
 		t.Fatalf("sensitive argument leaked into process summary: %+v", event.Process)
+	}
+}
+
+func TestFalcoParserContainerID(t *testing.T) {
+	fullID := strings.Repeat("abcdef0123456789", 4)
+	shortID := fullID[:12]
+	for _, tt := range []struct {
+		name      string
+		short     any
+		full      any
+		wantID    string
+		wantCodes []string
+	}{
+		{name: "short only", short: shortID, wantID: shortID},
+		{name: "full only", full: fullID, wantID: fullID},
+		{name: "matching prefix", short: strings.ToUpper(shortID), full: fullID, wantID: fullID},
+		{name: "conflicting IDs", short: "112233445566", full: fullID, wantCodes: []string{q4runtime.DiagnosticContainerIDConflict}},
+		{name: "containerd prefixes", short: "containerd://" + shortID, full: "containerd://" + fullID, wantID: fullID},
+		{name: "unavailable IDs", short: " ", full: "<NA>"},
+		{name: "invalid full falls back to short", short: shortID, full: shortID, wantID: shortID, wantCodes: []string{"CONTAINER_ID_INVALID"}},
+		{name: "malformed short cannot supply identity", short: "not-hex", full: fullID, wantID: fullID, wantCodes: []string{"CONTAINER_ID_INVALID"}},
+		{name: "invalid IDs", short: 123456789012, full: strings.Repeat("g", 64), wantCodes: []string{"CONTAINER_ID_INVALID"}},
+		{name: "host sentinel", short: "host", wantID: "host"},
+		{name: "host conflicts with container", short: "host", full: fullID, wantCodes: []string{q4runtime.DiagnosticContainerIDConflict}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{
+				"time":          ingested,
+				"output_fields": map[string]any{"container.id": tt.short, "container.full_id": tt.full},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			event, err := (q4runtime.FalcoParser{}).Parse(context.Background(), raw, ingested)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if event.ContainerID != tt.wantID || !slices.Equal(event.Diagnostics, tt.wantCodes) {
+				t.Fatalf("container ID and diagnostics = %q %v, want %q %v", event.ContainerID, event.Diagnostics, tt.wantID, tt.wantCodes)
+			}
+		})
 	}
 }
 

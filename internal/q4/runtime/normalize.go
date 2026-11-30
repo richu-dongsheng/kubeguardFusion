@@ -24,7 +24,11 @@ var (
 	ErrUnsupportedEvent  = errors.New("q4: unsupported runtime event")
 	credentialAssignment = regexp.MustCompile(`(?i)(authorization|bearer|token|password|passwd|secret|api[_-]?key|client[_-]?secret|access[_-]?key|private[_-]?key|credential|cookie)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)`)
 	bearerCredential     = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*`)
+	containerIDHex       = regexp.MustCompile(`^[0-9a-fA-F]{12,64}$`)
 )
+
+// DiagnosticContainerIDConflict marks an event with contradictory container identity.
+const DiagnosticContainerIDConflict = "CONTAINER_ID_CONFLICT"
 
 type parsedEvent struct {
 	SourceEventID  string
@@ -142,7 +146,11 @@ func (FalcoParser) Parse(ctx context.Context, raw []byte, ingestedAt time.Time) 
 	out.Namespace = fieldText(fields, "k8s.ns.name", "k8s.namespace.name")
 	out.PodName = fieldText(fields, "k8s.pod.name")
 	out.PodUID = fieldText(fields, "k8s.pod.uid")
-	out.ContainerID = fieldText(fields, "container.id", "container.id")
+	containerID, diagnostic := falcoContainerID(fields)
+	out.ContainerID = containerID
+	if diagnostic != "" {
+		out.Diagnostics = append(out.Diagnostics, diagnostic)
+	}
 	out.SourceEventID = safeEventID(fieldValue(fields, "evt.num", "evt.rawtime"))
 	out.Process = ProcessSummary{
 		Name:          safeText(fieldValue(fields, "proc.name"), 128),
@@ -152,6 +160,45 @@ func (FalcoParser) Parse(ctx context.Context, raw []byte, ingestedAt time.Time) 
 		PID:           intValue(fieldValue(fields, "proc.pid")),
 	}
 	return out, nil
+}
+
+func falcoContainerID(fields map[string]any) (id, diagnostic string) {
+	short, invalidShort := falcoContainerIDField(fields["container.id"], false)
+	full, invalidFull := falcoContainerIDField(fields["container.full_id"], true)
+	if full != "" && short != "" && !strings.HasPrefix(full, short) {
+		return "", DiagnosticContainerIDConflict
+	}
+	if full != "" {
+		id = full
+	} else {
+		id = short
+	}
+	if invalidShort || invalidFull {
+		diagnostic = "CONTAINER_ID_INVALID"
+	}
+	return id, diagnostic
+}
+
+func falcoContainerIDField(raw any, full bool) (id string, invalid bool) {
+	if raw == nil {
+		return "", false
+	}
+	value, ok := raw.(string)
+	if !ok {
+		return "", true
+	}
+	value = strings.TrimSpace(value)
+	if value == "" || value == "<NA>" {
+		return "", false
+	}
+	if !full && value == "host" {
+		return value, false
+	}
+	value = strings.TrimPrefix(value, "containerd://")
+	if (full && len(value) != 64) || !containerIDHex.MatchString(value) {
+		return "", true
+	}
+	return strings.ToLower(value), false
 }
 
 type TetragonParser struct{}

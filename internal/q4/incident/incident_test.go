@@ -237,6 +237,24 @@ func TestFalcoTetragonCorrelationRequiresExactIdentityAndBoundedEventTime(t *tes
 	}
 }
 
+func TestFalcoContainerIDConflictPreventsPIDBasedCorrelation(t *testing.T) {
+	request := testRequest()
+	window := Window{Start: testNow.Add(-time.Hour), End: testNow}
+	falco := testEvent(q4runtime.SourceFalco, "FALCO_ALERT", "conflicting-falco", "pod-a", testNow.Add(-time.Minute), "Notice")
+	falco.ContainerID = ""
+	falco.DiagnosticCodes = []string{q4runtime.DiagnosticContainerIDConflict}
+	tetragon := testEvent(q4runtime.SourceTetragon, "TETRAGON_PROCESS_EXEC", "matching-process", falco.PodUID, falco.ObservedAt, "")
+	incidents, err := correlate(request, window, []q4runtime.RuntimeEvent{falco, tetragon}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(incidents) != 1 || len(incidents[0].Timeline) != 1 ||
+		!contains(incidents[0].Timeline[0].AttributionDiagnostics, q4runtime.DiagnosticContainerIDConflict) ||
+		!contains(incidents[0].Diagnostics, "TETRAGON_SUPPORTING_EVIDENCE_NOT_MATCHED") {
+		t.Fatalf("conflicting Falco identity did not remain a single-source observation: %#v", incidents)
+	}
+}
+
 func TestFalcoAggregationDoesNotMergeDifferentPodsOrRules(t *testing.T) {
 	request := testRequest()
 	window := Window{Start: testNow.Add(-time.Hour), End: testNow}

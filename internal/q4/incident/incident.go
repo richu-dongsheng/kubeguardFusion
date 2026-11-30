@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -667,6 +668,9 @@ func incidentKey(ref domain.WorkloadRef, first q4runtime.RuntimeEvent) string {
 }
 
 func compatibleIdentity(falco, tetragon q4runtime.RuntimeEvent) bool {
+	if slices.Contains(falco.DiagnosticCodes, q4runtime.DiagnosticContainerIDConflict) {
+		return false
+	}
 	if falco.Cluster != tetragon.Cluster || falco.PodUID == "" || falco.PodUID != tetragon.PodUID ||
 		falco.WorkloadRef == nil || tetragon.WorkloadRef == nil || !sameWorkload(*falco.WorkloadRef, *tetragon.WorkloadRef) {
 		return false
