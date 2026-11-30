@@ -18,6 +18,7 @@ var (
 // import record, event rows, import links, and canonical Evidence atomically.
 type Repository interface {
 	FindImport(ctx context.Context, source, sourceFileSHA256 string) (ImportRecord, bool, error)
+	GetEvent(ctx context.Context, source, eventKey string) (RuntimeEvent, error)
 	SaveImport(ctx context.Context, record ImportRecord, events []RuntimeEvent) (ImportRecord, error)
 	ListImports(ctx context.Context, source string, limit int) ([]ImportRecord, error)
 	ListEvents(ctx context.Context, filter ImportFilter) ([]RuntimeEvent, error)

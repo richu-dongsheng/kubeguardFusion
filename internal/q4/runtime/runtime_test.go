@@ -504,6 +504,9 @@ type cancelRepo struct{}
 func (cancelRepo) FindImport(context.Context, string, string) (q4runtime.ImportRecord, bool, error) {
 	return q4runtime.ImportRecord{}, false, nil
 }
+func (cancelRepo) GetEvent(context.Context, string, string) (q4runtime.RuntimeEvent, error) {
+	return q4runtime.RuntimeEvent{}, q4runtime.ErrEventNotFound
+}
 func (cancelRepo) SaveImport(context.Context, q4runtime.ImportRecord, []q4runtime.RuntimeEvent) (q4runtime.ImportRecord, error) {
 	return q4runtime.ImportRecord{}, nil
 }

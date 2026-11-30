@@ -143,7 +143,10 @@ func (i *Importer) Import(ctx context.Context, req ImportRequest) (ImportRecord,
 			Process: p.Process, Assignment: AssignmentUnresolved,
 			DiagnosticCodes: append([]string(nil), p.Diagnostics...), Provenance: provenance,
 		}
-		event.EventKey = deterministicEventKey(event)
+		event.EventKey, err = i.eventKeyForImport(readCtx, event)
+		if err != nil {
+			return ImportRecord{}, err
+		}
 		if i.opts.Attributor == nil {
 			event.DiagnosticCodes = appendDiagnostic(event.DiagnosticCodes, "READ_PLANE_UNAVAILABLE")
 		} else if clusterDeclarationMismatch {
@@ -306,7 +309,27 @@ func (i *Importer) buildEvidence(event RuntimeEvent) (*domain.Evidence, error) {
 	}, nil
 }
 
-func deterministicEventKey(event RuntimeEvent) string {
+func (i *Importer) eventKeyForImport(ctx context.Context, event RuntimeEvent) (string, error) {
+	typedSourceID := event.Source == SourceTetragon && event.SourceEventID != ""
+	if typedSourceID {
+		// Legacy imports kept the first event for an ExecID, regardless of type.
+		// Reuse that row only for its own type to preserve its Evidence and links.
+		legacyKey := deterministicEventKey(event, false)
+		legacy, err := i.opts.Repository.GetEvent(ctx, event.Source, legacyKey)
+		if err != nil && !errors.Is(err, ErrEventNotFound) {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			return "", ErrPersistence
+		}
+		if err == nil && legacy.EventType == event.EventType {
+			return legacyKey, nil
+		}
+	}
+	return deterministicEventKey(event, typedSourceID), nil
+}
+
+func deterministicEventKey(event RuntimeEvent, typedSourceID bool) string {
 	h := sha256.New()
 	write := func(s string) { _, _ = h.Write([]byte(s)); _, _ = h.Write([]byte{0}) }
 	write(event.Source)
@@ -315,6 +338,9 @@ func deterministicEventKey(event RuntimeEvent) string {
 		write(event.Node)
 		write(event.Hostname)
 		write(event.SourceEventID)
+		if typedSourceID {
+			write(event.EventType)
+		}
 	} else {
 		write("fingerprint")
 		write(event.Cluster)
