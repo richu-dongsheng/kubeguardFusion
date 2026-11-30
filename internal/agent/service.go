@@ -153,7 +153,7 @@ func (s *Service) analyze(ctx context.Context, runID string, task Task, provider
 
 func (s *Service) execute(ctx context.Context, snapshot safeSnapshot, task Task, requestID, providerAPIKey string) (Result, []ToolCallSummary, Usage, string) {
 	messages := []ProviderMessage{
-		{Role: "system", Content: systemInstruction},
+		{Role: "system", Content: systemInstruction + referenceScoreInstruction},
 		{Role: "user", Content: "Agent request ID: " + requestID + "\nAuthorized AnalysisRun ID: " + snapshot.Run.AnalysisRunID + "\nAuthorized Workload UID: " + snapshot.Workload.UID + "\nTask: " + taskInstruction(task) + agentOutputInstruction(task)},
 	}
 	tools := toolDefinitions()
@@ -343,6 +343,9 @@ func trustedPostureSummary(snapshot safeSnapshot) (string, []Citation) {
 	parts := []string{"授权 AnalysisRun 的状态为 " + string(snapshot.Run.Status) + "。"}
 	if snapshot.Q5 == nil || !snapshot.Q5.Authoritative {
 		parts = append(parts, "当前快照没有权威 RiskDecision。")
+	}
+	if hint := referenceScoreNotice(snapshot); hint != "" {
+		parts = append(parts, hint)
 	}
 	if snapshot.Q1 == nil || !snapshot.Q1.CompleteCoverage || snapshot.Q1.ScanStatus == "FAILED" {
 		parts = append(parts, "Q1 覆盖不完整或不可用。")

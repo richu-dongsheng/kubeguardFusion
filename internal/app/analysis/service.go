@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/cluster"
 	q1module "github.com/richu-dongsheng/kubeguard-fusion/internal/q1"
 	// 别名避免与标准库 context 冲突：本包同时需要 context.Context 与 WorkloadContext。
 	workloadcontext "github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/context"
@@ -301,6 +302,9 @@ func (s *Service) Create(ctx context.Context, req CreateRequest) (CreateResult, 
 		if errors.Is(err, workload.ErrUnsupportedKind) {
 			return CreateResult{}, fmt.Errorf("%w: %s", ErrInvalidRequest, err)
 		}
+		if isReadPlaneFailure(err) {
+			return CreateResult{}, fmt.Errorf("%w: %w", ErrReadPlaneUnavailable, err)
+		}
 		return CreateResult{}, fmt.Errorf("%w: %s", ErrWorkloadNotFound, req.Ref.LogicalKey())
 	}
 
@@ -490,7 +494,17 @@ func (s *Service) ListWorkloads(ctx context.Context, namespace string) ([]worklo
 	if s == nil || s.discovery == nil {
 		return nil, ErrReadPlaneUnavailable
 	}
-	return s.discovery.List(ctx, namespace)
+	items, err := s.discovery.List(ctx, namespace)
+	if isReadPlaneFailure(err) {
+		return nil, fmt.Errorf("%w: %w", ErrReadPlaneUnavailable, err)
+	}
+	return items, err
+}
+
+func isReadPlaneFailure(err error) bool {
+	return errors.Is(err, cluster.ErrNotConfigured) || errors.Is(err, cluster.ErrUnauthorized) ||
+		errors.Is(err, cluster.ErrForbidden) || errors.Is(err, cluster.ErrUnreachable) ||
+		errors.Is(err, cluster.ErrTimeout) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // Close 停止 worker pool。

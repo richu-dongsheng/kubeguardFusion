@@ -25,6 +25,8 @@ let SourceHealthPanel
 let isCurrentWorkloadResponse
 let profileStateFromCompletedRun
 let workloadKey
+let shouldSubmitChatOnEnter
+let pollAnalysis
 
 before(async () => {
   vite = await createServer({ server: { middlewareMode: true }, appType: 'custom' })
@@ -33,6 +35,8 @@ before(async () => {
   ;({ Q1SecurityPanel } = await vite.ssrLoadModule('/src/components/Q1SecurityPanel.tsx'))
   ;({ Q2SecurityPanel } = await vite.ssrLoadModule('/src/components/Q2SecurityPanel.tsx'))
   ;({ AgentAdvisoryPanel, AIAdvisoryText } = await vite.ssrLoadModule('/src/components/AgentAdvisoryPanel.tsx'))
+  ;({ shouldSubmitChatOnEnter } = await vite.ssrLoadModule('/src/agentInput.ts'))
+  ;({ pollAnalysis } = await vite.ssrLoadModule('/src/api/client.ts'))
   ;({ WorkloadListBody } = await vite.ssrLoadModule('/src/components/WorkloadList.tsx'))
   ;({ filterWorkloads, isWorkloadSelected } = await vite.ssrLoadModule('/src/workloadListState.ts'))
   ;({ SourceHealthPanel } = await vite.ssrLoadModule('/src/components/SourceHealthPanel.tsx'))
@@ -41,6 +45,48 @@ before(async () => {
 
 after(async () => {
   await vite?.close()
+})
+
+test('Chinese IME confirmation and Shift+Enter do not send a paid Agent request', () => {
+  const enter = { key: 'Enter', shiftKey: false, nativeEvent: { isComposing: false, keyCode: 13 } }
+  assert.equal(shouldSubmitChatOnEnter(enter), true)
+  assert.equal(shouldSubmitChatOnEnter({ ...enter, shiftKey: true }), false)
+  assert.equal(shouldSubmitChatOnEnter({ ...enter, nativeEvent: { isComposing: true } }), false)
+  assert.equal(shouldSubmitChatOnEnter({ ...enter, nativeEvent: { keyCode: 229 } }), false)
+  assert.equal(shouldSubmitChatOnEnter({ ...enter, key: 'a' }), false)
+})
+
+test('long-running image analysis is still polled after one minute', async (t) => {
+  let elapsed = 0
+  let calls = 0
+  t.mock.method(Date, 'now', () => elapsed)
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls += 1
+    elapsed = 61_000
+    return new Response(JSON.stringify({ analysis_run_id: 'run-slow', status: calls === 1 ? 'RUNNING' : 'PARTIAL' }), { status: 200 })
+  })
+  const updates = []
+  try {
+    const result = await pollAnalysis('run-slow', (value) => updates.push(value.status), { intervalMs: 0 })
+    assert.equal(result.status, 'PARTIAL')
+    assert.deepEqual(updates, ['RUNNING', 'PARTIAL'])
+  } finally {
+    t.mock.restoreAll()
+  }
+})
+
+test('polling timeout does not claim backend failure or encourage duplicate analysis', async (t) => {
+  let elapsed = 0
+  t.mock.method(Date, 'now', () => elapsed)
+  t.mock.method(globalThis, 'fetch', async () => {
+    elapsed = 100
+    return new Response(JSON.stringify({ analysis_run_id: 'run-slow', status: 'RUNNING' }), { status: 200 })
+  })
+  try {
+    await assert.rejects(pollAnalysis('run-slow', () => {}, { timeoutMs: 5 }), /后端分析可能仍在运行.*勿重复提交/)
+  } finally {
+    t.mock.restoreAll()
+  }
 })
 
 function profile(overrides = {}) {
@@ -417,7 +463,12 @@ test('AI chat keeps bounded in-memory history and resets with Workload/Run scope
   assert.ok(panel.indexOf('<section className="agent-chat"') < panel.indexOf("{record?.status === 'SUCCEEDED' && displayTrustedResult"))
   assert.doesNotMatch(panel, /dangerouslySetInnerHTML/)
   const app = await readFile(new URL('../src/App.tsx', import.meta.url), 'utf8')
-  assert.match(app, /key=\{`\$\{selected \? workloadKey\(selected\) : 'no-workload'\}:\$\{currentRunID \?\? 'no-run'\}`\}/)
+  assert.match(app, /key=\{`\$\{selected \? workloadKey\(selected\) : 'no-workload'\}:\$\{agentRunID \?\? 'no-run'\}`\}/)
+  assert.match(app, /const agentRunID = agentSnapshot \? agentSnapshot.id : currentRunID/)
+  assert.match(app, /id: item.snapshot_available \? item.analysis_run_id : undefined/)
+  assert.match(app, /onHistorySelectionChange\?\.\(item\)/)
+  assert.match(app, /if \(item.id === 'workloads' \|\| item.id === 'history'\) setAgentSnapshot\(undefined\)/)
+  assert.match(app, /用此历史快照进行 AI 分析/)
   const client = await readFile(new URL('../src/api/client.ts', import.meta.url), 'utf8')
   assert.match(client, /\/agent\/chat/)
   assert.doesNotMatch(client, /localStorage|sessionStorage/)

@@ -225,7 +225,10 @@ export async function pollAnalysis(
   options: { intervalMs?: number; timeoutMs?: number } = {},
 ): Promise<AnalysisRunResponse> {
   const intervalMs = options.intervalMs ?? 1000
-  const timeoutMs = options.timeoutMs ?? 60_000
+  // A cold Trivy image scan alone can take up to ten minutes. The previous
+  // one-minute UI deadline falsely reported a failed analysis still running
+  // on the backend, encouraging duplicate submissions.
+  const timeoutMs = options.timeoutMs ?? 30 * 60_000
   const deadline = Date.now() + timeoutMs
 
   for (;;) {
@@ -237,7 +240,7 @@ export async function pollAnalysis(
       return response
     }
     if (Date.now() > deadline) {
-      throw new ApiError(0, '分析超时，请稍后重试')
+      throw new ApiError(0, '前端等待超时；后端分析可能仍在运行，请在分析历史查看进度，勿重复提交。')
     }
     await new Promise((resolve) => setTimeout(resolve, intervalMs))
   }

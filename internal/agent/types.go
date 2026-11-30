@@ -11,7 +11,7 @@ import (
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
 )
 
-const PolicyVersion = "readonly-agent-v4"
+const PolicyVersion = "readonly-agent-v5"
 
 const (
 	AIAdvisoryStatusUnverified = "UNVERIFIED"
@@ -23,7 +23,7 @@ const (
 // PolicyVersionSupported permits audit reads from previous policies while
 // ensuring new executions use the current Agent result contract.
 func PolicyVersionSupported(version string) bool {
-	return version == PolicyVersion || version == "readonly-agent-v3" || version == "readonly-agent-v2" || version == "readonly-agent-v1"
+	return version == PolicyVersion || version == "readonly-agent-v4" || version == "readonly-agent-v3" || version == "readonly-agent-v2" || version == "readonly-agent-v1"
 }
 
 type Task string

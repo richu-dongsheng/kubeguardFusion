@@ -998,6 +998,25 @@ func TestFreshnessUnknownWithoutBasis(t *testing.T) {
 	}
 }
 
+// Read-plane failures are service outages, not proof that an object is absent.
+func TestReadPlaneFailuresDoNotBecomeMissingWorkloads(t *testing.T) {
+	for _, failure := range []error{cluster.ErrUnauthorized, cluster.ErrForbidden, cluster.ErrUnreachable, cluster.ErrTimeout} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			h := newHarness(t, 1, 4)
+			h.reader.mu.Lock()
+			h.reader.listErr = failure
+			h.reader.mu.Unlock()
+			if _, err := h.service.ListWorkloads(context.Background(), testNamespace); !errors.Is(err, analysis.ErrReadPlaneUnavailable) {
+				t.Fatalf("list error=%v, want read plane unavailable", err)
+			}
+			_, err := h.service.Create(context.Background(), analysis.CreateRequest{Ref: testRef()})
+			if !errors.Is(err, analysis.ErrReadPlaneUnavailable) || errors.Is(err, analysis.ErrWorkloadNotFound) {
+				t.Fatalf("unreadable Workload misreported as absent: %v", err)
+			}
+		})
+	}
+}
+
 // TestFreshnessUnknownWhenClusterUnreadable 验证读取失败时是 UNKNOWN，不是 FRESH。
 func TestFreshnessUnknownWhenClusterUnreadable(t *testing.T) {
 	reader := &fakeReader{generation: 3, resVersion: "918273", listErr: cluster.ErrUnreachable}

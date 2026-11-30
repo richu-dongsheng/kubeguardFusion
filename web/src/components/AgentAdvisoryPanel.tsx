@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { analyzePostureWithAgent, chatWithAgent } from '../api/client'
 import type { AgentChatMessage, AgentCitation, AgentRunResponse } from '../api/types'
+import { shouldSubmitChatOnEnter } from '../agentInput'
 
 interface Props {
   analysisRunId?: string
@@ -61,11 +62,13 @@ export function AgentAdvisoryPanel({
   const [retryQuestion, setRetryQuestion] = useState<string>()
   const retryHistory = useRef<AgentChatMessage[]>([])
   const messageID = useRef(0)
+  // A synchronous lock prevents double submissions before React re-renders.
+  const requestInFlight = useRef(false)
   const chatEnd = useRef<HTMLDivElement>(null)
   const isRunning = analysisRunStatus === 'PENDING' || analysisRunStatus === 'RUNNING'
   const hasProviderKey = Boolean(providerAPIKey.trim())
-  const canRun = Boolean(analysisRunId && !isRunning && hasProviderKey && !loading)
-  const canChat = Boolean(analysisRunId && !isRunning && hasProviderKey && !chatLoading)
+  const canRun = Boolean(analysisRunId && !isRunning && hasProviderKey && !loading && !chatLoading)
+  const canChat = Boolean(analysisRunId && !isRunning && hasProviderKey && !chatLoading && !loading)
 
   useEffect(() => {
     chatEnd.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
@@ -73,7 +76,8 @@ export function AgentAdvisoryPanel({
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (!analysisRunId || !hasProviderKey || loading || isRunning) return
+    if (!analysisRunId || !canRun || requestInFlight.current) return
+    requestInFlight.current = true
     setLoading(true)
     setError(undefined)
     setRecord(undefined)
@@ -86,13 +90,15 @@ export function AgentAdvisoryPanel({
     } catch (requestError: unknown) {
       setError(requestError instanceof Error ? requestError.message : 'AI 请求失败')
     } finally {
+      requestInFlight.current = false
       setLoading(false)
     }
   }
 
   const sendChat = async (text: string, retry = false) => {
     const question = text.trim()
-    if (!analysisRunId || !question || !canChat) return
+    if (!analysisRunId || !question || !canChat || requestInFlight.current) return
+    requestInFlight.current = true
     let history: AgentChatMessage[]
     if (retry) {
       history = retryHistory.current
@@ -123,6 +129,7 @@ export function AgentAdvisoryPanel({
     } catch (requestError: unknown) {
       setChatError(requestError instanceof Error ? requestError.message : 'AI 对话请求失败')
     } finally {
+      requestInFlight.current = false
       setChatLoading(false)
     }
   }
@@ -133,7 +140,7 @@ export function AgentAdvisoryPanel({
   }
 
   const handleChatKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === 'Enter' && !event.shiftKey) {
+    if (shouldSubmitChatOnEnter(event)) {
       event.preventDefault()
       void sendChat(chatDraft)
     }
@@ -239,6 +246,7 @@ export function AgentAdvisoryPanel({
     </section>
   )
 }
+
 
 const maxChatQuestionChars = 1200
 const maxHistoryMessages = 8

@@ -252,14 +252,26 @@ type q4View struct {
 }
 
 type q5View struct {
-	Evaluated        bool            `json:"evaluated"`
-	Authoritative    bool            `json:"authoritative"`
-	RiskDecisionID   string          `json:"risk_decision_id,omitempty"`
-	UnifiedRiskLevel string          `json:"unified_risk_level,omitempty"`
-	DecisionState    string          `json:"decision_state,omitempty"`
-	Confidence       string          `json:"confidence,omitempty"`
-	Blockers         []string        `json:"gate_blockers,omitempty"`
-	StageSummaries   []stageRiskView `json:"stage_summaries,omitempty"`
+	Evaluated        bool                `json:"evaluated"`
+	Authoritative    bool                `json:"authoritative"`
+	RiskDecisionID   string              `json:"risk_decision_id,omitempty"`
+	UnifiedRiskLevel string              `json:"unified_risk_level,omitempty"`
+	DecisionState    string              `json:"decision_state,omitempty"`
+	Confidence       string              `json:"confidence,omitempty"`
+	ReferenceScore   *referenceScoreView `json:"reference_score,omitempty"`
+	Blockers         []string            `json:"gate_blockers,omitempty"`
+	StageSummaries   []stageRiskView     `json:"stage_summaries,omitempty"`
+}
+
+// referenceScoreView is a backend-computed hint, never an authoritative decision.
+type referenceScoreView struct {
+	AlgorithmVersion      string             `json:"algorithm_version"`
+	Score                 int                `json:"score"`
+	RiskLevel             string             `json:"risk_level"`
+	Confidence            string             `json:"confidence"`
+	QualifyingDriverCount int                `json:"qualifying_driver_count"`
+	DriverRefs            []domain.ObjectRef `json:"driver_refs"`
+	Stages                []string           `json:"stages"`
 }
 
 type stageRiskView struct {
@@ -378,6 +390,14 @@ func buildSnapshot(run domain.AnalysisRun, profile analysis.ProfileSkeleton) (sa
 			!hasOutputRef(run, domain.RefTypeRiskDecision, q5.Decision.RiskDecisionID)) {
 			return safeSnapshot{}, errors.New("agent: risk decision identity mismatch")
 		}
+		if ref := q5.ReferenceScore; ref != nil && !q5.Authoritative && q5.Evaluated &&
+			(run.Status == domain.RunStatusPartial || run.Status == domain.RunStatusSucceeded) {
+			for _, driver := range ref.DriverRefs {
+				if (driver.Type != domain.RefTypeFinding && driver.Type != domain.RefTypeRuntimeIncident) || driver.ID == "" || !hasOutputRef(run, driver.Type, driver.ID) {
+					return safeSnapshot{}, errors.New("agent: reference score driver is outside the AnalysisRun")
+				}
+			}
+		}
 	}
 
 	s := safeSnapshot{
@@ -421,6 +441,9 @@ func buildSnapshot(run domain.AnalysisRun, profile analysis.ProfileSkeleton) (sa
 	}
 	if profile.Q5Risk != nil {
 		s.Q5 = projectQ5(profile.Q5Risk)
+		if run.Status != domain.RunStatusPartial && run.Status != domain.RunStatusSucceeded {
+			s.Q5.ReferenceScore = nil
+		}
 	}
 	for _, ref := range run.OutputRefs {
 		kind := string(ref.Type)
@@ -816,6 +839,18 @@ func projectQ5(in *analysis.Q5RiskProfile) *q5View {
 		out.DecisionState = string(in.Decision.DecisionState)
 		out.Confidence = string(in.Decision.Confidence)
 	}
+	if ref := in.ReferenceScore; ref != nil && in.Evaluated && !in.Authoritative {
+		stages := make([]string, 0, len(ref.Stages))
+		for _, stage := range ref.Stages {
+			stages = append(stages, safeText(stage, 20))
+		}
+		out.ReferenceScore = &referenceScoreView{
+			AlgorithmVersion: safeText(ref.AlgorithmVersion, 80), Score: ref.Score,
+			RiskLevel: string(ref.RiskLevel), Confidence: string(ref.Confidence),
+			QualifyingDriverCount: ref.QualifyingDriverCount,
+			DriverRefs:            append([]domain.ObjectRef{}, ref.DriverRefs...), Stages: stages,
+		}
+	}
 	return out
 }
 
@@ -1120,6 +1155,9 @@ func compactToolProjection(tool string, value any) {
 	if q5, ok := root["risk_decision_or_gate"].(map[string]any); ok {
 		boundArray(q5, "stage_summaries", 5, "", "stage_summaries_returned", "stage_summaries_truncated")
 		boundArray(q5, "gate_blockers", itemsLimit, "", "gate_blockers_returned", "gate_blockers_truncated")
+		if ref, ok := q5["reference_score"].(map[string]any); ok {
+			boundArray(ref, "driver_refs", itemsLimit, "", "driver_refs_returned", "driver_refs_truncated")
+		}
 	}
 }
 
@@ -1242,6 +1280,18 @@ func collectCitationRefs(value any) map[string]struct{} {
 	walk = func(current any, field string) {
 		switch typed := current.(type) {
 		case map[string]any:
+			// ObjectRef uses type/id rather than finding_id. Recognize only
+			// the reference driver list, whose scope was validated above.
+			if field == "driver_refs" {
+				kind, _ := typed["type"].(string)
+				id, _ := typed["id"].(string)
+				if kind == string(domain.RefTypeRuntimeIncident) {
+					kind = "INCIDENT"
+				}
+				if id != "" && (kind == "FINDING" || kind == "INCIDENT") {
+					refs[citationKey(kind, id)] = struct{}{}
+				}
+			}
 			for key, child := range typed {
 				walk(child, key)
 			}

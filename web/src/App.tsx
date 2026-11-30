@@ -32,6 +32,7 @@ function App() {
   const [profileLoadError, setProfileLoadError] = useState<string | undefined>()
   const [refreshToken, setRefreshToken] = useState(0)
   const [activeSection, setActiveSection] = useState<MainSection>('workloads')
+  const [agentSnapshot, setAgentSnapshot] = useState<{ id?: string; status: string }>()
   // The user-supplied Provider key lives only in React memory and is cleared
   // on reload. Platform authentication stays server-side / same-origin.
   const [providerAPIKey, setProviderAPIKey] = useState('')
@@ -68,6 +69,7 @@ function App() {
     analysisRequest.current += 1
     setSelected(workload)
     setRun(undefined)
+    setAgentSnapshot(undefined)
     setProfile(undefined)
     setError(undefined)
     setAnalyzing(false)
@@ -89,6 +91,7 @@ function App() {
     setAnalyzing(true)
     setError(undefined)
     setRun(undefined)
+    setAgentSnapshot(undefined)
     setProfile(undefined)
     setProfileLoadState('loading')
     setProfileLoadError(undefined)
@@ -132,6 +135,9 @@ function App() {
   const runStatus = run?.status ?? profile?.run_status
   // 终态判定统一走 canonical 实现（与后端 IsTerminal 对齐），不在此处重复枚举。
   const currentRunID = run && isTerminalRunStatus(run.status) ? run.analysis_run_id : profile?.analysis_run_id
+  // An unavailable selected historical snapshot must not fall back to latest.
+  const agentRunID = agentSnapshot ? agentSnapshot.id : currentRunID
+  const agentRunStatus = agentSnapshot?.status ?? runStatus
 
   return (
     <main className="app product-console">
@@ -149,7 +155,12 @@ function App() {
           type="button"
           className="nav-button"
           aria-current={activeSection === item.id ? 'page' : undefined}
-          onClick={() => setActiveSection(item.id)}
+          onClick={() => {
+            // These pages open with the latest Profile; do not retain a
+            // historical Agent binding after its HistoryPanel has unmounted.
+            if (item.id === 'workloads' || item.id === 'history') setAgentSnapshot(undefined)
+            setActiveSection(item.id)
+          }}
         >{item.label}{item.id === 'ai' && <span className="nav-status">AI</span>}</button>)}
       </nav>
 
@@ -189,17 +200,26 @@ function App() {
             error={error}
             onAnalyze={handleAnalyze}
             onRefresh={handleRefresh}
+            onHistorySelectionChange={(item) => setAgentSnapshot(item ? {
+              id: item.snapshot_available ? item.analysis_run_id : undefined,
+              status: item.status,
+            } : undefined)}
+            onAnalyzeSnapshot={(snapshot) => {
+              setAgentSnapshot({ id: snapshot.analysis_run_id, status: snapshot.run_status })
+              setActiveSection('ai')
+            }}
           />}
 
           <section className="panel ai-workspace" hidden={activeSection !== 'ai'}>
             <AgentAdvisoryPanel
-              key={`${selected ? workloadKey(selected) : 'no-workload'}:${currentRunID ?? 'no-run'}`}
-              analysisRunId={currentRunID}
-              analysisRunStatus={runStatus}
+              key={`${selected ? workloadKey(selected) : 'no-workload'}:${agentRunID ?? 'no-run'}`}
+              analysisRunId={agentRunID}
+              analysisRunStatus={agentRunStatus}
               hasWorkload={Boolean(selected)}
               providerAPIKey={providerAPIKey}
               onOpenSettings={() => setActiveSection('settings')}
             />
+            {agentSnapshot && <button type="button" className="secondary" onClick={() => setAgentSnapshot(undefined)}>改用当前最新快照</button>}
           </section>
 
           {activeSection === 'settings' && <SettingsPanel
@@ -230,6 +250,8 @@ export function HistoryPanel({
   error,
   onAnalyze = () => {},
   onRefresh = () => {},
+  onAnalyzeSnapshot,
+  onHistorySelectionChange,
 }: {
   selected?: WorkloadSummary
   run?: AnalysisRunResponse
@@ -240,6 +262,8 @@ export function HistoryPanel({
   error?: string
   onAnalyze?: () => void
   onRefresh?: () => void
+  onAnalyzeSnapshot?: (snapshot: ProfileSkeleton) => void
+  onHistorySelectionChange?: (item?: AnalysisRunHistoryItem) => void
 }) {
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
@@ -296,6 +320,7 @@ export function HistoryPanel({
   const selectHistory = async (item: AnalysisRunHistoryItem) => {
     const requestID = ++historyDetailRequest.current
     setSelectedHistory(item)
+    onHistorySelectionChange?.(item)
     setHistoricalProfile(undefined)
     setHistoricalError(undefined)
     setView('historical')
@@ -327,6 +352,7 @@ export function HistoryPanel({
   }
 
   const showLatest = () => {
+    onHistorySelectionChange?.(undefined)
     historyDetailRequest.current += 1
     setView('latest')
     setSelectedHistory(undefined)
@@ -336,6 +362,7 @@ export function HistoryPanel({
   }
 
   const clearSearch = (value: string) => {
+    onHistorySelectionChange?.(undefined)
     setSearch(value)
     setPage(1)
     historyDetailRequest.current += 1
@@ -412,6 +439,8 @@ export function HistoryPanel({
     <section className="history-detail-section" aria-label="AnalysisRun 历史详情">
       <div className="row row-between row-wrap">
         <h3>{view === 'historical' ? '所选历史快照' : '当前最新 Profile'}</h3>
+        {view === 'historical' && historicalLoadState === 'ready' && historicalProfile && onAnalyzeSnapshot &&
+          <button type="button" onClick={() => onAnalyzeSnapshot(historicalProfile)}>用此历史快照进行 AI 分析</button>}
         {view === 'historical' && <button type="button" className="secondary" onClick={showLatest}>返回当前最新 Profile</button>}
       </div>
       {view === 'historical' && selectedHistory ? <ProfilePanel
