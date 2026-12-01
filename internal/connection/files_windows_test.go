@@ -3,8 +3,8 @@
 package connection
 
 import (
-	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,12 +34,41 @@ func TestAtomicSwitchWriteSurvivesConcurrentWindowsReader(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("atomic replacement failed while the destination was briefly shared: %v", err)
 	}
-	data, err := os.ReadFile(path)
-	if err != nil || len(data) == 0 {
-		t.Fatal("replacement was not readable")
-	}
 	reg := &Registry{root: filepath.Dir(path)}
 	if state, err := reg.Switch(); err != nil || state.State != "RESTARTING" {
 		t.Fatalf("unexpected final switch state: %s, %v", state.State, err)
+	}
+}
+
+func TestSwitchReadersSeeCompleteVersionsDuringAtomicReplacement(t *testing.T) {
+	reg := &Registry{root: t.TempDir()}
+	if err := reg.SaveSwitch(Switch{State: "DRAINING"}); err != nil {
+		t.Fatal(err)
+	}
+	var readers sync.WaitGroup
+	stop := make(chan struct{})
+	for range 3 {
+		readers.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				value, err := reg.Switch()
+				if err != nil || value.State != "DRAINING" && value.State != "RESTARTING" {
+					t.Errorf("reader received an incomplete switch: %s, %v", value.State, err)
+					return
+				}
+			}
+		})
+	}
+	defer func() { close(stop); readers.Wait() }()
+	for range 20 {
+		for _, state := range []string{"DRAINING", "RESTARTING"} {
+			if err := reg.SaveSwitch(Switch{State: state}); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }

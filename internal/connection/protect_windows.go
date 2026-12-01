@@ -5,6 +5,7 @@ package connection
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"time"
 	"unsafe"
@@ -40,12 +41,40 @@ func replaceFile(from, to string) error {
 	if err != nil {
 		return err
 	}
+	return retryWindowsSharing(func() error {
+		return windows.MoveFileEx(src, dst, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	})
+}
+
+func readRegistryFile(path string) ([]byte, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	var handle windows.Handle
+	err = retryWindowsSharing(func() error {
+		var err error
+		// The reader keeps its original filesystem handle if the supervisor
+		// replaces the path. It can read either complete version safely.
+		handle, err = windows.CreateFile(name, windows.GENERIC_READ,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+		return err
+	})
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	file := os.NewFile(uintptr(handle), path)
+	defer file.Close()
+	return io.ReadAll(file)
+}
+
+func retryWindowsSharing(operation func() error) error {
 	canRetryUntil := time.Now().Add(500 * time.Millisecond)
 	for {
-		err := windows.MoveFileEx(src, dst, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
-		// Windows readers and antivirus scanners can temporarily hold the
-		// destination without FILE_SHARE_DELETE. Keep the old file intact
-		// until the atomically replaced file can be published.
+		err := operation()
+		// Windows readers and scanners can temporarily deny file sharing.
+		// Bound the retry and keep replacement atomic.
 		if (!errors.Is(err, windows.ERROR_SHARING_VIOLATION) &&
 			!errors.Is(err, windows.ERROR_ACCESS_DENIED)) || !time.Now().Before(canRetryUntil) {
 			return err

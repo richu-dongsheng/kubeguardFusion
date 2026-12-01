@@ -141,7 +141,7 @@ func (r *Registry) load(selection Selection) (Profile, error) {
 	if !identifier.MatchString(selection.ID) || !identifier.MatchString(selection.Version) {
 		return Profile{}, ErrSelection
 	}
-	data, err := os.ReadFile(filepath.Join(r.root, selection.Version+".json"))
+	data, err := readRegistryFile(filepath.Join(r.root, selection.Version+".json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return Profile{}, ErrSelection
 	}
@@ -170,7 +170,7 @@ func (r *Registry) List() ([]Profile, error) {
 			!identifier.MatchString(strings.TrimSuffix(entry.Name(), ".json")) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(r.root, entry.Name()))
+		data, err := readRegistryFile(filepath.Join(r.root, entry.Name()))
 		var saved savedProfile
 		if err != nil || json.Unmarshal(data, &saved) != nil {
 			return nil, ErrStorage

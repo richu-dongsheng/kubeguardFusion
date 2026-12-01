@@ -47,7 +47,7 @@ func (r *Registry) SaveActive(value Selection) error {
 }
 
 func (r *Registry) read(name string, value any) error {
-	data, err := os.ReadFile(filepath.Join(r.root, name))
+	data, err := readRegistryFile(filepath.Join(r.root, name))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
