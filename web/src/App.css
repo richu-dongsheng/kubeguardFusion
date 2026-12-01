@@ -23,3 +23,16 @@
 .replay-cases .compact-list {
   overflow-wrap: anywhere;
 }
+
+.connection-settings { padding-bottom: 1.25rem; margin-bottom: 1.25rem; border-bottom: 1px solid var(--border, #334155); }
+.connection-fields, .connection-facts { display: grid; grid-template-columns: minmax(9rem, auto) minmax(0, 1fr); gap: .55rem 1rem; margin-block: .75rem; align-items: center; }
+.connection-fields input, .connection-fields select { width: 100%; min-width: 0; }
+.connection-facts dd { margin: 0; overflow-wrap: anywhere; }
+.connection-renew { display: block; margin-block: .75rem; }
+.connection-table { overflow: auto; margin-block: .5rem; }
+.connection-table table { width: 100%; border-collapse: collapse; }
+.connection-table th, .connection-table td { text-align: left; padding: .4rem; border-bottom: 1px solid var(--border, #334155); }
+.connection-candidate { margin-top: 1rem; }
+@media (max-width: 560px) {
+  .connection-fields, .connection-facts { grid-template-columns: minmax(0, 1fr); }
+}

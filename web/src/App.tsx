@@ -3,6 +3,7 @@ import './App.css'
 import { ApiError, createAnalysis, fetchAnalysisRunHistory, fetchHealth, fetchProfile, isTerminalRunStatus, pollAnalysis } from './api/client'
 import type { AnalysisRunHistoryItem, AnalysisRunHistoryResponse, AnalysisRunResponse, ProfileSkeleton, WorkloadSummary } from './api/types'
 import { AgentAdvisoryPanel } from './components/AgentAdvisoryPanel'
+import { ConnectionSettings } from './components/ConnectionSettings'
 import { ProfilePanel } from './components/ProfilePanel'
 import { ReplayCases } from './components/ReplayCases'
 import { SourceHealthPanel } from './components/SourceHealthPanel'
@@ -35,6 +36,7 @@ function App() {
   const [refreshToken, setRefreshToken] = useState(0)
   const [chosenSection, setActiveSection] = useState<MainSection>()
   const [mode, setMode] = useState<'LIVE' | 'REPLAY'>()
+  const [connectionManagement, setConnectionManagement] = useState(false)
   const replay = mode === 'REPLAY'
   const live = mode === 'LIVE'
   const activeSection = chosenSection ?? (replay ? 'cases' : 'workloads')
@@ -47,11 +49,31 @@ function App() {
   const selectedKey = useRef<string | undefined>(undefined)
   // 分析启动的同步互斥：React 状态更新前连点两次也不会创建两个 AnalysisRun。
   const analysisStarting = useRef(false)
+  const lastConnection = useRef<string | undefined>(undefined)
 
   useEffect(() => {
     let active = true
-    fetchHealth().then((health) => { if (active) setMode(health.mode ?? 'LIVE') }).catch(() => {})
-    return () => { active = false }
+    let timer: ReturnType<typeof setTimeout>
+    async function readMode() {
+      try {
+        const health = await fetchHealth()
+        if (!active) return
+        const version = health.connection?.config_version ?? ''
+        if (lastConnection.current !== undefined && lastConnection.current !== version) {
+          window.location.reload()
+          return
+        }
+        lastConnection.current = version
+        setMode(health.mode ?? 'LIVE')
+        setConnectionManagement(health.connection_management === true)
+        if (!health.connection_management) return
+      } catch {
+        if (!active || lastConnection.current === undefined) return
+      }
+      timer = setTimeout(readMode, 2500)
+    }
+    void readMode()
+    return () => { active = false; clearTimeout(timer) }
   }, [refreshToken])
 
   const loadProfile = async (workload: WorkloadSummary) => {
@@ -241,6 +263,7 @@ function App() {
           </section>}
 
           {live && activeSection === 'settings' && <SettingsPanel
+            connectionManagement={connectionManagement}
             providerAPIKey={providerAPIKey}
             onProviderAPIKeyChange={setProviderAPIKey}
             onClear={() => setProviderAPIKey('')}
@@ -507,16 +530,20 @@ function formatHistoryTime(value: string): string {
 }
 
 function SettingsPanel({
+  connectionManagement,
   providerAPIKey,
   onProviderAPIKeyChange,
   onClear,
 }: {
+  connectionManagement: boolean
   providerAPIKey: string
   onProviderAPIKeyChange: (value: string) => void
   onClear: () => void
 }) {
   return <section className="panel settings-panel">
-    <p className="eyebrow">APPLICATION SETTINGS</p><h2>设置 · AI 模型接入</h2>
+    <h2>系统设置</h2>
+    <ConnectionSettings available={connectionManagement} />
+    <h3>AI Provider</h3>
     <p className="muted">密钥仅保存在当前页面会话的 React 内存状态，不写入 localStorage、sessionStorage、SQLite 或日志。刷新页面或关闭页面后需要重新输入。</p>
     <section className="settings-card">
       <div className="row row-between row-wrap"><h3>模型提供方</h3><span className="badge badge-ok">DeepSeek · 可用</span></div>
@@ -524,7 +551,7 @@ function SettingsPanel({
       <input id="provider-api-key" type="password" autoComplete="new-password" spellCheck={false} value={providerAPIKey} onChange={(event) => onProviderAPIKeyChange(event.target.value)} placeholder="粘贴模型提供方 API Key" />
       <p className="muted small">OpenAI、Claude、Gemini 当前暂未适配。服务端仍使用既有 HTTPS 与 Provider URL 域名白名单。</p>
     </section>
-    <p className="muted small">比赛版本机模式通过服务端 loopback 绑定与同源校验保护 Agent 接口；非本机部署仍使用服务端 Bearer 认证。平台认证凭据不进入浏览器。</p>
+    <p className="muted small">Agent 本机模式继续使用 loopback 和同源校验。</p>
     <div className="row row-wrap"><span className={`badge ${providerAPIKey.trim() ? 'badge-ok' : 'badge-neutral'}`}>{providerAPIKey.trim() ? '模型 API Key 已在本会话配置' : '模型 API Key 尚未配置'}</span><button type="button" className="secondary" onClick={onClear}>清除本会话 API Key</button></div>
   </section>
 }

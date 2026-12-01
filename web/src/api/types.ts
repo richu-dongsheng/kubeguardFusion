@@ -640,6 +640,8 @@ export interface AgentChatResponse {
 }
 
 export interface HealthResponse {
+  connection_management?: boolean;
+  connection?: { connection_id: string; config_version: string };
   mode?: 'LIVE' | 'REPLAY';
   version?: string;
   revision?: string;
