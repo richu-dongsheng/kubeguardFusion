@@ -214,6 +214,17 @@ func (s supervisor) run() error {
 				_ = s.registry.SaveSwitch(change)
 				return err
 			}
+			change, err = s.registry.Switch()
+			if err != nil {
+				return err
+			}
+			if change.State == "FAILED" {
+				child, _, err = s.startReady(active, false)
+				if err != nil {
+					return err
+				}
+				continue
+			}
 			child, active, err = s.switchConnection(change, active)
 			if err != nil {
 				return err
@@ -238,7 +249,12 @@ func (s supervisor) switchConnection(change connection.Switch, previous connecti
 	if startErr == nil {
 		if err := s.registry.SaveActive(change.Target); err == nil {
 			change.State = "APPLIED"
-			return child, change.Target, s.registry.SaveSwitch(change)
+			if err := s.registry.SaveSwitch(change); err == nil {
+				return child, change.Target, nil
+			}
+			if err := s.registry.SaveActive(previous); err != nil {
+				return child, change.Target, err
+			}
 		}
 		startErr = connection.ErrStorage
 		if err := s.stop(child); err != nil {

@@ -25,6 +25,7 @@ import type {
 } from './types'
 
 const API_BASE = '/api/v1'
+let connectionVersion: string | undefined
 
 export const fetchReplayCatalog = () => request<{ cases: ReplayCase[] }>('/replay/catalog')
 export const fetchReplayAgent = (requestId: string, runId: string) =>
@@ -48,6 +49,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response
   try {
     const headers = new Headers(init?.headers)
+    if (connectionVersion) headers.set('X-KGF-Connection-Version', connectionVersion)
     if (!headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json')
     }
@@ -83,6 +85,7 @@ export async function analyzePostureWithAgent(runId: string, providerAPIKey: str
       headers: {
         'Content-Type': 'application/json',
         'X-KGF-Agent-Request': 'browser',
+        ...(connectionVersion ? { 'X-KGF-Connection-Version': connectionVersion } : {}),
       },
       body: JSON.stringify({ task: 'EXPLAIN_POSTURE', provider_api_key: providerAPIKey }),
     })
@@ -120,6 +123,7 @@ export async function chatWithAgent(
       headers: {
         'Content-Type': 'application/json',
         'X-KGF-Agent-Request': 'browser',
+        ...(connectionVersion ? { 'X-KGF-Connection-Version': connectionVersion } : {}),
       },
       body: JSON.stringify({ message, history, provider_api_key: providerAPIKey }),
     })
@@ -167,7 +171,11 @@ export async function fetchHealth(): Promise<HealthResponse> {
   if (!response.ok) {
     throw new ApiError(response.status, `请求失败（HTTP ${response.status}）`)
   }
-  return (await response.json()) as HealthResponse
+  const health = await response.json() as HealthResponse
+  if (!connectionVersion && health.connection_management) {
+    connectionVersion = health.connection?.config_version || 'unconnected'
+  }
+  return health
 }
 
 /** 列出 Workload（仅 Deployment）。 */

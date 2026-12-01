@@ -109,7 +109,7 @@ try {
     $record = @{ pid = $started.Id; id = $id; started = $started.StartTime.ToUniversalTime().Ticks.ToString() }
     [IO.File]::WriteAllText($recordPath, ($record | ConvertTo-Json -Compress))
 
-    $deadline = [DateTime]::UtcNow.AddSeconds(45)
+    $deadline = [DateTime]::UtcNow.AddSeconds(48)
     $addressPath = Join-Path $state "$id.address"
     $baseUrl = ''
     while ([DateTime]::UtcNow -lt $deadline) {

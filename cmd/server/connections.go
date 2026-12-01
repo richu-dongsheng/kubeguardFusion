@@ -223,7 +223,8 @@ func (m *connectionManager) apply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	current, err := m.registry.Switch()
-	if err != nil || current.State == "STARTING" || current.State == "ROLLING_BACK" {
+	if err != nil || current.State == "STARTING" || current.State == "ROLLING_BACK" ||
+		current.State == "RESTARTING" || current.State == "DRAINING" {
 		connectionError(w, 409, "CONNECTION_SWITCH_PENDING")
 		return
 	}
@@ -244,6 +245,11 @@ func (m *connectionManager) apply(w http.ResponseWriter, r *http.Request) {
 
 func (m *connectionManager) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if version := r.Header.Get("X-KGF-Connection-Version"); version != "" &&
+			version != connectionVersion(m.selected) {
+			connectionError(w, 409, "CONNECTION_VERSION_CHANGED")
+			return
+		}
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/analyses" {
 			m.admission.RLock()
 			defer m.admission.RUnlock()
@@ -255,6 +261,13 @@ func (m *connectionManager) guard(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func connectionVersion(selected connection.Selection) string {
+	if selected.Version == "" {
+		return "unconnected"
+	}
+	return selected.Version
 }
 
 func (m *connectionManager) activeRuns(ctx context.Context) (int, error) {
@@ -299,6 +312,7 @@ func (m *connectionManager) drain(change connection.Switch, timeout time.Duratio
 		}
 		if err := m.registry.SaveSwitch(change); err != nil {
 			change.State, change.Code = "FAILED", connection.ErrStorage.Error()
+			_ = m.registry.SaveSwitch(change)
 		}
 		if change.State == "FAILED" {
 			m.switching.Store(false)
@@ -311,4 +325,25 @@ func (m *connectionManager) drain(change connection.Switch, timeout time.Duratio
 func (m *connectionManager) audit(action string, selected connection.Selection, state string) {
 	m.app.Logger.Info("connection management", "operator", "local-operator", "action", action,
 		"connection_id", selected.ID, "config_version", selected.Version, "result", state)
+}
+
+func (m *connectionManager) finishInterruptedRuns() {
+	change, err := m.registry.Switch()
+	if err != nil || change.LaunchID != m.launchID || change.State != "RESTARTING" || change.Cancelled == 0 {
+		return
+	}
+	if m.app.Analysis == nil {
+		change.State, change.Code = "FAILED", "DRAIN_RECONCILIATION_FAILED"
+	} else {
+		m.app.Analysis.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, err := m.app.Analysis.Reconcile(ctx)
+		count, countErr := m.activeRuns(ctx)
+		cancel()
+		if err != nil || countErr != nil || count != 0 {
+			change.State, change.Code = "FAILED", "DRAIN_RECONCILIATION_FAILED"
+		}
+	}
+	_ = m.registry.SaveSwitch(change)
+	m.audit("settle_interrupted", change.Target, change.State)
 }

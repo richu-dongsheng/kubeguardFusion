@@ -175,6 +175,7 @@ export function ConnectionSettings({ available }: { available: boolean }) {
             setCandidate(undefined)
           }} />
       </div>
+      <p className="muted small">用启动脚本的 CopyOperatorToken 操作取得连接管理凭据。模型 API Key 在下方单独配置。</p>
       <div className="row row-wrap">
         <button type="button" className="secondary" disabled={!operator.trim() || !!busy}
           onClick={() => void perform('正在读取连接状态', async () => {

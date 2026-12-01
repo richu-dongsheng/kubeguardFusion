@@ -2,6 +2,7 @@ package connection
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -159,5 +160,25 @@ func TestCandidateTLSFailureAndTimeout(t *testing.T) {
 	cfg.ServerName = "wrong.invalid"
 	if got := Verify(context.Background(), cfg); got.State != TLSError {
 		t.Fatalf("TLS failure returned %s/%s", got.State, got.Code)
+	}
+}
+
+func TestInlineClientCertificateConfiguration(t *testing.T) {
+	server := testAPI(t, 0, true)
+	config := testConfig(server, "")
+	cert := server.TLS.Certificates[0]
+	key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.AuthInfos["reader"].ClientCertificateData = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+	config.AuthInfos["reader"].ClientKeyData = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})
+	bundle, err := Parse(serialize(t, config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	restConfig, _, _, err := bundle.selectContext("default")
+	if err != nil || len(restConfig.KeyData) == 0 || restConfig.BearerToken != "" {
+		t.Fatal("inline certificate was not selected")
 	}
 }

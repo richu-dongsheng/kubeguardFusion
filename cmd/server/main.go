@@ -243,6 +243,9 @@ func main() {
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Warn("http server shutdown did not complete cleanly", "error", err)
 	}
+	if manager != nil {
+		manager.finishInterruptedRuns()
+	}
 }
 
 // newRouter builds the HTTP router.
