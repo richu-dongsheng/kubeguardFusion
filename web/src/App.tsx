@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 import { ApiError, createAnalysis, fetchAnalysisRunHistory, fetchHealth, fetchProfile, isTerminalRunStatus, pollAnalysis } from './api/client'
-import type { AnalysisRunHistoryItem, AnalysisRunHistoryResponse, AnalysisRunResponse, ProfileSkeleton, WorkloadSummary } from './api/types'
+import type { AnalysisRunHistoryItem, AnalysisRunHistoryResponse, AnalysisRunResponse, HealthResponse, ProfileSkeleton, WorkloadSummary } from './api/types'
 import { AgentAdvisoryPanel } from './components/AgentAdvisoryPanel'
 import { ConnectionSettings } from './components/ConnectionSettings'
 import { ProfilePanel } from './components/ProfilePanel'
@@ -35,8 +35,9 @@ function App() {
   const [profileLoadError, setProfileLoadError] = useState<string | undefined>()
   const [refreshToken, setRefreshToken] = useState(0)
   const [chosenSection, setActiveSection] = useState<MainSection>()
-  const [mode, setMode] = useState<'LIVE' | 'REPLAY'>()
-  const [connectionManagement, setConnectionManagement] = useState(false)
+  const [health, setHealth] = useState<HealthResponse>()
+  const mode = health && (health.mode ?? 'LIVE')
+  const connectionManagement = health?.connection_management === true
   const replay = mode === 'REPLAY'
   const live = mode === 'LIVE'
   const activeSection = chosenSection ?? (replay ? 'cases' : 'workloads')
@@ -50,6 +51,7 @@ function App() {
   // 分析启动的同步互斥：React 状态更新前连点两次也不会创建两个 AnalysisRun。
   const analysisStarting = useRef(false)
   const lastConnection = useRef<string | undefined>(undefined)
+  const localSwitch = useRef(false)
 
   useEffect(() => {
     let active = true
@@ -59,13 +61,12 @@ function App() {
         const health = await fetchHealth()
         if (!active) return
         const version = health.connection?.config_version ?? ''
-        if (lastConnection.current !== undefined && lastConnection.current !== version) {
+        if (!localSwitch.current && lastConnection.current !== undefined && lastConnection.current !== version) {
           window.location.reload()
           return
         }
-        lastConnection.current = version
-        setMode(health.mode ?? 'LIVE')
-        setConnectionManagement(health.connection_management === true)
+        if (!localSwitch.current) lastConnection.current = version
+        setHealth(health)
         if (!health.connection_management) return
       } catch {
         if (!active || lastConnection.current === undefined) return
@@ -184,7 +185,10 @@ function App() {
           <div className="brand-mark" aria-hidden="true">KG</div>
           <div><h1>KubeGuard Fusion</h1><p className="muted">Kubernetes 全生命周期安全控制台</p></div>
         </div>
-        <div className="system-status"><span className="status-dot" />{replay ? 'Replay Mode · 历史回放 · 非实时集群状态' : live ? 'Live Mode · 只读安全分析' : '正在识别运行模式'}</div>
+        <div>
+          <div className="system-status"><span className="status-dot" />{replay ? 'Replay Mode · 历史回放 · 非实时集群状态' : live ? 'Live Mode · 只读安全分析' : '正在识别运行模式'}</div>
+          {health && <div className="muted small" title={health.revision}>版本 {health.version || '旧版'} · Build ID {health.revision?.slice(0, 12) || '未报告'}</div>}
+        </div>
       </header>
 
       <nav className="primary-navigation" aria-label="主导航">
@@ -209,6 +213,7 @@ function App() {
             onSelect={handleSelect}
             refreshToken={refreshToken}
             replay={replay}
+            unconfigured={live && connectionManagement && health?.read_plane_configured === false}
             onOpenSettings={live ? () => setActiveSection('settings') : undefined}
           />
           {activeSection !== 'history' && <SourceHealthPanel sourceHealth={profile?.source_health} refreshToken={refreshToken} />}
@@ -269,7 +274,9 @@ function App() {
           </section>}
 
           {live && activeSection === 'settings' && <SettingsPanel
+            localSwitch={localSwitch}
             connectionManagement={connectionManagement}
+            agentAvailable={health?.agent === 'AVAILABLE'}
             providerAPIKey={providerAPIKey}
             onProviderAPIKeyChange={setProviderAPIKey}
             onClear={() => setProviderAPIKey('')}
@@ -537,22 +544,26 @@ function formatHistoryTime(value: string): string {
 
 function SettingsPanel({
   connectionManagement,
+  agentAvailable,
+  localSwitch,
   providerAPIKey,
   onProviderAPIKeyChange,
   onClear,
 }: {
   connectionManagement: boolean
+  agentAvailable: boolean
+  localSwitch: { current: boolean }
   providerAPIKey: string
   onProviderAPIKeyChange: (value: string) => void
   onClear: () => void
 }) {
   return <section className="panel settings-panel">
     <h2>系统设置</h2>
-    <ConnectionSettings available={connectionManagement} />
+    <ConnectionSettings available={connectionManagement} localSwitch={localSwitch} />
     <h3>AI Provider</h3>
     <p className="muted">密钥仅保存在当前页面会话的 React 内存状态，不写入 localStorage、sessionStorage、SQLite 或日志。刷新页面或关闭页面后需要重新输入。</p>
     <section className="settings-card">
-      <div className="row row-between row-wrap"><h3>模型提供方</h3><span className="badge badge-ok">DeepSeek · 可用</span></div>
+      <div className="row row-between row-wrap"><h3>模型提供方</h3><span className={`badge ${agentAvailable ? 'badge-ok' : 'badge-neutral'}`}>{agentAvailable ? 'DeepSeek · 可配置' : '当前实例未启用 AI Agent'}</span></div>
       <label htmlFor="provider-api-key">AI 模型 API Key（当前支持 DeepSeek）</label>
       <input id="provider-api-key" type="password" autoComplete="new-password" spellCheck={false} value={providerAPIKey} onChange={(event) => onProviderAPIKeyChange(event.target.value)} placeholder="粘贴模型提供方 API Key" />
       <p className="muted small">OpenAI、Claude、Gemini 当前暂未适配。服务端仍使用既有 HTTPS 与 Provider URL 域名白名单。</p>

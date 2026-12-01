@@ -36,11 +36,13 @@ export const fetchReplayResponse = (actionId: string) =>
 /** ApiError 携带 HTTP 状态码与安全错误消息。 */
 export class ApiError extends Error {
   readonly status: number
+  readonly code?: string
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.code = code
   }
 }
 
@@ -62,15 +64,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     // 后端已经保证错误文案是安全的；解析失败时回退到通用文案。
     let message = `请求失败（HTTP ${response.status}）`
+    let code: string | undefined
     try {
-      const body = (await response.json()) as { error?: string }
+      const body = (await response.json()) as { error?: string; code?: string }
+      code = body?.code
       if (body?.error) {
         message = body.error
       }
     } catch {
       // 保持通用文案
     }
-    throw new ApiError(response.status, message)
+    throw new ApiError(response.status, message, code)
   }
 
   return (await response.json()) as T

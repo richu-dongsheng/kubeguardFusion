@@ -7,9 +7,11 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import ipaddress
+from http.cookies import SimpleCookie
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import ssl
 import subprocess
@@ -17,7 +19,8 @@ import tempfile
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import uuid
 
 from cryptography import x509
@@ -29,6 +32,8 @@ from cryptography.x509.oid import NameOID
 class FixtureAPI:
     def __init__(self, directory, label, uid):
         self.fail = False
+        self.deny_review = False
+        self.deny_permissions = False
         self.uid = uid
         self.label = label
         self.token = "fixture-" + uuid.uuid4().hex
@@ -65,11 +70,14 @@ class FixtureAPI:
                 if post:
                     self.rfile.read(int(self.headers.get("Content-Length", "0")))
                     if path == "/apis/authentication.k8s.io/v1/selfsubjectreviews":
+                        if fixture.deny_review:
+                            self.reply(403, {"apiVersion": "v1", "kind": "Status", "code": 403, "reason": "Forbidden"})
+                            return
                         self.reply(200, {"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview",
                                          "status": {"userInfo": {"username": "fixture-reader"}}})
                     elif path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews":
                         self.reply(200, {"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview",
-                                         "status": {"allowed": True}})
+                                         "status": {"allowed": not fixture.deny_permissions}})
                     else:
                         self.reply(405, {})
                 elif path == "/version":
@@ -124,22 +132,61 @@ class FixtureAPI:
         self.thread.join()
 
 
+class RejectRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None
+
+
+def prepare_handoff(root, origin):
+    record = json.loads((root / "var/desktop/process.json").read_bytes())
+    env = {**os.environ, "KGF_LIVE_ADDRESS": origin, "KGF_SUPERVISOR_ID": record["id"]}
+    encoded = subprocess.check_output([root / "KubeGuardFusion.exe", "--prepare-browser"], cwd=root, env=env)
+    return Path(base64.b64decode(encoded).decode())
+
+
+def exchange_handoff(root, origin):
+    path = prepare_handoff(root, origin)
+    proof = re.search(r'name="proof" value="([a-f0-9]{64})"', path.read_text(encoding="utf-8"))[1]
+    request = Request(origin + "/api/v1/connections/session", urlencode({"proof": proof}).encode(),
+                      headers={"Origin": "null", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document",
+                               "Content-Type": "application/x-www-form-urlencoded"})
+    browser = build_opener(ProxyHandler({}), RejectRedirect())
+    try:
+        browser.open(request, timeout=3)
+    except HTTPError as response:
+        assert response.code == 303 and response.headers["Location"] == "/"
+        flags = response.headers["Set-Cookie"]
+        cookie = SimpleCookie(flags)["__Secure-kgf_connection"]
+        assert cookie["httponly"] and cookie["secure"] and cookie["samesite"] == "Strict"
+        assert proof not in response.read().decode()
+    assert not path.exists()
+    try:
+        browser.open(request, timeout=3)
+    except HTTPError as response:
+        assert response.code == 401
+    else:
+        raise AssertionError("launcher handoff was reusable")
+    return cookie.key, cookie.value, proof
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--hold-for-browser", action="store_true")
     args = parser.parse_args()
     root = args.directory.resolve(strict=True)
-    server = root / "KubeGuardFusion.exe"
     script = root / "scripts/start-demo.ps1"
     origin = "http://127.0.0.1:18087"
     launcher = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
     opener = build_opener(ProxyHandler({}))
-    operator = subprocess.check_output([server, "--operator-token"], cwd=root, text=True).strip()
+    operator = None
+    proof = None
 
     def request(path, data=None, expected=200, version=None):
-        headers = {"Authorization": "Bearer " + operator, "Origin": origin,
+        headers = {"Origin": origin, "Sec-Fetch-Site": "same-origin",
                    "X-KGF-Connection-Request": "settings", "Content-Type": "application/json"}
+        if path.startswith("/api/v1/connections") and operator:
+            headers["Cookie"] = operator[0] + "=" + operator[1]
         if version:
             headers["X-KGF-Connection-Version"] = version
         body = json.dumps(data).encode() if data is not None else None
@@ -149,7 +196,7 @@ def main():
         except HTTPError as error:
             status, content = error.code, error.read()
         assert status in (expected if isinstance(expected, tuple) else (expected,)), (path, status, expected)
-        assert all(marker.encode() not in content for marker in (operator, one.token, two.token))
+        assert all(marker.encode() not in content for marker in (proof, operator[1], one.token, two.token) if marker)
         return json.loads(content)
 
     def management(route="", data=None, expected=200):
@@ -182,6 +229,8 @@ def main():
         try:
             subprocess.run([*launcher, "-Live", "-NoBrowser"],
                            cwd=root, check=True, timeout=60)
+            cookie_name, value, proof = exchange_handoff(root, origin)
+            operator = (cookie_name, value)
             assert request("/health")["connection_management"]
             inspection = management("/inspect", {"kubeconfig": one.bundle()})
             assert inspection["contexts"] == ["default", "explicit"]
@@ -218,7 +267,7 @@ def main():
             for file in [*registry.glob("*.json"), *registry.glob("*.dpapi"),
                          *(root / "var/desktop").glob("*.log"), *registry.glob("data/*/*.db*")]:
                 content = file.read_bytes()
-                assert all(secret.encode() not in content for secret in (operator, one.token, two.token)), file.name
+                assert all(secret.encode() not in content for secret in (operator[1], proof, one.token, two.token)), file.name
             print("PASS supervised activation, rejected concurrent apply, failed-candidate rollback, "
                   "independent Workload UID, SQLite/EvidenceFS/runtime paths, inaccessible prior Run, "
                   "and credential sentinel checks", flush=True)

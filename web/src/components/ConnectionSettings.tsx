@@ -48,34 +48,48 @@ const messages: Record<string, string> = {
   CONNECTED: '连接验证通过',
   PERMISSION_INCOMPLETE: '读取权限覆盖不完整',
   EXPIRED: '凭据已过期',
+  AUTHENTICATION_FAILED: 'Kubernetes 认证失败（HTTP 401），请重新导入凭据',
+  PROBE_PERMISSION_DENIED: 'Kubernetes 拒绝权限探测（HTTP 403）',
   UNREACHABLE: 'API Server 不可达',
   TLS_ERROR: 'TLS 验证失败',
   UNKNOWN: '未能确认',
-  OPERATOR_UNAUTHORIZED: 'Operator 凭据无效',
+  OPERATOR_UNAUTHORIZED: '本机管理会话已过期或尚未建立。请双击「启动 Live.cmd」重新打开工作台。',
   OPERATOR_ORIGIN_REJECTED: '请从启动器打开的本机地址访问设置',
   KUBECONFIG_INVALID: 'kubeconfig 格式无效',
   KUBECONFIG_UNSUPPORTED: 'kubeconfig 包含首期不支持的认证或连接选项',
   CONTEXT_NOT_FOUND: 'Context 不存在或引用不完整',
   CONNECTION_REVALIDATION_REQUIRED: '候选连接需要重新验证',
   CONNECTION_SWITCH_PENDING: '已有连接切换正在进行',
+  RESOURCE_PERMISSIONS_INCOMPLETE: '所需读取权限不足，详情见权限覆盖表',
+  CREDENTIAL_EXPIRED: '请重新导入只读凭据',
+  AUTHENTICATION_REJECTED: 'HTTP 401',
   CONNECTION_IDENTITY_CHANGED: '续期文件的 Endpoint、CA 或 Context 与原连接不一致',
 }
 
-async function connectionRequest<T>(operator: string, route = '', data?: object): Promise<T> {
+class ConnectionRequestError extends Error {
+  readonly code: string
+
+  constructor(code: string) {
+    super(messages[code] ?? code)
+    this.code = code
+  }
+}
+
+async function connectionRequest<T>(route = '', data?: object): Promise<T> {
   const response = await fetch('/api/v1/connections' + route, {
     method: data ? 'POST' : 'GET',
     headers: {
-      'Authorization': 'Bearer ' + operator.trim(),
       'Content-Type': 'application/json',
       'X-KGF-Connection-Request': 'settings',
     },
     body: data ? JSON.stringify(data) : undefined,
     cache: 'no-store',
+    credentials: 'same-origin',
     redirect: 'error',
   })
   if (!response.ok) {
     const body = await response.json() as { code?: string }
-    throw new Error(body.code ? messages[body.code] ?? body.code : '连接管理请求失败')
+    throw new ConnectionRequestError(body.code ?? '连接管理请求失败')
   }
   return response.json() as Promise<T>
 }
@@ -90,9 +104,9 @@ function ValidationDetails({ profile }: { profile: Profile }) {
       <dt>Kubernetes 版本</dt><dd>{info.server_version || '未知'}</dd>
       <dt>身份认证</dt><dd>{info.authentication || '未知'}</dd>
       <dt>最近探测</dt><dd>{formatTime(info.checked_at)}</dd>
-      <dt>连接验证</dt><dd>{messages[info.state] ?? info.state}{info.code && <small> · {info.code}</small>}</dd>
+      <dt>连接验证</dt><dd>{messages[info.state] ?? info.state}{info.code && <small> · {messages[info.code] ?? info.code}</small>}</dd>
     </dl>
-    {!!info.permissions?.length && <details>
+    {!!info.permissions?.length && <details open={info.state === 'PERMISSION_INCOMPLETE'}>
       <summary>资源读取权限覆盖（{info.permissions.filter((p) => p.state === 'ALLOWED').length}/{info.permissions.length}）</summary>
       <div className="connection-table"><table>
         <thead><tr><th>API 组 / 资源</th><th>操作</th><th>结果</th><th>运行依赖</th></tr></thead>
@@ -104,9 +118,9 @@ function ValidationDetails({ profile }: { profile: Profile }) {
   </>
 }
 
-export function ConnectionSettings({ available }: { available: boolean }) {
-  const [operator, setOperator] = useState('')
+export function ConnectionSettings({ available, localSwitch }: { available: boolean; localSwitch: { current: boolean } }) {
   const [status, setStatus] = useState<Status>()
+  const [activeCheck, setActiveCheck] = useState<Profile>()
   const [contexts, setContexts] = useState<string[]>([])
   const [context, setContext] = useState('')
   const [name, setName] = useState('')
@@ -116,9 +130,30 @@ export function ConnectionSettings({ available }: { available: boolean }) {
   const [busy, setBusy] = useState('')
   const [change, setChange] = useState<SwitchState>()
   const imported = useRef('')
-  const active = status?.profiles.find((p) => p.config_version === status.active.config_version)
+  const active = activeCheck?.config_version === status?.active.config_version && activeCheck
+    ? activeCheck : status?.profiles.find((p) => p.config_version === status.active.config_version)
   const pending = !!change && switching.has(change.state)
   const changeID = change?.id
+
+  useEffect(() => () => { localSwitch.current = false }, [localSwitch])
+
+  useEffect(() => {
+    if (!available) return
+    let active = true
+    connectionRequest<Status>().then((next) => {
+      if (!active) return
+      setStatus(next)
+      if (switching.has(next.switch.state) || next.switch.state === 'ROLLED_BACK' || next.switch.state === 'FAILED') {
+        setChange(next.switch)
+      }
+      if (next.active.connection_id) {
+        void connectionRequest<Profile>('/recheck', {}).then((checked) => {
+          if (active) setActiveCheck(checked)
+        }).catch((err: Error) => { if (active) setError(err.message) })
+      }
+    }).catch((err: Error) => { if (active) setError(err.message) })
+    return () => { active = false }
+  }, [available])
 
   useEffect(() => {
     if (!pending || !changeID) return
@@ -127,18 +162,26 @@ export function ConnectionSettings({ available }: { available: boolean }) {
     const started = Date.now()
     async function poll() {
       try {
-        const next = await connectionRequest<Status>(operator)
+        const next = await connectionRequest<Status>()
         if (!active) return
         if (next.switch.id === changeID) {
           setStatus(next)
           setChange(next.switch)
-          if (!switching.has(next.switch.state)) return
+          if (!switching.has(next.switch.state)) {
+            if (next.switch.state !== 'APPLIED') localSwitch.current = false
+            return
+          }
         }
-      } catch {
-        // The loopback server is temporarily unavailable while it restarts.
+      } catch (err) {
+        if (active && err instanceof ConnectionRequestError && err.code === 'OPERATOR_UNAUTHORIZED') {
+          localSwitch.current = false
+          setError(err.message)
+          return
+        }
       }
       if (!active) return
       if (Date.now() - started >= 180_000) {
+        localSwitch.current = false
         setError('等待切换结果超时，请重新查询连接状态。')
         return
       }
@@ -146,7 +189,7 @@ export function ConnectionSettings({ available }: { available: boolean }) {
     }
     timer = setTimeout(poll, 600)
     return () => { active = false; clearTimeout(timer) }
-  }, [pending, changeID, operator])
+  }, [pending, changeID, localSwitch])
 
   // Reload after React has displayed the terminal success state.
   useEffect(() => {
@@ -166,37 +209,17 @@ export function ConnectionSettings({ available }: { available: boolean }) {
   return <section className="connection-settings" aria-labelledby="connection-title">
     <h3 id="connection-title">Kubernetes 集群连接</h3>
     {!available ? <div>
-      <p>当前后端未启用连接管理。</p>
-      <p className="muted">在 Windows 运行包目录双击「启动 Live.cmd」，然后在新打开的工作台进入「设置」导入 kubeconfig。</p>
+      <p>此工作台使用开发或旧版服务。请双击新版 Windows 运行包内的「启动 Live.cmd」打开集群设置。</p>
+      <a href="http://127.0.0.1:18087/" rel="noreferrer">打开已启动的 Live 工作台</a>
     </div> : <>
-      <div className="connection-fields">
-        <label htmlFor="connection-operator">连接 Operator 凭据</label>
-        <input id="connection-operator" type="password" autoComplete="new-password" spellCheck={false}
-          value={operator} disabled={pending || !!busy} onChange={(e) => {
-            setOperator(e.target.value)
-            setStatus(undefined)
-            setCandidate(undefined)
-          }} />
-      </div>
-      <p className="muted small">用启动脚本的 CopyOperatorToken 操作取得连接管理凭据。模型 API Key 在下方单独配置。</p>
-      <div className="row row-wrap">
-        <button type="button" className="secondary" disabled={!operator.trim() || !!busy}
-          onClick={() => void perform('正在读取连接状态', async () => {
-            const data = await connectionRequest<Status>(operator)
-            setStatus(data)
-            if (switching.has(data.switch.state) || data.switch.state === 'ROLLED_BACK' || data.switch.state === 'FAILED') {
-              setChange(data.switch)
-            }
-          })}>查看连接状态</button>
-      </div>
       {status && <>
-        <p>Read Plane <strong>{status.read_plane}</strong></p>
+        <p>Read Plane <strong>{active && active.validation.state !== 'CONNECTED' ? messages[active.validation.state] ?? active.validation.state : status.read_plane}</strong></p>
         {active ? <ValidationDetails profile={active} /> : <p className="muted">当前无活动连接。</p>}
       </>}
       <div className="connection-fields">
         <label htmlFor="connection-file">导入 kubeconfig</label>
         <input id="connection-file" type="file" accept=".yaml,.yml,.json,.conf,.kubeconfig"
-          disabled={!operator.trim() || pending || !!busy}
+          disabled={!status || pending || !!busy}
           onChange={(event) => {
             const file = event.target.files?.[0]
             imported.current = ''
@@ -208,10 +231,12 @@ export function ConnectionSettings({ available }: { available: boolean }) {
             void perform('正在解析 kubeconfig', async () => {
               if (file.size > 256 * 1024) throw new Error('kubeconfig 超过 256 KiB')
               const kubeconfig = await file.text()
-              const info = await connectionRequest<{ contexts: string[]; current_context: string }>(operator, '/inspect', { kubeconfig })
+              const info = await connectionRequest<{ contexts: string[]; current_context: string }>('/inspect', { kubeconfig })
               imported.current = kubeconfig
               setContexts(info.contexts)
-              setContext(info.current_context || info.contexts[0] || '')
+              const selected = info.current_context || info.contexts[0] || ''
+              setContext(selected)
+              setName(Array.from(selected).slice(0, 40).join(''))
             })
           }} />
         <label htmlFor="connection-name">连接显示名称</label>
@@ -227,25 +252,32 @@ export function ConnectionSettings({ available }: { available: boolean }) {
       {active && <label className="connection-renew"><input type="checkbox" checked={renew}
         disabled={pending || !!busy} onChange={(e) => { setRenew(e.target.checked); setCandidate(undefined) }} /> 续期当前连接凭据并保留其数据</label>}
       <div className="row row-wrap">
-        <button type="button" className="secondary" disabled={!operator.trim() || !context || !name.trim() || pending || !!busy}
+        <button type="button" className="secondary" disabled={!status || !context || pending || !!busy}
           onClick={() => void perform('正在验证连接', async () => {
             const selected = renew && active ? { connection_id: active.connection_id, config_version: active.config_version } : undefined
-            const result = await connectionRequest<Profile>(operator, '/validate', {
-              kubeconfig: imported.current, display_name: name, context_name: context, renew: selected,
+            const result = await connectionRequest<Profile>('/validate', {
+              kubeconfig: imported.current, display_name: name.trim() || Array.from(context).slice(0, 40).join(''), context_name: context, renew: selected,
             })
             setCandidate(result)
           })}>验证连接</button>
         <button type="button" disabled={candidate?.validation.state !== 'CONNECTED' || pending || !!busy}
           onClick={() => candidate && void perform('正在提交已验证版本', async () => {
-            const result = await connectionRequest<SwitchState>(operator, '/apply', {
-              connection_id: candidate.connection_id, config_version: candidate.config_version,
-            })
+            localSwitch.current = true
+            let result: SwitchState
+            try {
+              result = await connectionRequest<SwitchState>('/apply', {
+                connection_id: candidate.connection_id, config_version: candidate.config_version,
+              })
+            } catch (err) {
+              localSwitch.current = false
+              throw err
+            }
             imported.current = ''
             setContexts([])
             setContext('')
             setCandidate(undefined)
             setChange(result)
-          })}>应用并重启</button>
+          })}>应用配置</button>
       </div>
       {candidate && <div className="connection-candidate"><h4>候选连接</h4><ValidationDetails profile={candidate} /></div>}
       {busy && <p role="status">{busy}</p>}

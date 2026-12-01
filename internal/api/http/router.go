@@ -30,6 +30,7 @@ import (
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/agent"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/analysis"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/cluster"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/workload"
 )
 
@@ -149,6 +150,16 @@ func (h *Handlers) handleWorkloads(w http.ResponseWriter, r *http.Request) {
 
 	items, err := h.api.ListWorkloads(r.Context(), namespace)
 	if err != nil {
+		if errors.Is(err, cluster.ErrUnauthorized) || errors.Is(err, cluster.ErrForbidden) {
+			code := "PERMISSION_INCOMPLETE"
+			if errors.Is(err, cluster.ErrUnauthorized) {
+				code = "AUTHENTICATION_FAILED"
+			}
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"error": "kubernetes read plane is unavailable", "code": code,
+			})
+			return
+		}
 		h.writeServiceError(w, r, err)
 		return
 	}

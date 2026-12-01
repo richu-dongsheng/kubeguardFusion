@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -58,10 +59,10 @@ func superviseCommand(ctx context.Context, command string) error {
 	if err != nil {
 		return err
 	}
-	if command == "--operator-token" {
-		token, err := reg.OperatorToken()
+	if command == "--prepare-browser" {
+		path, err := prepareBrowser(reg, os.Getenv("KGF_LIVE_ADDRESS"), os.Getenv("KGF_SUPERVISOR_ID"))
 		if err == nil {
-			fmt.Fprintln(os.Stdout, token)
+			fmt.Fprintln(os.Stdout, base64.StdEncoding.EncodeToString([]byte(path)))
 		}
 		return err
 	}
@@ -85,6 +86,8 @@ func (s supervisor) start(selection connection.Selection, candidate bool) (*chil
 	id := connection.NewID()
 	cmd.Env = append(os.Environ(),
 		"KGF_LAUNCH_ID="+id,
+		"KGF_SUPERVISOR_ID="+s.launchID,
+		"KGF_LIVE_HOST="+s.config.Server.Addr(),
 		"KGF_CONNECTION_ROOT="+s.registry.Root(),
 		"KGF_CONNECTION_ID="+selection.ID,
 		"KGF_CONNECTION_VERSION="+selection.Version)
@@ -149,6 +152,7 @@ func (s supervisor) ready(child *childServer, selection connection.Selection, ca
 				decodeErr := json.NewDecoder(response.Body).Decode(&health)
 				_ = response.Body.Close()
 				if response.StatusCode == 200 && decodeErr == nil && health.Service == "kubeguard-fusion" &&
+					health.Version == releaseVersion && health.Revision == releaseRevision &&
 					health.Mode == "LIVE" && health.Persistence == "AVAILABLE" && health.Connection != nil &&
 					*health.Connection == selection && (!candidate ||
 					(health.ReadPlane == "AVAILABLE" && health.Analysis == "AVAILABLE")) {

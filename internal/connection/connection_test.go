@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	auth "k8s.io/api/authorization/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/clientcmd"
 	api "k8s.io/client-go/tools/clientcmd/api"
 )
@@ -33,8 +35,17 @@ func testAPI(t *testing.T, status int, allowed bool) *httptest.Server {
 		case "/apis/authentication.k8s.io/v1/selfsubjectreviews":
 			_, _ = w.Write([]byte(`{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview","status":{"userInfo":{"username":"lab-reader"}}}`))
 		case "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews":
-			var check auth.SelfSubjectAccessReview
-			_ = json.NewDecoder(r.Body).Decode(&check)
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			object, _, err := scheme.Codecs.UniversalDeserializer().Decode(body, nil, nil)
+			check, ok := object.(*auth.SelfSubjectAccessReview)
+			if err != nil || !ok || check.Spec.ResourceAttributes == nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			check.Status.Allowed = allowed || check.Spec.ResourceAttributes.Resource != "deployments"
 			_ = json.NewEncoder(w).Encode(check)
 		default:
@@ -114,7 +125,7 @@ func TestCandidateVerification(t *testing.T) {
 	}{
 		{"connected", allowed, "fixture-value", Connected, ""},
 		{"partial", testAPI(t, 0, false), "fixture-value", PermissionIncomplete, "RESOURCE_PERMISSIONS_INCOMPLETE"},
-		{"401", testAPI(t, 401, false), "fixture-value", Unknown, "AUTHENTICATION_REJECTED"},
+		{"401", testAPI(t, 401, false), "fixture-value", AuthenticationFailed, "AUTHENTICATION_REJECTED"},
 		{"403", testAPI(t, 403, false), "fixture-value", PermissionIncomplete, "PROBE_PERMISSION_DENIED"},
 		{"expired", testAPI(t, 401, false), expired, Expired, "CREDENTIAL_EXPIRED"},
 	} {

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { ListWorkloadsResponse, WorkloadRef, WorkloadSummary } from '../api/types'
-import { fetchWorkloads } from '../api/client'
+import { ApiError, fetchWorkloads } from '../api/client'
 import { filterWorkloads, isWorkloadSelected, WORKLOAD_PAGE_SIZE } from '../workloadListState'
 
 interface Props {
@@ -11,6 +11,7 @@ interface Props {
   /** 触发重新加载（例如分析完成后）。 */
   refreshToken: number
   replay?: boolean
+  unconfigured?: boolean
   onOpenSettings?: () => void
 }
 /**
@@ -22,7 +23,7 @@ interface Props {
  * 注意：列表只负责发现与选择，不改变 WorkloadRef 的任何字段；
  * 传给后端的 cluster/namespace/kind/name 始终来自 API 原始响应。
  */
-export function WorkloadList({ selected, onSelect, refreshToken, replay = false, onOpenSettings }: Props) {
+export function WorkloadList({ selected, onSelect, refreshToken, replay = false, unconfigured = false, onOpenSettings }: Props) {
   const [data, setData] = useState<ListWorkloadsResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
@@ -33,6 +34,7 @@ export function WorkloadList({ selected, onSelect, refreshToken, replay = false,
   const [loadedToken, setLoadedToken] = useState<string>()
 
   useEffect(() => {
+    if (unconfigured) return
     let cancelled = false
 
     fetchWorkloads()
@@ -46,7 +48,13 @@ export function WorkloadList({ selected, onSelect, refreshToken, replay = false,
       .catch((err: unknown) => {
         if (!cancelled) {
           // 读不到集群时必须报错，不能显示空列表让人误以为“没有 Workload”。
-          setError(err instanceof Error ? err.message : '无法获取 Workload 列表')
+          if (err instanceof ApiError && err.code === 'AUTHENTICATION_FAILED') {
+            setError('AUTHENTICATION_FAILED · Kubernetes 拒绝当前凭据（HTTP 401），请在集群设置更新。')
+          } else if (err instanceof ApiError && err.code === 'PERMISSION_INCOMPLETE') {
+            setError('PERMISSION_INCOMPLETE · Kubernetes 拒绝读取工作负载（HTTP 403），请在集群设置查看权限覆盖。')
+          } else {
+            setError(err instanceof Error ? err.message : '无法获取 Workload 列表')
+          }
           setData(null)
           setLoadedToken(requestKey)
         }
@@ -55,7 +63,7 @@ export function WorkloadList({ selected, onSelect, refreshToken, replay = false,
     return () => {
       cancelled = true
     }
-  }, [requestKey])
+  }, [requestKey, unconfigured])
 
   const loading = loadedToken !== requestKey
 
@@ -65,8 +73,12 @@ export function WorkloadList({ selected, onSelect, refreshToken, replay = false,
         <h2>工作负载 Workload</h2>
       </div>
 
-      {loading && !data && <p className="muted">{replay ? '正在读取历史归档…' : '正在读取集群…'}</p>}
-      {!loading && error && <div>
+      {unconfigured && <div>
+        <p className="muted">尚未连接 Kubernetes 集群。</p>
+        {onOpenSettings && <button type="button" className="secondary" onClick={onOpenSettings}>打开集群连接设置</button>}
+      </div>}
+      {!unconfigured && loading && !data && <p className="muted">{replay ? '正在读取历史归档…' : '正在读取集群…'}</p>}
+      {!unconfigured && !loading && error && <div>
         <p className="error-text" role="alert">{error === 'kubernetes read plane is unavailable' ? 'Kubernetes 读取平面不可用，暂时无法读取工作负载。' : error}</p>
         <div className="row row-wrap">
           <button type="button" className="secondary" onClick={() => setRetry((value) => value + 1)}>重试读取</button>
@@ -75,7 +87,7 @@ export function WorkloadList({ selected, onSelect, refreshToken, replay = false,
       </div>}
 
       <WorkloadListBody
-        data={data}
+        data={unconfigured ? null : data}
         selected={selected}
         onSelect={onSelect}
         search={search}

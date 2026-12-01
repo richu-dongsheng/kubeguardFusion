@@ -22,6 +22,7 @@ import (
 
 const (
 	Connected            = "CONNECTED"
+	AuthenticationFailed = "AUTHENTICATION_FAILED"
 	PermissionIncomplete = "PERMISSION_INCOMPLETE"
 	Expired              = "EXPIRED"
 	Unreachable          = "UNREACHABLE"
@@ -179,6 +180,7 @@ func setProbeFailure(report *Result, cfg *rest.Config, err error) {
 }
 
 func rejected(report *Result, cfg *rest.Config) {
+	report.State = AuthenticationFailed
 	report.Authentication, report.Code = "REJECTED", "AUTHENTICATION_REJECTED"
 	// The JWT hint is unverified. It only classifies a rejection and can
 	// never grant access or establish identity.

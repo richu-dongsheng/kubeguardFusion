@@ -98,6 +98,7 @@ type healthResponse struct {
 	TrivyDatabase        *trivyadapter.DatabaseMaintenanceSnapshot `json:"trivy_db_maintenance,omitempty"`
 	Connection           *connection.Selection                     `json:"connection,omitempty"`
 	ConnectionManagement bool                                      `json:"connection_management,omitempty"`
+	LiveAddress          string                                    `json:"live_address,omitempty"`
 }
 
 func main() {
@@ -106,12 +107,16 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if len(os.Args) == 2 && (os.Args[1] == "--supervise" || os.Args[1] == "--operator-token") {
+	if len(os.Args) == 2 && (os.Args[1] == "--supervise" || os.Args[1] == "--prepare-browser") {
 		if err := superviseCommand(ctx, os.Args[1]); err != nil {
 			logger.Error("connection supervisor failed", "code", err.Error())
 			os.Exit(1)
 		}
 		return
+	}
+	if len(os.Args) != 1 {
+		logger.Error("unsupported server invocation")
+		os.Exit(1)
 	}
 
 	cfg, err := loadConfig()
@@ -299,6 +304,7 @@ func newRouterWithConnection(app *bootstrap.App, manager *connectionManager) htt
 		if manager != nil && mode == "LIVE" {
 			response.ConnectionManagement = true
 			response.Connection = &manager.selected
+			response.LiveAddress = "http://" + manager.operator.host
 		}
 		if err := json.NewEncoder(w).Encode(response); err != nil {
 			log.Printf("encode health response: %v", err)

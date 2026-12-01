@@ -2,11 +2,9 @@ package main
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,7 +23,7 @@ type connectionManager struct {
 	registry  *connection.Registry
 	selected  connection.Selection
 	launchID  string
-	token     string
+	operator  operatorSession
 	app       *bootstrap.App
 	admission sync.RWMutex
 	switching atomic.Bool
@@ -36,7 +34,10 @@ func managedConnection(ctx context.Context, cfg *config.Config) (*connectionMana
 	if root == "" || cfg.ReplayMode() {
 		return nil, nil, nil, nil
 	}
-	if !launchIDPattern.MatchString(launch) || !config.IsLoopbackListenHost(cfg.Server.Host) ||
+	supervisorID := os.Getenv("KGF_SUPERVISOR_ID")
+	host := os.Getenv("KGF_LIVE_HOST")
+	if !launchIDPattern.MatchString(launch) || !launchIDPattern.MatchString(supervisorID) || !loopbackHost(host) ||
+		!config.IsLoopbackListenHost(cfg.Server.Host) ||
 		cfg.Cluster.WriteEnabled || cfg.Response.Enabled {
 		return nil, nil, nil, errors.New("MANAGED_CONNECTION_REQUIRES_LOOPBACK_AND_DISABLED_RESPONSE")
 	}
@@ -54,7 +55,9 @@ func managedConnection(ctx context.Context, cfg *config.Config) (*connectionMana
 		}
 	}
 	selected := connection.Selection{ID: os.Getenv("KGF_CONNECTION_ID"), Version: os.Getenv("KGF_CONNECTION_VERSION")}
-	manager := &connectionManager{registry: reg, token: token, selected: selected, launchID: launch}
+	manager := &connectionManager{
+		registry: reg, operator: newOperatorSession(root, host, supervisorID, token), selected: selected, launchID: launch,
+	}
 	cfg.Cluster.ReadKubeconfigPath = ""
 	if selected == (connection.Selection{}) {
 		return manager, nil, nil, isolateStorage(cfg, filepath.Join(reg.Root(), "unconnected"))
@@ -102,36 +105,12 @@ func isolateStorage(cfg *config.Config, dir string) error {
 }
 
 func (m *connectionManager) mount(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/v1/connections", m.authorize(m.status))
-	mux.HandleFunc("POST /api/v1/connections/inspect", m.authorize(m.inspect))
-	mux.HandleFunc("POST /api/v1/connections/validate", m.authorize(m.validate))
-	mux.HandleFunc("POST /api/v1/connections/apply", m.authorize(m.apply))
-}
-
-func (m *connectionManager) authorize(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		ip := net.ParseIP(host)
-		requestHost, _, splitErr := net.SplitHostPort(r.Host)
-		hostIP := net.ParseIP(requestHost)
-		scheme := "http://"
-		if r.TLS != nil {
-			scheme = "https://"
-		}
-		origin := r.Header.Get("Origin")
-		if err != nil || ip == nil || !ip.IsLoopback() || splitErr != nil || hostIP == nil || !hostIP.IsLoopback() ||
-			r.Header.Get("X-KGF-Connection-Request") != "settings" ||
-			(r.Method != http.MethodGet && origin == "") || (origin != "" && origin != scheme+r.Host) {
-			connectionError(w, 403, "OPERATOR_ORIGIN_REJECTED")
-			return
-		}
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+m.token)) != 1 {
-			connectionError(w, 401, "OPERATOR_UNAUTHORIZED")
-			return
-		}
-		next(w, r)
-	}
+	mux.HandleFunc("POST "+operatorPath+"/session", m.operator.bootstrap)
+	mux.HandleFunc("GET "+operatorPath, m.operator.authorize(m.status))
+	mux.HandleFunc("POST "+operatorPath+"/inspect", m.operator.authorize(m.inspect))
+	mux.HandleFunc("POST "+operatorPath+"/validate", m.operator.authorize(m.validate))
+	mux.HandleFunc("POST "+operatorPath+"/recheck", m.operator.authorize(m.recheck))
+	mux.HandleFunc("POST "+operatorPath+"/apply", m.operator.authorize(m.apply))
 }
 
 func connectionJSON(w http.ResponseWriter, status int, value any) {
@@ -169,6 +148,28 @@ func (m *connectionManager) status(w http.ResponseWriter, _ *http.Request) {
 		Switch    connection.Switch    `json:"switch"`
 		ReadPlane string               `json:"read_plane"`
 	}{m.selected, list, switchState, readPlaneState(m.app.KubernetesHealth())})
+}
+
+func (m *connectionManager) recheck(w http.ResponseWriter, r *http.Request) {
+	if m.selected == (connection.Selection{}) {
+		connectionError(w, 404, "NO_ACTIVE_CONNECTION")
+		return
+	}
+	p, err := m.registry.Get(m.selected)
+	if err != nil {
+		connectionError(w, 500, connection.ErrStorage.Error())
+		return
+	}
+	cfg, err := m.registry.RESTConfig(p)
+	if err != nil {
+		connectionError(w, 500, connection.ErrStorage.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 22*time.Second)
+	defer cancel()
+	p.Validation = connection.Verify(ctx, cfg)
+	m.audit("recheck", p.Selection, p.Validation.State)
+	connectionJSON(w, 200, p)
 }
 
 func (m *connectionManager) inspect(w http.ResponseWriter, r *http.Request) {
