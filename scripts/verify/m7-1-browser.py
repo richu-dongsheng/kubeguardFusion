@@ -186,7 +186,10 @@ def live_flow(browser, root, out, first, second, build):
         assert all(value.encode() not in wire for value in sentinels), file.name
     assert not errors, errors
     assert all(message.startswith("Failed to load resource:") for message in console), console
-    assert all(status in (401, 404, 503) for _, status in statuses), statuses
+    expected = {
+        (MANAGE, 401), ("/api/v1/workloads", 503), ("/api/v1/workloads", 409),
+    }
+    assert set(statuses) <= expected, statuses
     context.close()
     print("PASS browser handoff, strict cookie, 401/403/partial permission UI, activation, workload retry, rollback and sentinel checks")
     print("Live HTTP negative controls observed:", sorted(set(statuses)))
@@ -221,7 +224,7 @@ def replay_flow(browser, out):
                 page.screenshot(path=out / "04-replay-agent.png")
             elif case["id"] == "response":
                 expect(page.get_by_role("heading", name="Response Gateway 审计")).to_be_visible()
-                expect(page.get_by_text(re.compile("ROLLBACK")).first).to_be_visible()
+                expect(page.get_by_text("ROLLED_BACK", exact=True)).to_be_visible()
             else:
                 expect(page.get_by_role("tab").first).to_be_visible()
                 if case["id"] == "q5":
@@ -250,6 +253,15 @@ def verify_port_conflict(root):
     print("PASS unrelated listener remains running on port conflict")
 
 
+def verify_replay_hashes(root):
+    digest_file = root / "REPLAY-SHA256SUMS.txt"
+    for line in digest_file.read_text("utf-8").splitlines():
+        digest, relative = line.split("  ", 1)
+        with (root / relative).open("rb") as artifact:
+            assert hashlib.file_digest(artifact, "sha256").hexdigest() == digest, relative
+    print("PASS Replay databases, metadata and evidence SHA-256 after browser use")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
@@ -274,6 +286,7 @@ def main():
             verify_port_conflict(root)
             launched(root, "启动演示.cmd", "-NoBrowser")
             replay_flow(browser, out)
+            verify_replay_hashes(root)
         finally:
             launched(root, "停止演示.cmd")
             first.close()
