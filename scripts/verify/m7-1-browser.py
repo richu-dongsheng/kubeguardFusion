@@ -52,6 +52,59 @@ def set_file(page, fixture, name="测试集群.kubeconfig"):
     expect(page.get_by_role("button", name="验证连接", exact=True)).to_be_enabled()
 
 
+def verify_live_agent_ui(page, out):
+    """Exercise production React with fixture responses; Agent itself is tested in Go."""
+    page.get_by_role("button", name="选择工作负载 lab/example").click()
+    with page.expect_response(lambda response: response.url.endswith("/api/v1/analyses") and
+                              response.request.method == "POST") as created:
+        page.get_by_role("button", name="运行安全分析", exact=True).click()
+    run = created.value.json()["analysis_run_id"]
+    expect(page.get_by_role("button", name="运行安全分析", exact=True)).to_be_enabled(timeout=45000)
+    select_settings(page)
+    sentinel = "browser-agent-fixture-" + uuid.uuid4().hex
+    page.locator("#provider-api-key").fill(sentinel)
+    page.get_by_role("button", name=re.compile("^AI 分析")).click()
+    expect(page.get_by_text(run, exact=True).first).to_be_visible()
+
+    endpoint = LIVE + "/api/v1/analyses/" + run + "/agent"
+    citation = {"kind": "ANALYSIS_RUN", "id": run}
+    calls = []
+    summary = "离线测试响应。快照资料有限，权威结论仍不可用。"
+    usage = {"token_source": "PROVIDER", "input_tokens": 20, "output_tokens": 10, "total_tokens": 30}
+    base = {"request_id": "agent_fixture", "analysis_run_id": run, "status": "SUCCEEDED",
+            "ai_generated": True, "non_authoritative": True, "usage": usage}
+    def mock_agent(route):
+        request = route.request
+        assert request.method == "POST" and request.post_data_json["provider_api_key"] == sentinel
+        calls.append(request.url)
+        if request.url.endswith("/chat"):
+            assert request.post_data_json["message"] == "这个 Run 有哪些局限？"
+            route.fulfill(json={**base, "scope_notice": summary, "answer": "离线测试答复，当前资料有限。",
+                                "citations": [citation], "advisory_status": "UNVERIFIED"})
+        else:
+            assert request.post_data_json["task"] == "EXPLAIN_POSTURE"
+            route.fulfill(json={**base, "result": {"schema_version": "1.0", "summary": summary,
+                                "summary_citations": [citation], "claims": [], "recommendations": [], "caveats": [],
+                                "ai_advisory": {"status": "UNVERIFIED", "language": "zh-CN",
+                                                "text": "离线测试报告。", "citations": [citation]}}})
+    page.route(endpoint, mock_agent)
+    page.route(endpoint + "/chat", mock_agent)
+    page.get_by_role("button", name="生成快照分析", exact=True).click()
+    page.get_by_text("快照分析 · 展开 Trusted Facts 与 AI 解读", exact=True).click()
+    expect(page.get_by_text("离线测试报告。", exact=True)).to_be_visible()
+    page.locator("#agent-chat-input").fill("这个 Run 有哪些局限？")
+    page.get_by_role("button", name="发送", exact=True).click()
+    expect(page.get_by_text("离线测试答复，当前资料有限。", exact=True)).to_be_visible()
+    expect(page.get_by_text("ANALYSIS_RUN:" + run, exact=True).last).to_be_visible()
+    assert calls == [endpoint, endpoint + "/chat"]
+    stored = page.evaluate("() => [Object.entries(localStorage), Object.entries(sessionStorage), document.cookie, location.href]")
+    assert sentinel not in json.dumps(stored)
+    page.screenshot(path=out / "06-live-agent-fixture.png")
+    page.unroute(endpoint)
+    page.unroute(endpoint + "/chat")
+    print("PASS Live browser Agent snapshot and chat rendering, same Run and in-memory Provider key (mock HTTP)")
+
+
 def live_flow(browser, root, out, first, second, build):
     context = browser.new_context(viewport={"width": 1440, "height": 900})
     page = context.new_page()
@@ -193,6 +246,14 @@ def live_flow(browser, root, out, first, second, build):
     context.close()
     print("PASS browser handoff, strict cookie, 401/403/partial permission UI, activation, workload retry, rollback and sentinel checks")
     print("Live HTTP negative controls observed:", sorted(set(statuses)))
+
+    agent_context = browser.new_context(viewport={"width": 1440, "height": 900})
+    try:
+        agent_page = agent_context.new_page()
+        agent_page.goto(LIVE)
+        verify_live_agent_ui(agent_page, out)
+    finally:
+        agent_context.close()
 
 
 def replay_flow(browser, out):
