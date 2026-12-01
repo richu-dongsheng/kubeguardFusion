@@ -165,7 +165,10 @@ export function ConnectionSettings({ available }: { available: boolean }) {
 
   return <section className="connection-settings" aria-labelledby="connection-title">
     <h3 id="connection-title">Kubernetes 集群连接</h3>
-    {!available ? <p className="muted">当前启动方式未启用连接管理。</p> : <>
+    {!available ? <div>
+      <p>当前后端未启用连接管理。</p>
+      <p className="muted">在 Windows 运行包目录双击「启动 Live.cmd」，然后在新打开的工作台进入「设置」导入 kubeconfig。</p>
+    </div> : <>
       <div className="connection-fields">
         <label htmlFor="connection-operator">连接 Operator 凭据</label>
         <input id="connection-operator" type="password" autoComplete="new-password" spellCheck={false}

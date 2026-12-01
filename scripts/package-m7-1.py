@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import runpy
+import re
 
 
 def main():
@@ -17,22 +18,25 @@ def main():
     archive = args.replay.resolve(strict=True)
     build_info = json.loads((build / "BUILD.json").read_bytes())
     revision = build_info["revision"]
-    if build_info["version"] != "M7.1.0":
-        raise ValueError("the runtime must be built as M7.1.0")
+    version = build_info["version"]
+    if not re.fullmatch(r"M7\.1\.\d+", version):
+        raise ValueError("the runtime must be built as M7.1.x")
     runtime = common["runtime_files"](build, revision)
     replay = common["replay_files"](archive)
     replay["REPLAY-SHA256SUMS.txt"] = common["checksums"](replay)
     guide = "M7.1-集群连接.md"
     runtime[guide] = common["git"](common["ROOT"], "show", f"{revision}:docs/competition/{guide}")
+    launcher = "启动 Live.cmd"
+    runtime[launcher] = common["file_bytes"](build, launcher)
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    zip_path = output / "KubeGuard-Fusion-M7.1.0-Windows-amd64.zip"
+    zip_path = output / f"KubeGuard-Fusion-{version}-Windows-amd64.zip"
     common["write_zip"](zip_path, {**runtime, **replay})
     (output / "BUILD.json").write_bytes(runtime["BUILD.json"])
     with zip_path.open("rb") as file:
         digest = hashlib.file_digest(file, "sha256").hexdigest()
     (output / "SHA256SUMS.txt").write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8")
-    print(f"Packaged M7.1.0 {revision} ({digest})")
+    print(f"Packaged {version} {revision} ({digest})")
 
 
 if __name__ == "__main__":

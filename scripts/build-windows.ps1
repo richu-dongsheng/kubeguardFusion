@@ -48,9 +48,9 @@ try {
         if ($file -eq 'configs/app.replay.yaml' -and -not (Test-Path -LiteralPath (Join-Path $source $file) -PathType Leaf)) { continue }
         Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $destination $file)
     }
-    # Match only the three versioned root launchers without locale-dependent PS 5 parsing.
+    # Match the versioned root launchers without locale-dependent PS 5 parsing.
     $launchers = @(Get-ChildItem -LiteralPath $source -File -Filter '*.cmd')
-    if ($launchers.Count -ne 3) { throw 'Unexpected root launcher inventory.' }
+    if ($launchers.Count -notin 3,4) { throw 'Unexpected root launcher inventory.' }
     $launchers | Copy-Item -Destination $destination
     $metadata = [ordered]@{
         version = $Version

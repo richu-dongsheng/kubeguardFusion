@@ -2,7 +2,7 @@
 # explicitly. Relative paths are resolved from this file's directory.
 server:
   host: "127.0.0.1"
-  port: 8080
+  port: 18087
 
 storage:
   sqlite_path: "../var/desktop-live/fusion.db"

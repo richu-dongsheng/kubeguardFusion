@@ -242,7 +242,7 @@ func TestLoadCompetitionStandaloneLiveTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load demo config: %v", err)
 	}
-	if got, want := cfg.Server.Addr(), "127.0.0.1:8080"; got != want {
+	if got, want := cfg.Server.Addr(), "127.0.0.1:18087"; got != want {
 		t.Errorf("demo server address = %q, want %q", got, want)
 	}
 	if cfg.Cluster.ReadPlaneConfigured() {

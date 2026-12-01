@@ -204,7 +204,13 @@ function App() {
 
       <div className={activeSection === 'cases' ? 'replay-layout' : 'console-layout'}>
         {activeSection !== 'cases' && <aside className="console-sidebar">
-          <WorkloadList selected={selected ? { ...selected.workload_ref, uid: selected.uid || selected.workload_ref.uid } : undefined} onSelect={handleSelect} refreshToken={refreshToken} replay={replay} />
+          <WorkloadList
+            selected={selected ? { ...selected.workload_ref, uid: selected.uid || selected.workload_ref.uid } : undefined}
+            onSelect={handleSelect}
+            refreshToken={refreshToken}
+            replay={replay}
+            onOpenSettings={live ? () => setActiveSection('settings') : undefined}
+          />
           {activeSection !== 'history' && <SourceHealthPanel sourceHealth={profile?.source_health} refreshToken={refreshToken} />}
         </aside>}
 

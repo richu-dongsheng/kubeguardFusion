@@ -132,14 +132,7 @@ def main():
     root = args.directory.resolve(strict=True)
     server = root / "KubeGuardFusion.exe"
     script = root / "scripts/start-demo.ps1"
-    origin = "http://127.0.0.1:8080"
-    base_config = root / "configs/app.demo.yaml"
-    base = base_config.read_text(encoding="utf-8")
-    assert "port: 8080" in base
-    test_config = root / "configs/local-m7-1-test.yaml"
-    with test_config.open("x", encoding="utf-8") as file:
-        file.write(base.replace("port: 8080", "port: 18087"))
-    origin = origin.replace("8080", "18087")
+    origin = "http://127.0.0.1:18087"
     launcher = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
     opener = build_opener(ProxyHandler({}))
     operator = subprocess.check_output([server, "--operator-token"], cwd=root, text=True).strip()
@@ -187,7 +180,7 @@ def main():
         one = FixtureAPI(directory, "one", str(uuid.uuid4()))
         two = FixtureAPI(directory, "two", str(uuid.uuid4()))
         try:
-            subprocess.run([*launcher, "-Live", "-ConfigPath", str(test_config), "-NoBrowser"],
+            subprocess.run([*launcher, "-Live", "-NoBrowser"],
                            cwd=root, check=True, timeout=60)
             assert request("/health")["connection_management"]
             inspection = management("/inspect", {"kubeconfig": one.bundle()})

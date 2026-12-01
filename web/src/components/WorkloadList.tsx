@@ -11,6 +11,7 @@ interface Props {
   /** 触发重新加载（例如分析完成后）。 */
   refreshToken: number
   replay?: boolean
+  onOpenSettings?: () => void
 }
 /**
  * WorkloadList 展示从真实集群发现的 Deployment。
@@ -21,14 +22,15 @@ interface Props {
  * 注意：列表只负责发现与选择，不改变 WorkloadRef 的任何字段；
  * 传给后端的 cluster/namespace/kind/name 始终来自 API 原始响应。
  */
-export function WorkloadList({ selected, onSelect, refreshToken, replay = false }: Props) {
+export function WorkloadList({ selected, onSelect, refreshToken, replay = false, onOpenSettings }: Props) {
   const [data, setData] = useState<ListWorkloadsResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [page, setPage] = useState(1)
-  // 记录已完成加载的 token：loading 由“已加载 token 是否等于当前 token”派生，
-  // 这样就不用在 effect 同步体里 setState（react-hooks/set-state-in-effect）。
-  const [loadedToken, setLoadedToken] = useState<number | null>(null)
+  const [retry, setRetry] = useState(0)
+  // Associate loading with the current refresh or local retry.
+  const requestKey = `${refreshToken}:${retry}`
+  const [loadedToken, setLoadedToken] = useState<string>()
 
   useEffect(() => {
     let cancelled = false
@@ -38,7 +40,7 @@ export function WorkloadList({ selected, onSelect, refreshToken, replay = false 
         if (!cancelled) {
           setData(response)
           setError(null)
-          setLoadedToken(refreshToken)
+          setLoadedToken(requestKey)
         }
       })
       .catch((err: unknown) => {
@@ -46,16 +48,16 @@ export function WorkloadList({ selected, onSelect, refreshToken, replay = false 
           // 读不到集群时必须报错，不能显示空列表让人误以为“没有 Workload”。
           setError(err instanceof Error ? err.message : '无法获取 Workload 列表')
           setData(null)
-          setLoadedToken(refreshToken)
+          setLoadedToken(requestKey)
         }
       })
 
     return () => {
       cancelled = true
     }
-  }, [refreshToken])
+  }, [requestKey])
 
-  const loading = loadedToken !== refreshToken
+  const loading = loadedToken !== requestKey
 
   return (
     <section className="panel workload-panel">
@@ -64,9 +66,15 @@ export function WorkloadList({ selected, onSelect, refreshToken, replay = false 
       </div>
 
       {loading && !data && <p className="muted">{replay ? '正在读取历史归档…' : '正在读取集群…'}</p>}
-      {error && <p className="error-text">{error}</p>}
+      {!loading && error && <div>
+        <p className="error-text" role="alert">{error === 'kubernetes read plane is unavailable' ? 'Kubernetes 读取平面不可用，暂时无法读取工作负载。' : error}</p>
+        <div className="row row-wrap">
+          <button type="button" className="secondary" onClick={() => setRetry((value) => value + 1)}>重试读取</button>
+          {onOpenSettings && <button type="button" className="secondary" onClick={onOpenSettings}>打开集群连接设置</button>}
+        </div>
+      </div>}
 
-      {data && <WorkloadListBody
+      <WorkloadListBody
         data={data}
         selected={selected}
         onSelect={onSelect}
@@ -75,7 +83,7 @@ export function WorkloadList({ selected, onSelect, refreshToken, replay = false 
         replay={replay}
         onSearchChange={(value) => { setSearch(value); setPage(1) }}
         onPageChange={setPage}
-      />}
+      />
     </section>
   )
 }
@@ -96,7 +104,7 @@ export function WorkloadListBody({
   onSearchChange = () => {},
   onPageChange = () => {},
 }: {
-  data: ListWorkloadsResponse
+  data: ListWorkloadsResponse | null
   selected?: WorkloadRef
   onSelect: (workload: WorkloadSummary) => void
   search?: string
@@ -105,13 +113,26 @@ export function WorkloadListBody({
   onSearchChange?: (value: string) => void
   onPageChange?: (page: number) => void
 }) {
-  const filteredItems = filterWorkloads(data.items, search)
+  const filteredItems = filterWorkloads(data?.items ?? [], search)
   const pageCount = Math.max(1, Math.ceil(filteredItems.length / WORKLOAD_PAGE_SIZE))
   const currentPage = Math.min(Math.max(page, 1), pageCount)
   const visibleItems = filteredItems.slice((currentPage - 1) * WORKLOAD_PAGE_SIZE, currentPage * WORKLOAD_PAGE_SIZE)
 
+  const searchField = (
+    <label className="workload-search">
+      <span className="muted small">搜索 Namespace 或 Deployment</span>
+      <input
+        type="search"
+        aria-label="搜索 Namespace 或 Deployment"
+        value={search}
+        onChange={(event) => onSearchChange(event.target.value)}
+        placeholder="输入名称或 Namespace"
+      />
+    </label>
+  )
+  if (!data) return searchField
   if (data.items.length === 0) {
-    return <p className="muted">{replay ? '归档中没有 Deployment 记录。' : '集群中未发现 Deployment。'}</p>
+    return <>{searchField}<p className="muted">{replay ? '归档中没有 Deployment 记录。' : '集群中未发现 Deployment。'}</p></>
   }
 
   return (
@@ -124,17 +145,7 @@ export function WorkloadListBody({
           </span>
         ))}
       </p>
-
-      <label className="workload-search">
-        <span className="muted small">搜索 Namespace 或 Deployment</span>
-        <input
-          type="search"
-          aria-label="搜索 Namespace 或 Deployment"
-          value={search}
-          onChange={(event) => onSearchChange(event.target.value)}
-          placeholder="输入名称或 Namespace"
-        />
-      </label>
+      {searchField}
       <div className="row row-between row-wrap workload-results-meta">
         <span className="muted small">{search.trim() ? `筛选结果 ${filteredItems.length} / ${data.items.length} 个` : `共 ${data.items.length} 个`}</span>
         <span className="muted small">第 {currentPage} / {pageCount} 页</span>

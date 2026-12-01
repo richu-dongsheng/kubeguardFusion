@@ -684,6 +684,18 @@ function renderWorkloads(items, selectedRef) {
   }))
 }
 
+test('workload search remains visible while the list is unavailable or empty', () => {
+  const unavailable = renderToStaticMarkup(createElement(WorkloadListBody, {
+    data: null,
+    onSelect: () => {},
+  }))
+  assert.match(unavailable, /type="search"/)
+  assert.doesNotMatch(unavailable, /集群中未发现 Deployment/)
+  const empty = renderWorkloads([])
+  assert.match(empty, /type="search"/)
+  assert.match(empty, /集群中未发现 Deployment/)
+})
+
 test('workload list is a compact card list, not a horizontally scrolling table', () => {
   const html = renderWorkloads([workloadSummary()])
   assert.doesNotMatch(html, /<table/)
