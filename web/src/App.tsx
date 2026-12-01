@@ -37,7 +37,8 @@ function App() {
   const [chosenSection, setActiveSection] = useState<MainSection>()
   const [health, setHealth] = useState<HealthResponse>()
   const mode = health && (health.mode ?? 'LIVE')
-  const connectionManagement = health?.connection_management === true
+  const connectionManagement = health?.connection_management === true &&
+    (!health.live_address || health.live_address === window.location.origin)
   const replay = mode === 'REPLAY'
   const live = mode === 'LIVE'
   const activeSection = chosenSection ?? (replay ? 'cases' : 'workloads')
@@ -190,6 +191,10 @@ function App() {
           {health && <div className="muted small" title={health.revision}>版本 {health.version || '旧版'} · Build ID {health.revision?.slice(0, 12) || '未报告'}</div>}
         </div>
       </header>
+      {live && !connectionManagement && window.location.port === '5173' &&
+        <p className="panel">当前是开发工作台。双击新版运行包内的「启动 Live.cmd」管理集群，或
+          <a href="http://127.0.0.1:18087/" rel="noreferrer">切换到已启动的 Live 工作台</a>。
+        </p>}
 
       <nav className="primary-navigation" aria-label="主导航">
         {navigation.filter((item) => item.id === 'cases' ? replay : live || (item.id !== 'ai' && item.id !== 'settings')).map((item) => <button

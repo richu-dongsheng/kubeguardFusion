@@ -117,7 +117,10 @@ function Stop-PreviousLive([string]$install, [int]$listenerPID = 0) {
     $address = Read-Address $previousState $metadata.id
     if ($listenerPID -and $address -ne 'http://127.0.0.1:18087') { return $false }
     $health = Read-Ready $address $previousBuild 'LIVE'
-    if (!$health) { return $false }
+    if (!$health) {
+        if ($metadata.mode -eq 'LIVE') { throw 'Another verified Live instance is starting or switching. Wait for it to become ready and retry.' }
+        return $false
+    }
     if ([version]($previousBuild.version.Substring(1)) -gt [version]($build.version.Substring(1))) {
         throw "A newer Fusion build is already running at $address. Use its Live launcher."
     }
