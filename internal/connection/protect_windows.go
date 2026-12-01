@@ -4,7 +4,9 @@ package connection
 
 import (
 	"bytes"
+	"errors"
 	"os"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -38,7 +40,18 @@ func replaceFile(from, to string) error {
 	if err != nil {
 		return err
 	}
-	return windows.MoveFileEx(src, dst, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+	canRetryUntil := time.Now().Add(500 * time.Millisecond)
+	for {
+		err := windows.MoveFileEx(src, dst, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+		// Windows readers and antivirus scanners can temporarily hold the
+		// destination without FILE_SHARE_DELETE. Keep the old file intact
+		// until the atomically replaced file can be published.
+		if (!errors.Is(err, windows.ERROR_SHARING_VIOLATION) &&
+			!errors.Is(err, windows.ERROR_ACCESS_DENIED)) || !time.Now().Before(canRetryUntil) {
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 func privateDirectory(path string) error {
