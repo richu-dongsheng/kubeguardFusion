@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -110,6 +111,20 @@ func Open(opts Options) (*Reader, error) {
 		cluster:       name,
 		timeout:       resolveTimeout(opts.Timeout),
 	}, nil
+}
+
+// OpenManaged constructs the same adapter from a validated, in-memory
+// credential. Both typed and dynamic clients share its restricted transport.
+func OpenManaged(cfg *rest.Config, client *http.Client, identity string) (*Reader, error) {
+	clientset, err := kubernetes.NewForConfigAndClient(cfg, client)
+	if err != nil {
+		return nil, errors.New("kubernetes: managed client initialization failed")
+	}
+	dynamicClient, err := dynamic.NewForConfigAndClient(cfg, client)
+	if err != nil {
+		return nil, errors.New("kubernetes: managed dynamic client initialization failed")
+	}
+	return &Reader{clientset: clientset, dynamicClient: dynamicClient, cluster: identity, timeout: resolveTimeout(cfg.Timeout)}, nil
 }
 
 // NewReaderWithClientset builds a reader around a caller-supplied clientset.

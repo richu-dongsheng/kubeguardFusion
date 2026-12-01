@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('Start','Stop')][string]$Action = 'Start',
+    [ValidateSet('Start','Stop','CopyOperatorToken')][string]$Action = 'Start',
     [string]$ConfigPath,
+    [switch]$Live,
     [switch]$NoBrowser
 )
 $ErrorActionPreference = 'Stop'
@@ -28,7 +29,7 @@ function Read-ManagedProcess($record) {
 
 function Request-Stop([Diagnostics.Process]$process, [string]$launchID) {
     [IO.File]::WriteAllText((Join-Path $state "$launchID.stop"), '')
-    if (-not $process.WaitForExit(15000)) { throw 'Fusion did not exit within 15 seconds. Review its startup log.' }
+    if (-not $process.WaitForExit(28000)) { throw 'Fusion did not exit within 28 seconds. Review its startup log.' }
 }
 
 function Read-LocalHttp([string]$uri) {
@@ -45,6 +46,16 @@ function Read-LocalHttp([string]$uri) {
 }
 
 try {
+    if ($Action -eq 'CopyOperatorToken') {
+        Push-Location $root
+        try {
+            $token = & $exe --operator-token
+            if ($LASTEXITCODE -or $token -cnotmatch '^[a-f0-9]{64}$') { throw 'Connection operator credential is unavailable.' }
+            Set-Clipboard -Value $token
+            Write-Host 'Connection operator credential copied to the clipboard.'
+        } finally { Pop-Location }
+        exit 0
+    }
     [void][IO.Directory]::CreateDirectory($state)
     try { $lock = [IO.File]::Open((Join-Path $state 'lifecycle.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
     catch { throw 'Another Fusion start or stop operation is in progress.' }
@@ -71,7 +82,9 @@ try {
     foreach ($file in @($exe, (Join-Path $root 'web/dist/index.html'))) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Required delivery file missing: $([IO.Path]::GetFileName($file))." }
     }
-    if (-not $ConfigPath) {
+    if ($Live -and -not $ConfigPath) {
+        $ConfigPath = Join-Path $root 'configs/app.demo.yaml'
+    } elseif (-not $ConfigPath) {
         $ConfigPath = Join-Path $root 'configs/app.replay.yaml'
         if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) { $ConfigPath = Join-Path $root 'configs/app.demo.yaml' }
     } elseif (-not [IO.Path]::IsPathRooted($ConfigPath)) {
@@ -87,7 +100,9 @@ try {
     foreach ($name in $envValues.Keys) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
     try {
         foreach ($name in $envValues.Keys) { [Environment]::SetEnvironmentVariable($name, $envValues[$name], 'Process') }
-        $started = Start-Process -FilePath $exe -WorkingDirectory $root -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $parameters = @{ FilePath=$exe; WorkingDirectory=$root; WindowStyle='Hidden'; PassThru=$true; RedirectStandardOutput=$stdout; RedirectStandardError=$stderr }
+        if ($Live) { $parameters.ArgumentList = '--supervise' }
+        $started = Start-Process @parameters
     } finally {
         foreach ($name in $envValues.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process') }
     }

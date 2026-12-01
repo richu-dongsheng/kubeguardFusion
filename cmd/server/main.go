@@ -33,7 +33,9 @@ import (
 	httpapi "github.com/richu-dongsheng/kubeguard-fusion/internal/api/http"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/bootstrap"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/config"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/connection"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/domain"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/foundation/cluster"
 	"github.com/richu-dongsheng/kubeguard-fusion/internal/platform/cachelock"
 )
 
@@ -90,10 +92,12 @@ type healthResponse struct {
 	// 它存在的唯一目的是让调用方看清：configured=true 且
 	// read_plane != AVAILABLE 意味着凭据/RBAC/网络出了问题，
 	// 而不是没有配置集群。
-	ReadPlaneConfigured bool                                      `json:"read_plane_configured"`
-	Agent               string                                    `json:"agent"`
-	AgentDiagnostic     string                                    `json:"agent_diagnostic"`
-	TrivyDatabase       *trivyadapter.DatabaseMaintenanceSnapshot `json:"trivy_db_maintenance,omitempty"`
+	ReadPlaneConfigured  bool                                      `json:"read_plane_configured"`
+	Agent                string                                    `json:"agent"`
+	AgentDiagnostic      string                                    `json:"agent_diagnostic"`
+	TrivyDatabase        *trivyadapter.DatabaseMaintenanceSnapshot `json:"trivy_db_maintenance,omitempty"`
+	Connection           *connection.Selection                     `json:"connection,omitempty"`
+	ConnectionManagement bool                                      `json:"connection_management,omitempty"`
 }
 
 func main() {
@@ -102,6 +106,13 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if len(os.Args) == 2 && (os.Args[1] == "--supervise" || os.Args[1] == "--operator-token") {
+		if err := superviseCommand(ctx, os.Args[1]); err != nil {
+			logger.Error("connection supervisor failed", "code", err.Error())
+			os.Exit(1)
+		}
+		return
+	}
 
 	cfg, err := loadConfig()
 	if err != nil {
@@ -146,7 +157,17 @@ func main() {
 		defer release()
 		cfg.Q1.TrivyCacheDir = dir
 	}
-	app, err := bootstrap.New(ctx, bootstrap.Options{Config: cfg, Logger: logger})
+	manager, managedReader, managedClient, err := managedConnection(ctx, &cfg)
+	if err != nil {
+		logger.Error("managed connection startup failed", "code", err.Error())
+		os.Exit(1)
+	}
+	var reader cluster.Reader
+	if managedReader != nil {
+		reader = managedReader
+		defer managedClient.CloseIdleConnections()
+	}
+	app, err := bootstrap.New(ctx, bootstrap.Options{Config: cfg, Logger: logger, ClusterReader: reader})
 	if err != nil {
 		logger.Error("failed to initialize application", "error", err)
 		os.Exit(1)
@@ -191,9 +212,14 @@ func main() {
 	stopProbe := app.StartHealthProbe(ctx)
 	defer stopProbe()
 
+	handler := newRouterWithConnection(app, manager)
+	if manager != nil {
+		manager.app = app
+		handler = manager.guard(handler)
+	}
 	server := &http.Server{
 		Addr:              cfg.Server.Addr(),
-		Handler:           withStaticUI(newRouter(app), filepath.Join("web", "dist")),
+		Handler:           withStaticUI(handler, filepath.Join("web", "dist")),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	serverErrors := make(chan error, 1)
@@ -230,6 +256,10 @@ func main() {
 //
 // M1 HTTP 业务端点全部通过 internal/api/http 提供，避免传输层逻辑散落在 main。
 func newRouter(app *bootstrap.App) http.Handler {
+	return newRouterWithConnection(app, nil)
+}
+
+func newRouterWithConnection(app *bootstrap.App, manager *connectionManager) http.Handler {
 	mux := http.NewServeMux()
 	mode := "LIVE"
 	if app != nil && app.Replay != nil {
@@ -248,7 +278,7 @@ func newRouter(app *bootstrap.App) http.Handler {
 		// 否则集群不可达时 /health 会挂住，健康检查本身反而成为故障点。
 		k8s := app.KubernetesHealth()
 
-		if err := json.NewEncoder(w).Encode(healthResponse{
+		response := healthResponse{
 			Status:              "ok",
 			Service:             "kubeguard-fusion",
 			Version:             releaseVersion,
@@ -262,7 +292,12 @@ func newRouter(app *bootstrap.App) http.Handler {
 			AgentDiagnostic:     agentDiagnostic(app),
 			TrivyDatabase:       app.TrivyDatabaseMaintenanceStatus(),
 			// 注意：响应体绝不包含底层 error、kubeconfig 路径或凭据信息。
-		}); err != nil {
+		}
+		if manager != nil && mode == "LIVE" {
+			response.ConnectionManagement = true
+			response.Connection = &manager.selected
+		}
+		if err := json.NewEncoder(w).Encode(response); err != nil {
 			log.Printf("encode health response: %v", err)
 		}
 	})
@@ -300,6 +335,9 @@ func newRouter(app *bootstrap.App) http.Handler {
 		mux.Handle("/api/v1/", replayReadOnly(replay))
 	} else {
 		mux.Handle("/api/v1/", api.Routes())
+		if manager != nil {
+			manager.mount(mux)
+		}
 	}
 
 	return mux
