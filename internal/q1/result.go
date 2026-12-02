@@ -295,7 +295,11 @@ func safeDiagnostic(value string) string {
 	}
 }
 func safeSignature(s SignatureResult) SignatureResult {
-	return SignatureResult{Status: s.Status, ReasonCode: safeDiagnostic(s.ReasonCode), PolicyType: s.PolicyType, Identity: bounded(s.Identity, 256), Issuer: bounded(s.Issuer, 256)}
+	reason := s.ReasonCode
+	if s.Status != SignatureVerified || reason != "" {
+		reason = safeDiagnostic(reason)
+	}
+	return SignatureResult{Status: s.Status, ReasonCode: reason, PolicyType: s.PolicyType, Identity: bounded(s.Identity, 256), Issuer: bounded(s.Issuer, 256)}
 }
 func identitySourceFor(a ImageAssessment) string {
 	if len(a.Occurrences) == 0 {

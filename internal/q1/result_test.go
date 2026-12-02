@@ -1,6 +1,7 @@
 package q1
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -106,6 +107,36 @@ func TestResultMapperRejectsWorkloadAndBasisMismatch(t *testing.T) {
 	wrong.Basis.WorkloadResourceVersion = "18"
 	if _, err := mapper.Map(run, wrong); !errors.Is(err, ErrInvalidOutcome) {
 		t.Fatalf("Map() basis mismatch error = %v", err)
+	}
+}
+
+func TestVerifiedSignatureKeepsEmptyReasonInBothProjections(t *testing.T) {
+	run, outcome := mapperInputs()
+	mapper, err := NewResultMapper(&testIDs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapped, err := mapper.Map(run, outcome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary := safeImageSummaries(outcome.Images)[0]
+	if summary.SignatureStatus != SignatureVerified || summary.SignatureReason != "" {
+		t.Fatalf("unexpected signature summary: %+v", summary)
+	}
+	var artifact struct {
+		Images []struct{ Signature SignatureResult }
+	}
+	if err := json.Unmarshal(mapped.Artifact, &artifact); err != nil {
+		t.Fatal(err)
+	}
+	if len(artifact.Images) != 1 || artifact.Images[0].Signature.Status != SignatureVerified ||
+		artifact.Images[0].Signature.ReasonCode != "" {
+		t.Fatalf("unexpected signature artifact: %+v", artifact.Images)
+	}
+	failed := safeSignature(SignatureResult{Status: SignatureVerifyFailed, ReasonCode: "untrusted-provider-detail"})
+	if failed.ReasonCode != "Q1_ANALYSIS_INCOMPLETE" {
+		t.Fatal("signature failure reason lost its safe fallback")
 	}
 }
 
