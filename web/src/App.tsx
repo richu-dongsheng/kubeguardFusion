@@ -29,7 +29,9 @@ function App() {
   const [selected, setSelected] = useState<WorkloadSummary | undefined>()
   const [run, setRun] = useState<AnalysisRunResponse | undefined>()
   const [profile, setProfile] = useState<ProfileSkeleton | undefined>()
-  const [analyzing, setAnalyzing] = useState(false)
+  const [activeAnalysisKey, setActiveAnalysisKey] = useState<string>()
+  const analyzing = activeAnalysisKey !== undefined && activeAnalysisKey === (selected && workloadKey(selected))
+  const otherAnalysisRunning = activeAnalysisKey !== undefined && !analyzing
   const [error, setError] = useState<string | undefined>()
   const [profileLoadState, setProfileLoadState] = useState<ProfileLoadState>('idle')
   const [profileLoadError, setProfileLoadError] = useState<string | undefined>()
@@ -112,7 +114,6 @@ function App() {
     setAgentSnapshot(undefined)
     setProfile(undefined)
     setError(undefined)
-    setAnalyzing(false)
     void loadProfile(workload)
   }
 
@@ -128,7 +129,7 @@ function App() {
     const analyzedKey = workloadKey(analyzedWorkload)
     const requestID = ++analysisRequest.current
     profileRequest.current += 1
-    setAnalyzing(true)
+    setActiveAnalysisKey(analyzedKey)
     setError(undefined)
     setRun(undefined)
     setAgentSnapshot(undefined)
@@ -168,7 +169,7 @@ function App() {
       }
     } finally {
       analysisStarting.current = false
-      if (isCurrentWorkloadResponse(requestID, analysisRequest.current, analyzedKey, selectedKey.current)) setAnalyzing(false)
+      setActiveAnalysisKey(undefined)
     }
   }
 
@@ -234,6 +235,7 @@ function App() {
             profileLoadState={profileLoadState}
             profileLoadError={profileLoadError}
             analyzing={analyzing}
+            otherAnalysisRunning={otherAnalysisRunning}
             error={error}
             onAnalyze={live ? handleAnalyze : undefined}
             historical={replay && profile ? { startedAt: profile.started_at, analysisRunID: profile.analysis_run_id } : undefined}
@@ -253,6 +255,7 @@ function App() {
             loadState={profileLoadState}
             profileLoadError={profileLoadError}
             analyzing={analyzing}
+            otherAnalysisRunning={otherAnalysisRunning}
             error={error}
             onAnalyze={live ? handleAnalyze : undefined}
             onRefresh={handleRefresh}
@@ -306,6 +309,7 @@ export function HistoryPanel({
   loadState,
   profileLoadError,
   analyzing = false,
+  otherAnalysisRunning = false,
   error,
   onAnalyze,
   onRefresh = () => {},
@@ -318,6 +322,7 @@ export function HistoryPanel({
   loadState: ProfileLoadState
   profileLoadError?: string
   analyzing?: boolean
+  otherAnalysisRunning?: boolean
   error?: string
   onAnalyze?: () => void
   onRefresh?: () => void
@@ -522,6 +527,7 @@ export function HistoryPanel({
         profileLoadState={loadState}
         profileLoadError={profileLoadError}
         analyzing={analyzing}
+        otherAnalysisRunning={otherAnalysisRunning}
         error={error}
         onAnalyze={onAnalyze}
         onRefresh={onRefresh}

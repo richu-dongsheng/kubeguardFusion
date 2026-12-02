@@ -105,6 +105,12 @@ function renderPanel(overrides = {}) {
   }))
 }
 
+test('a run on another workload disables the analysis action without marking this profile as running', () => {
+  const html = renderPanel({ otherAnalysisRunning: true })
+  assert.match(html, /<button[^>]*disabled=""[^>]*>等待其他工作负载分析结束…<\/button>/)
+  assert.doesNotMatch(html, /Q1–Q5 分析中/)
+})
+
 test('no historical Profile renders empty and unknown states with permanent Q1-Q5 navigation', () => {
   const html = renderPanel({ profile: undefined, profileLoadState: 'not-found' })
   assert.match(html, /尚无可显示的历史 AnalysisRun Profile/)
