@@ -54,10 +54,15 @@ func TestQ1ProfileReaderProjectsFindingsAndDoesNotExposeEvidencePath(t *testing.
 		Attributes: map[string]any{
 			"analysis_basis":  map[string]any{"workload_uid": "uid-1", "workload_generation": int64(3), "workload_resource_version": "17"},
 			"scanner_version": "0.75.0", "database_version": "2", "scan_status": "PARTIAL", "coverage_complete": false,
-			"image_count": 1, "vulnerability_count": 1, "unknown_severity_count": 1,
-			"image_summaries": []any{map[string]any{"reference": "ghcr.io/example/api@sha256:1111", "digest": "sha256:1111",
-				"identity_source": "RUNTIME_IMAGE_ID", "runtime_confirmed": true, "scan_status": "COMPLETED",
-				"signature_status": "NOT_CONFIGURED", "signature_reason": "COSIGN_TRUST_NOT_CONFIGURED"}},
+			"image_count": 2, "vulnerability_count": 1, "unknown_severity_count": 1,
+			"image_summaries": []any{
+				map[string]any{"reference": "ghcr.io/example/api@sha256:1111", "digest": "sha256:1111",
+					"identity_source": "RUNTIME_IMAGE_ID", "runtime_confirmed": true, "scan_status": "COMPLETED",
+					"signature_status": "NOT_CONFIGURED", "signature_reason": "COSIGN_TRUST_NOT_CONFIGURED"},
+				map[string]any{"reference": "ghcr.io/example/worker@sha256:2222", "digest": "sha256:2222",
+					"identity_source": "RUNTIME_IMAGE_ID", "runtime_confirmed": true, "scan_status": "COMPLETED",
+					"signature_status": "VERIFIED"},
+			},
 			"diagnostics": []any{map[string]any{"code": "UNKNOWN_SEVERITY", "count": int64(1)}},
 		},
 	}
@@ -78,6 +83,10 @@ func TestQ1ProfileReaderProjectsFindingsAndDoesNotExposeEvidencePath(t *testing.
 		projection.Findings[0].Severity != domain.RiskLevelHigh || projection.UnknownSeverityCount != 1 || len(projection.Diagnostics) != 1 ||
 		projection.Diagnostics[0].Code != "UNKNOWN_SEVERITY" || !strings.Contains(projection.Diagnostics[0].Message, "未评级") {
 		t.Fatalf("unexpected Q1 Profile projection: %+v", projection)
+	}
+	if len(projection.Images) != 2 || projection.Images[0].SignatureReason != "COSIGN_TRUST_NOT_CONFIGURED" ||
+		projection.Images[1].SignatureStatus != "VERIFIED" || projection.Images[1].SignatureReason != "" {
+		t.Fatalf("unexpected image signature summaries: %+v", projection.Images)
 	}
 	data, err := json.Marshal(projection)
 	if err != nil {

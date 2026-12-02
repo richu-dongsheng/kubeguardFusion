@@ -66,9 +66,14 @@ func (r q1ProfileReaderAdapter) ReadQ1Profile(ctx context.Context, profile analy
 			continue
 		}
 		imageDigests[digest] = true
+		signatureStatus := safeQ1SignatureStatus(stringAttribute(fields, "signature_status"))
+		signatureReason := stringAttribute(fields, "signature_reason")
+		if signatureStatus != "VERIFIED" || signatureReason != "" {
+			signatureReason = safeQ1Diagnostic(signatureReason)
+		}
 		projection.Images = append(projection.Images, analysis.Q1ImageProfile{Reference: reference, Digest: digest, IdentitySource: stringAttribute(fields, "identity_source"),
 			RuntimeConfirmed: boolAttribute(fields, "runtime_confirmed"), ScanStatus: safeQ1ImageScanStatus(stringAttribute(fields, "scan_status")),
-			SignatureStatus: safeQ1SignatureStatus(stringAttribute(fields, "signature_status")), SignatureReason: safeQ1Diagnostic(stringAttribute(fields, "signature_reason")),
+			SignatureStatus: signatureStatus, SignatureReason: signatureReason,
 			SignatureIdentity: stringAttribute(fields, "signature_identity"), SignatureIssuer: stringAttribute(fields, "signature_issuer")})
 	}
 	for _, raw := range anySlice(attrs["diagnostics"]) {
