@@ -99,6 +99,7 @@ type healthResponse struct {
 	Connection           *connection.Selection                     `json:"connection,omitempty"`
 	ConnectionManagement bool                                      `json:"connection_management,omitempty"`
 	LiveAddress          string                                    `json:"live_address,omitempty"`
+	ArchiveAvailable     bool                                      `json:"archive_available,omitempty"`
 }
 
 func main() {
@@ -217,7 +218,11 @@ func main() {
 	stopProbe := app.StartHealthProbe(ctx)
 	defer stopProbe()
 
-	handler := newRouterWithConnection(app, manager)
+	archive := openAttachedArchive(ctx, cfg, logger)
+	if archive != nil {
+		defer archive.Close()
+	}
+	handler := newRouterWithArchive(app, manager, archive)
 	if manager != nil {
 		manager.app = app
 		handler = manager.guard(handler)
@@ -268,10 +273,17 @@ func newRouter(app *bootstrap.App) http.Handler {
 }
 
 func newRouterWithConnection(app *bootstrap.App, manager *connectionManager) http.Handler {
+	return newRouterWithArchive(app, manager, nil)
+}
+
+func newRouterWithArchive(app *bootstrap.App, manager *connectionManager, archive *bootstrap.App) http.Handler {
 	mux := http.NewServeMux()
 	mode := "LIVE"
 	if app != nil && app.Replay != nil {
 		mode = "REPLAY"
+	}
+	if archive != nil {
+		mux.Handle("/archive/api/v1/", http.StripPrefix("/archive", newRouter(archive)))
 	}
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -298,6 +310,7 @@ func newRouterWithConnection(app *bootstrap.App, manager *connectionManager) htt
 			ReadPlaneConfigured: k8s.Configured,
 			Agent:               agentState(app),
 			AgentDiagnostic:     agentDiagnostic(app),
+			ArchiveAvailable:    archive != nil,
 			TrivyDatabase:       app.TrivyDatabaseMaintenanceStatus(),
 			// 注意：响应体绝不包含底层 error、kubeconfig 路径或凭据信息。
 		}

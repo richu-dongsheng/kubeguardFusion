@@ -38,11 +38,14 @@ function App() {
   const [refreshToken, setRefreshToken] = useState(0)
   const [chosenSection, setActiveSection] = useState<MainSection>()
   const [health, setHealth] = useState<HealthResponse>()
+  const [useArchive, setUseArchive] = useState(false)
   const mode = health && (health.mode ?? 'LIVE')
   const connectionManagement = health?.connection_management === true &&
     (!health.live_address || health.live_address === window.location.origin)
   const replay = mode === 'REPLAY'
   const live = mode === 'LIVE'
+  const archive = live && health?.archive_available === true && useArchive
+  const readOnly = replay || archive
   const activeSection = chosenSection ?? (replay ? 'cases' : 'workloads')
   const [agentSnapshot, setAgentSnapshot] = useState<{ id?: string; status: string }>()
   // The user-supplied Provider key lives only in React memory and is cleared
@@ -68,6 +71,9 @@ function App() {
           window.location.reload()
           return
         }
+        if (lastConnection.current === undefined && health.archive_available) {
+          setUseArchive(health.read_plane !== 'AVAILABLE')
+        }
         if (!localSwitch.current) lastConnection.current = version
         setHealth(health)
         if (!health.connection_management) return
@@ -86,7 +92,7 @@ function App() {
     setProfileLoadState('loading')
     setProfileLoadError(undefined)
     try {
-      const loaded = await fetchProfile({ ...workload.workload_ref, uid: workload.uid || workload.workload_ref.uid })
+      const loaded = await fetchProfile({ ...workload.workload_ref, uid: workload.uid || workload.workload_ref.uid }, undefined, archive)
       if (!isCurrentWorkloadResponse(requestID, profileRequest.current, requestKey, selectedKey.current)) return
       // A latest-Profile refresh may return a newer Run created elsewhere.
       // Its status and ID must replace any completed local analysis state.
@@ -122,8 +128,24 @@ function App() {
     if (selected) void loadProfile(selected)
   }
 
+  const selectSource = (nextArchive: boolean) => {
+    if (nextArchive === useArchive) return
+    profileRequest.current += 1
+    analysisRequest.current += 1
+    selectedKey.current = undefined
+    setSelected(undefined)
+    setRun(undefined)
+    setProfile(undefined)
+    setProfileLoadState('idle')
+    setProfileLoadError(undefined)
+    setAgentSnapshot(undefined)
+    setError(undefined)
+    setUseArchive(nextArchive)
+    setActiveSection('workloads')
+  }
+
   const handleAnalyze = async () => {
-    if (!live || !selected || analysisStarting.current) return
+    if (!live || archive || !selected || analysisStarting.current) return
     analysisStarting.current = true
     const analyzedWorkload = selected
     const analyzedKey = workloadKey(analyzedWorkload)
@@ -188,7 +210,7 @@ function App() {
           <div><h1>KubeGuard Fusion</h1><p className="muted">Kubernetes 全生命周期安全控制台</p></div>
         </div>
         <div>
-          <div className="system-status"><span className="status-dot" />{replay ? 'Replay Mode · 历史回放 · 非实时集群状态' : live ? 'Live Mode · 只读安全分析' : '正在识别运行模式'}</div>
+          <div className="system-status"><span className="status-dot" />{replay ? 'Replay Mode · 历史回放 · 非实时集群状态' : archive ? '历史归档 · 只读快照' : live ? 'Live Mode · 只读安全分析' : '正在识别运行模式'}</div>
           {health && <div className="muted small" title={health.revision}>版本 {health.version || '旧版'} · Build ID {health.revision?.slice(0, 12) || '未报告'}</div>}
         </div>
       </header>
@@ -212,21 +234,29 @@ function App() {
         >{item.label}{item.id === 'ai' && <span className="nav-status">AI</span>}</button>)}
       </nav>
 
+      {live && health?.archive_available && <div className="row row-wrap" role="group" aria-label="工作台数据来源">
+        <button type="button" className="secondary" aria-pressed={archive} onClick={() => selectSource(true)}>历史归档</button>
+        <button type="button" className="secondary" aria-pressed={!archive} onClick={() => selectSource(false)}>实时集群</button>
+        {archive && <button type="button" className="secondary" onClick={() => setActiveSection('cases')}>查看实验案例与审计</button>}
+      </div>}
+
       <div className={activeSection === 'cases' ? 'replay-layout' : 'console-layout'}>
         {activeSection !== 'cases' && <aside className="console-sidebar">
           <WorkloadList
+            key={archive ? 'archive' : 'primary'}
             selected={selected ? { ...selected.workload_ref, uid: selected.uid || selected.workload_ref.uid } : undefined}
             onSelect={handleSelect}
             refreshToken={refreshToken}
-            replay={replay}
-            unconfigured={live && connectionManagement && health?.read_plane_configured === false}
+            replay={readOnly}
+            archive={archive}
+            unconfigured={live && !archive && connectionManagement && health?.read_plane_configured === false}
             onOpenSettings={live ? () => setActiveSection('settings') : undefined}
           />
-          {activeSection !== 'history' && <SourceHealthPanel sourceHealth={profile?.source_health} refreshToken={refreshToken} />}
+          {activeSection !== 'history' && <SourceHealthPanel sourceHealth={profile?.source_health} refreshToken={refreshToken} archive={archive} />}
         </aside>}
 
         <section className="console-main" aria-live="polite">
-          {activeSection === 'cases' && <ReplayCases />}
+          {activeSection === 'cases' && <ReplayCases archive={archive} />}
           {activeSection === 'workloads' && (selected ? <ProfilePanel
             key={workloadKey(selected)}
             workload={selected}
@@ -237,8 +267,8 @@ function App() {
             analyzing={analyzing}
             otherAnalysisRunning={otherAnalysisRunning}
             error={error}
-            onAnalyze={live ? handleAnalyze : undefined}
-            historical={replay && profile ? { startedAt: profile.started_at, analysisRunID: profile.analysis_run_id } : undefined}
+            onAnalyze={live && !archive ? handleAnalyze : undefined}
+            historical={readOnly && profile ? { startedAt: profile.started_at, analysisRunID: profile.analysis_run_id } : undefined}
             onRefresh={handleRefresh}
           /> : <section className="welcome-panel panel">
             <p className="eyebrow">READ-ONLY KUBERNETES SECURITY</p>
@@ -248,7 +278,9 @@ function App() {
           </section>)}
 
           {activeSection === 'history' && <HistoryPanel
-            key={selected ? workloadKey(selected) : 'no-workload'}
+            key={`${archive ? 'archive' : 'primary'}:${selected ? workloadKey(selected) : 'no-workload'}`}
+            archive={archive}
+            readOnly={readOnly}
             selected={selected}
             run={run}
             profile={profile}
@@ -257,19 +289,24 @@ function App() {
             analyzing={analyzing}
             otherAnalysisRunning={otherAnalysisRunning}
             error={error}
-            onAnalyze={live ? handleAnalyze : undefined}
+            onAnalyze={live && !archive ? handleAnalyze : undefined}
             onRefresh={handleRefresh}
             onHistorySelectionChange={(item) => setAgentSnapshot(item ? {
               id: item.snapshot_available ? item.analysis_run_id : undefined,
               status: item.status,
             } : undefined)}
-            onAnalyzeSnapshot={live ? (snapshot) => {
+            onAnalyzeSnapshot={live && !archive ? (snapshot) => {
               setAgentSnapshot({ id: snapshot.analysis_run_id, status: snapshot.run_status })
               setActiveSection('ai')
             } : undefined}
           />}
 
-          {live && <section className="panel ai-workspace" hidden={activeSection !== 'ai'}>
+          {live && archive && activeSection === 'ai' && <section className="panel">
+            <h2>历史 AI 分析</h2>
+            <p>可查看归档的 Agent 回答、引用及对应的 AnalysisRun。</p>
+            <ReplayCases archive onlyAgent />
+          </section>}
+          {live && !archive && <section className="panel ai-workspace" hidden={activeSection !== 'ai'}>
             <AgentAdvisoryPanel
               key={`${selected ? workloadKey(selected) : 'no-workload'}:${agentRunID ?? 'no-run'}`}
               analysisRunId={agentRunID}
@@ -304,6 +341,8 @@ function App() {
 
 export function HistoryPanel({
   selected,
+  archive = false,
+  readOnly = false,
   run,
   profile,
   loadState,
@@ -317,6 +356,8 @@ export function HistoryPanel({
   onHistorySelectionChange,
 }: {
   selected?: WorkloadSummary
+  archive?: boolean
+  readOnly?: boolean
   run?: AnalysisRunResponse
   profile?: ProfileSkeleton
   loadState: ProfileLoadState
@@ -357,7 +398,7 @@ export function HistoryPanel({
     if (!historyRef?.uid) return
     let cancelled = false
     const timer = window.setTimeout(() => {
-      fetchAnalysisRunHistory(historyRef, { runIDPrefix: prefix, page, pageSize: 10 })
+      fetchAnalysisRunHistory(historyRef, { runIDPrefix: prefix, page, pageSize: 10 }, archive)
         .then((response) => {
           if (cancelled) return
           const lastPage = Math.max(1, Math.ceil(response.total_count / 10))
@@ -379,7 +420,7 @@ export function HistoryPanel({
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [historyRef, historyRequestKey, prefix, page])
+  }, [historyRef, historyRequestKey, prefix, page, archive])
 
   const selectHistory = async (item: AnalysisRunHistoryItem) => {
     const requestID = ++historyDetailRequest.current
@@ -394,7 +435,7 @@ export function HistoryPanel({
     }
     setHistoricalLoadState('loading')
     try {
-      const loaded = await fetchProfile(historyRef, item.analysis_run_id)
+      const loaded = await fetchProfile(historyRef, item.analysis_run_id, archive)
       const loadedUID = loaded.analysis_basis?.workload_uid || loaded.profile.workload_ref.uid
       if (loaded.analysis_run_id !== item.analysis_run_id || loaded.profile.workload_ref.cluster !== historyRef.cluster ||
         loaded.profile.workload_ref.namespace !== historyRef.namespace || loaded.profile.workload_ref.kind !== historyRef.kind ||
@@ -502,10 +543,10 @@ export function HistoryPanel({
 
     <section className="history-detail-section" aria-label="AnalysisRun 历史详情">
       <div className="row row-between row-wrap">
-        <h3>{view === 'historical' ? '所选历史快照' : '当前最新 Profile'}</h3>
+        <h3>{view === 'historical' ? '所选历史快照' : readOnly ? '归档内最新 Profile' : '当前最新 Profile'}</h3>
         {view === 'historical' && historicalLoadState === 'ready' && historicalProfile && onAnalyzeSnapshot &&
           <button type="button" onClick={() => onAnalyzeSnapshot(historicalProfile)}>用此历史快照进行 AI 分析</button>}
-        {view === 'historical' && <button type="button" className="secondary" onClick={showLatest}>返回当前最新 Profile</button>}
+        {view === 'historical' && <button type="button" className="secondary" onClick={showLatest}>{readOnly ? '返回归档内最新 Profile' : '返回当前最新 Profile'}</button>}
       </div>
       {view === 'historical' && selectedHistory ? <ProfilePanel
         key={`historical:${selectedHistory.analysis_run_id}`}
@@ -531,6 +572,7 @@ export function HistoryPanel({
         error={error}
         onAnalyze={onAnalyze}
         onRefresh={onRefresh}
+        historical={readOnly && latestProfile ? { startedAt: latestProfile.started_at, analysisRunID: latestProfile.analysis_run_id } : undefined}
       /> : <p className="muted">请选择一条历史 AnalysisRun。</p>}
     </section>
   </section>

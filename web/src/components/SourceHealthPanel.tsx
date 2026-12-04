@@ -54,6 +54,7 @@ interface Props {
   sourceHealth?: Record<string, SourceHealthState> | null
   /** 与「刷新快照」共用：变化时重新读取 /health。 */
   refreshToken?: number
+  archive?: boolean
 }
 
 /**
@@ -65,7 +66,7 @@ interface Props {
  *
  * 语义要求（03 §3）：传感器不可用 / 未知，绝不等于“运行时干净”。
  */
-export function SourceHealthPanel({ sourceHealth, refreshToken = 0 }: Props) {
+export function SourceHealthPanel({ sourceHealth, refreshToken = 0, archive = false }: Props) {
   const [health, setHealth] = useState<HealthResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -100,7 +101,8 @@ export function SourceHealthPanel({ sourceHealth, refreshToken = 0 }: Props) {
       {error && <p className="error-text">{error}</p>}
 
       <div className="health-section">
-        <h3>当前服务状态</h3>
+        <h3>{archive ? '归档服务状态' : '当前服务状态'}</h3>
+        {archive ? <p className="muted small">当前工作台读取本地历史快照。切换到「实时集群」可查看当前集群健康。</p> : <>
         <p className="muted small">{health?.mode === 'REPLAY' ? '历史回放仅使用本地存档。实时集群读取、扫描、AI 调用和响应写操作均已停用。' : '来自 /health 的后台探测缓存，表示“现在能否读取集群”。'}</p>
         {health ? (
           <div className="row row-wrap">
@@ -118,6 +120,7 @@ export function SourceHealthPanel({ sourceHealth, refreshToken = 0 }: Props) {
         ) : (
           !error && <p className="muted small">正在读取后端状态…</p>
         )}
+        </>}
       </div>
 
       <div className="health-section">

@@ -9,21 +9,21 @@ type Detail =
   | { kind: 'agent'; record: ReplayAgentRecord }
   | { kind: 'response'; record: ReplayResponseRecord }
 
-async function readEntry(entry: ReplayEntry): Promise<Detail> {
+async function readEntry(entry: ReplayEntry, archive: boolean): Promise<Detail> {
   if (entry.agent_id && entry.analysis_run_id) {
-    const record = await fetchReplayAgent(entry.agent_id, entry.analysis_run_id)
+    const record = await fetchReplayAgent(entry.agent_id, entry.analysis_run_id, archive)
     if (record.request_id !== entry.agent_id || record.analysis_run_id !== entry.analysis_run_id) {
       throw new Error('Agent 存档的请求 ID 或 Run ID 与所选案例不一致。')
     }
     return { kind: 'agent', record }
   }
   if (entry.action_id) {
-    const record = await fetchReplayResponse(entry.action_id)
+    const record = await fetchReplayResponse(entry.action_id, archive)
     if (record.action_id !== entry.action_id) throw new Error('Response 存档的 Action ID 不一致。')
     return { kind: 'response', record }
   }
   if (!entry.analysis_run_id) throw new Error('案例没有可用的 Run ID。')
-  const run = await fetchAnalysis(entry.analysis_run_id)
+  const run = await fetchAnalysis(entry.analysis_run_id, archive)
   if (run.analysis_run_id !== entry.analysis_run_id || run.profile?.analysis_run_id !== entry.analysis_run_id) {
     throw new Error('所选 AnalysisRun 的 Profile 未收录或身份不一致。')
   }
@@ -48,34 +48,34 @@ function EntryFacts({ entry }: { entry: ReplayEntry }) {
   </>
 }
 
-export function ReplayCases() {
+export function ReplayCases({ archive = false, onlyAgent = false }: { archive?: boolean; onlyAgent?: boolean }) {
   const [catalog, setCatalog] = useState<ReplayCase[]>()
   const [catalogError, setCatalogError] = useState('')
   const [selection, setSelection] = useState<{ item: ReplayCase; entry: ReplayEntry }>()
 
   useEffect(() => {
     let active = true
-    fetchReplayCatalog()
-      .then(({ cases }) => { if (active) setCatalog(cases) })
+    fetchReplayCatalog(archive)
+      .then(({ cases }) => { if (active) setCatalog(onlyAgent ? cases.filter((item) => item.id === 'agent') : cases) })
       .catch(() => { if (active) setCatalogError('实验索引不可读取。请检查是否已完整解压历史数据包。') })
     return () => { active = false }
-  }, [])
+  }, [archive, onlyAgent])
 
   if (selection) {
     const { item, entry } = selection
     return <section className="replay-cases" aria-label="实验详情">
-      <button type="button" className="secondary" onClick={() => setSelection(undefined)}>返回实验案例</button>
+      <button type="button" className="secondary" onClick={() => setSelection(undefined)}>{onlyAgent ? '返回存档列表' : '返回实验案例'}</button>
       <article className="panel replay-case-meta">
         <h2>{item.title} · {entry.label}</h2>
         <EntryFacts entry={entry} />
         <p className="muted">{item.boundary}</p>
       </article>
-      <ReplayDetail key={entry.agent_id ?? entry.action_id ?? entry.analysis_run_id} item={item} entry={entry} />
+      <ReplayDetail key={entry.agent_id ?? entry.action_id ?? entry.analysis_run_id} item={item} entry={entry} archive={archive} />
     </section>
   }
   return <section className="replay-cases" aria-labelledby="replay-cases-heading">
-    <h2 id="replay-cases-heading">实验案例</h2>
-    <p className="muted">每个案例打开其原始历史记录或独立复现记录。案例之间使用各自的采集时间与分析身份。</p>
+    <h2 id="replay-cases-heading">{onlyAgent ? '存档 Agent 记录' : '实验案例'}</h2>
+    {!onlyAgent && <p className="muted">每个案例打开其原始历史记录或独立复现记录。案例之间使用各自的采集时间与分析身份。</p>}
     {catalogError && <p role="alert" className="error-text">{catalogError}</p>}
     {!catalog && !catalogError && <p role="status">正在读取实验索引…</p>}
     <div className="replay-case-grid">
@@ -93,17 +93,17 @@ export function ReplayCases() {
   </section>
 }
 
-function ReplayDetail({ item, entry }: { item: ReplayCase; entry: ReplayEntry }) {
+function ReplayDetail({ item, entry, archive }: { item: ReplayCase; entry: ReplayEntry; archive: boolean }) {
   const [detail, setDetail] = useState<Detail>()
   const [error, setError] = useState('')
   const [showBoundRun, setShowBoundRun] = useState(false)
   useEffect(() => {
     let active = true
-    readEntry(entry)
+    readEntry(entry, archive)
       .then((value) => { if (active) setDetail(value) })
       .catch((err: unknown) => { if (active) setError(err instanceof Error ? err.message : '无法读取实验记录。') })
     return () => { active = false }
-  }, [entry])
+  }, [entry, archive])
   if (error) return <p className="error-text" role="alert">{error}</p>
   if (!detail) return <p role="status">正在根据记录 ID 加载实验详情…</p>
   if (detail.kind === 'agent') {
@@ -119,7 +119,7 @@ function ReplayDetail({ item, entry }: { item: ReplayCase; entry: ReplayEntry })
         )}</ul> : null}
       </>}
       {showBoundRun
-        ? <ReplayDetail item={item} entry={{ ...entry, agent_id: undefined }} />
+        ? <ReplayDetail item={item} entry={{ ...entry, agent_id: undefined }} archive={archive} />
         : <button type="button" onClick={() => setShowBoundRun(true)}>查看同一 Run 的 Q5 快照</button>}
     </section>
   }

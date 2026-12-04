@@ -1,11 +1,33 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/app/bootstrap"
+	"github.com/richu-dongsheng/kubeguard-fusion/internal/config"
 )
+
+func openAttachedArchive(ctx context.Context, cfg config.Config, logger *slog.Logger) *bootstrap.App {
+	if cfg.ArchiveConfigPath == "" {
+		return nil
+	}
+	replay, err := config.Load(cfg.ArchiveConfigPath)
+	if err != nil || !replay.ReplayMode() {
+		logger.Warn("attached history unavailable", "code", "ARCHIVE_CONFIG_INVALID")
+		return nil
+	}
+	app, err := bootstrap.New(ctx, bootstrap.Options{Config: replay, Logger: logger})
+	if err != nil {
+		logger.Warn("attached history unavailable", "code", "ARCHIVE_OPEN_FAILED")
+		return nil
+	}
+	return app
+}
 
 // These projections are assembled from reviewed archives for public local
 // playback. They never read Agent credentials or call the Operator Gateway.

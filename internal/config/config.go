@@ -50,17 +50,18 @@ var defaultTrivyDBRepositories = []string{
 
 // Config is the root application configuration.
 type Config struct {
-	Mode          string              `yaml:"mode"`
-	Server        ServerConfig        `yaml:"server"`
-	Storage       StorageConfig       `yaml:"storage"`
-	Cluster       ClusterConfig       `yaml:"cluster"`
-	EvidenceStore EvidenceStoreConfig `yaml:"evidence_store"`
-	Q2            Q2Config            `yaml:"q2"`
-	Q1            Q1Config            `yaml:"q1"`
-	Hubble        HubbleConfig        `yaml:"hubble"`
-	Q4            Q4Config            `yaml:"q4"`
-	Agent         AgentConfig         `yaml:"agent"`
-	Response      ResponseConfig      `yaml:"response"`
+	Mode              string              `yaml:"mode"`
+	ArchiveConfigPath string              `yaml:"archive_config_path"`
+	Server            ServerConfig        `yaml:"server"`
+	Storage           StorageConfig       `yaml:"storage"`
+	Cluster           ClusterConfig       `yaml:"cluster"`
+	EvidenceStore     EvidenceStoreConfig `yaml:"evidence_store"`
+	Q2                Q2Config            `yaml:"q2"`
+	Q1                Q1Config            `yaml:"q1"`
+	Hubble            HubbleConfig        `yaml:"hubble"`
+	Q4                Q4Config            `yaml:"q4"`
+	Agent             AgentConfig         `yaml:"agent"`
+	Response          ResponseConfig      `yaml:"response"`
 
 	// sourcePath is the file this configuration was loaded from, if any. It is
 	// unexported so it is never serialized back out.
@@ -378,6 +379,9 @@ func (c Config) Validate() error {
 	}
 	if c.ReplayMode() && !IsLoopbackListenHost(c.Server.Host) {
 		return errors.New("config: replay mode requires a loopback listener")
+	}
+	if c.ArchiveConfigPath != "" && (c.ReplayMode() || !IsLoopbackListenHost(c.Server.Host)) {
+		return errors.New("config: an attached archive requires a loopback live listener")
 	}
 	if strings.TrimSpace(c.Server.Host) == "" {
 		return errors.New("config: server.host must not be empty")
@@ -709,6 +713,7 @@ func (c *Config) resolvePaths() error {
 
 	c.Storage.SQLitePath = resolvePath(baseDir, c.Storage.SQLitePath)
 	c.Storage.EvidenceDir = resolvePath(baseDir, c.Storage.EvidenceDir)
+	c.ArchiveConfigPath = resolvePath(baseDir, c.ArchiveConfigPath)
 
 	// kubeconfig 路径与 storage 路径采用完全一致的规则：
 	// 相对路径相对于配置文件目录，绝对路径保持绝对语义。
@@ -773,6 +778,7 @@ func (c Config) Redacted() Config {
 	out := c
 	out.Storage.SQLitePath = redactIfSet(c.Storage.SQLitePath)
 	out.Storage.EvidenceDir = redactIfSet(c.Storage.EvidenceDir)
+	out.ArchiveConfigPath = redactIfSet(c.ArchiveConfigPath)
 	out.Cluster.ReadKubeconfigPath = redactIfSet(c.Cluster.ReadKubeconfigPath)
 	out.Cluster.WriteKubeconfigPath = redactIfSet(c.Cluster.WriteKubeconfigPath)
 	out.Cluster.WriteClusterServer = redactIfSet(c.Cluster.WriteClusterServer)

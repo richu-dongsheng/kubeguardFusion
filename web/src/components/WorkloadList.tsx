@@ -11,6 +11,7 @@ interface Props {
   /** 触发重新加载（例如分析完成后）。 */
   refreshToken: number
   replay?: boolean
+  archive?: boolean
   unconfigured?: boolean
   onOpenSettings?: () => void
 }
@@ -23,7 +24,7 @@ interface Props {
  * 注意：列表只负责发现与选择，不改变 WorkloadRef 的任何字段；
  * 传给后端的 cluster/namespace/kind/name 始终来自 API 原始响应。
  */
-export function WorkloadList({ selected, onSelect, refreshToken, replay = false, unconfigured = false, onOpenSettings }: Props) {
+export function WorkloadList({ selected, onSelect, refreshToken, replay = false, archive = false, unconfigured = false, onOpenSettings }: Props) {
   const [data, setData] = useState<ListWorkloadsResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
@@ -37,7 +38,7 @@ export function WorkloadList({ selected, onSelect, refreshToken, replay = false,
     if (unconfigured) return
     let cancelled = false
 
-    fetchWorkloads()
+    fetchWorkloads(undefined, archive)
       .then((response) => {
         if (!cancelled) {
           setData(response)
@@ -63,7 +64,7 @@ export function WorkloadList({ selected, onSelect, refreshToken, replay = false,
     return () => {
       cancelled = true
     }
-  }, [requestKey, unconfigured])
+  }, [requestKey, unconfigured, archive])
 
   const loading = loadedToken !== requestKey
 

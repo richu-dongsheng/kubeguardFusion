@@ -640,6 +640,7 @@ export interface AgentChatResponse {
 }
 
 export interface HealthResponse {
+  archive_available?: boolean;
   connection_management?: boolean;
   live_address?: string;
   connection?: { connection_id: string; config_version: string };

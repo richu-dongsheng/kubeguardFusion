@@ -27,11 +27,11 @@ import type {
 const API_BASE = '/api/v1'
 let connectionVersion: string | undefined
 
-export const fetchReplayCatalog = () => request<{ cases: ReplayCase[] }>('/replay/catalog')
-export const fetchReplayAgent = (requestId: string, runId: string) =>
-  request<ReplayAgentRecord>(`/replay/agent/${encodeURIComponent(requestId)}?analysis_run_id=${encodeURIComponent(runId)}`)
-export const fetchReplayResponse = (actionId: string) =>
-  request<ReplayResponseRecord>(`/replay/response/${encodeURIComponent(actionId)}`)
+export const fetchReplayCatalog = (archive = false) => request<{ cases: ReplayCase[] }>('/replay/catalog', undefined, archive)
+export const fetchReplayAgent = (requestId: string, runId: string, archive = false) =>
+  request<ReplayAgentRecord>(`/replay/agent/${encodeURIComponent(requestId)}?analysis_run_id=${encodeURIComponent(runId)}`, undefined, archive)
+export const fetchReplayResponse = (actionId: string, archive = false) =>
+  request<ReplayResponseRecord>(`/replay/response/${encodeURIComponent(actionId)}`, undefined, archive)
 
 /** ApiError 携带 HTTP 状态码与安全错误消息。 */
 export class ApiError extends Error {
@@ -47,15 +47,15 @@ export class ApiError extends Error {
 }
 
 /** 统一请求封装。 */
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, archive = false): Promise<T> {
   let response: Response
   try {
     const headers = new Headers(init?.headers)
-    if (connectionVersion) headers.set('X-KGF-Connection-Version', connectionVersion)
+    if (!archive && connectionVersion) headers.set('X-KGF-Connection-Version', connectionVersion)
     if (!headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json')
     }
-    response = await fetch(`${API_BASE}${path}`, { ...init, headers })
+    response = await fetch(`${archive ? '/archive' : ''}${API_BASE}${path}`, { ...init, headers })
   } catch {
     // 网络层失败：不暴露底层细节。
     throw new ApiError(0, '无法连接到后端服务')
@@ -183,15 +183,16 @@ export async function fetchHealth(): Promise<HealthResponse> {
 }
 
 /** 列出 Workload（仅 Deployment）。 */
-export function fetchWorkloads(namespace?: string): Promise<ListWorkloadsResponse> {
+export function fetchWorkloads(namespace?: string, archive = false): Promise<ListWorkloadsResponse> {
   const query = namespace ? `?namespace=${encodeURIComponent(namespace)}` : ''
-  return request<ListWorkloadsResponse>(`/workloads${query}`)
+  return request<ListWorkloadsResponse>(`/workloads${query}`, undefined, archive)
 }
 
 /** List persisted AnalysisRuns for one exact Kubernetes Workload UID. */
 export function fetchAnalysisRunHistory(
   ref: WorkloadRef,
   query: { runIDPrefix?: string; page: number; pageSize?: number },
+  archive = false,
 ): Promise<AnalysisRunHistoryResponse> {
   if (!ref.uid) throw new Error('workload UID is required to read AnalysisRun history')
   const params = new URLSearchParams({
@@ -203,7 +204,7 @@ export function fetchAnalysisRunHistory(
   const path = `/workloads/${encodeURIComponent(ref.cluster)}/${encodeURIComponent(
     ref.namespace,
   )}/${encodeURIComponent(ref.kind)}/${encodeURIComponent(ref.name)}/analysis-runs?${params.toString()}`
-  return request<AnalysisRunHistoryResponse>(path)
+  return request<AnalysisRunHistoryResponse>(path, undefined, archive)
 }
 
 /** 创建一个分析运行，立即返回 analysis_run_id。 */
@@ -220,23 +221,23 @@ export function createAnalysis(ref: WorkloadRef): Promise<CreateAnalysisResponse
 }
 
 /** 查询一次分析的当前状态。 */
-export function fetchAnalysis(runId: string): Promise<AnalysisRunResponse> {
-  return request<AnalysisRunResponse>(`/analyses/${encodeURIComponent(runId)}`)
+export function fetchAnalysis(runId: string, archive = false): Promise<AnalysisRunResponse> {
+  return request<AnalysisRunResponse>(`/analyses/${encodeURIComponent(runId)}`, undefined, archive)
 }
 
 /** 查询某个 Workload 最新的 Profile。 */
-export function fetchProfile(ref: WorkloadRef, analysisRunID?: string): Promise<ProfileSkeleton> {
+export function fetchProfile(ref: WorkloadRef, analysisRunID?: string, archive = false): Promise<ProfileSkeleton> {
   const path = `/workloads/${encodeURIComponent(ref.cluster)}/${encodeURIComponent(
     ref.namespace,
   )}/${encodeURIComponent(ref.kind)}/${encodeURIComponent(ref.name)}/profile`
   if (!analysisRunID) {
-    if (!ref.uid) return request<ProfileSkeleton>(path)
+    if (!ref.uid) return request<ProfileSkeleton>(path, undefined, archive)
     const params = new URLSearchParams({ workload_uid: ref.uid })
-    return request<ProfileSkeleton>(`${path}?${params.toString()}`)
+    return request<ProfileSkeleton>(`${path}?${params.toString()}`, undefined, archive)
   }
   if (!ref.uid) throw new Error('workload UID is required to read a historical Profile')
   const params = new URLSearchParams({ analysis_run_id: analysisRunID, workload_uid: ref.uid })
-  return request<ProfileSkeleton>(`${path}?${params.toString()}`)
+  return request<ProfileSkeleton>(`${path}?${params.toString()}`, undefined, archive)
 }
 
 /** 轮询一次分析直到进入终态。 */

@@ -21,7 +21,8 @@ func withStaticUI(api http.Handler, distDir string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestPath := path.Clean("/" + r.URL.Path)
 		if (r.Method != http.MethodGet && r.Method != http.MethodHead) || requestPath == "/api" ||
-			strings.HasPrefix(requestPath, "/api/") || requestPath == "/health" || strings.HasPrefix(requestPath, "/health/") {
+			strings.HasPrefix(requestPath, "/api/") || strings.HasPrefix(requestPath, "/archive/api/") ||
+			requestPath == "/health" || strings.HasPrefix(requestPath, "/health/") {
 			api.ServeHTTP(w, r)
 			return
 		}
