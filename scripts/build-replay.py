@@ -1,4 +1,4 @@
-"""Export a fixed competition cohort from disposable SQLite snapshots."""
+"""Export a reviewed archive cohort from disposable SQLite snapshots."""
 
 import argparse
 import contextlib

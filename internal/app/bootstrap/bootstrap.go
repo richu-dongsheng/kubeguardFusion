@@ -73,7 +73,7 @@ type Options struct {
 
 	// Strict makes any infrastructure failure fatal instead of degraded.
 	//
-	// The competition default is false so that a machine with no cluster and no
+	// The product default is false so that a machine with no cluster and no
 	// database still serves /health (05 §47). Tests and CI use true to make
 	// failures loud.
 	Strict bool

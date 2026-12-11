@@ -1,4 +1,4 @@
-"""Build the competition index from reviewed archive records."""
+"""Build the replay index from reviewed archive records."""
 
 import argparse
 from contextlib import closing
@@ -140,7 +140,7 @@ def main():
     with closing(open_archive(root / "history.db")) as history, closing(open_archive(root / "reproduction.db")) as reproduction:
         catalog = build(root, history, reproduction)
     EXPORT["write_reviewed"](root / "catalog.json", catalog)
-    print(f"Indexed {len(catalog['cases'])} competition cases.")
+    print(f"Indexed {len(catalog['cases'])} replay cases.")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@
 //   - client-go must not leak across the codebase (TASK-M1-001, 05 §9): the
 //     foundation exposes high-level read capabilities and its own snapshot types,
 //     never *kubernetes.Clientset or k8s.io/api structs;
-//   - the competition architecture is out-of-cluster: kubeconfig -> client-go ->
+//   - the deployment architecture is out-of-cluster: kubeconfig -> client-go ->
 //     Kubernetes API (04 §2);
 //   - M1-001 implements READ-ONLY capabilities only. There is deliberately no
 //     write method here, and no kubectl subprocess is used for primary reads.

@@ -39,7 +39,7 @@ const (
 
 	// DefaultEvidenceMaxBytes bounds a single raw artifact. Raw tool output can
 	// be large, but unbounded writes into the evidence store are a denial-of-
-	// service risk for a competition box.
+	// service risk for a constrained host.
 	DefaultEvidenceMaxBytes int64 = 64 << 20 // 64 MiB
 )
 
@@ -98,7 +98,7 @@ type StorageConfig struct {
 
 // ClusterConfig configures the Kubernetes access planes.
 //
-// The competition architecture is out-of-cluster: kubeconfig -> client-go ->
+// The deployment architecture is out-of-cluster: kubeconfig -> client-go ->
 // Kubernetes API. Read and write credentials are configured separately and
 // M1-001 only implements the read plane (05 §37).
 type ClusterConfig struct {

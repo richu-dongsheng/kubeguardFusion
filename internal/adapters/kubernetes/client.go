@@ -52,7 +52,7 @@ type Options struct {
 	// Timeout bounds a single API call.
 	Timeout time.Duration
 
-	// QPS / Burst bound client-side throttling. The competition platform is
+	// QPS / Burst bound client-side throttling. The service is
 	// single-node and mostly reads on demand, so modest values avoid hammering
 	// the lab API server.
 	QPS   float32
@@ -145,7 +145,7 @@ func NewReaderWithClientset(clientset kubernetes.Interface, clusterName string, 
 // buildConfig assembles the client-go REST configuration.
 func buildConfig(opts Options) (*rest.Config, error) {
 	// Prefer the explicitly configured kubeconfig. rest.InClusterConfig is only
-	// attempted when no kubeconfig path is given, because the competition
+	// attempted when no kubeconfig path is given, because the
 	// architecture is out-of-cluster (04 §2).
 	if strings.TrimSpace(opts.KubeconfigPath) != "" {
 		rules := clientcmd.NewDefaultClientConfigLoadingRules()

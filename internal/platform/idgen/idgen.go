@@ -2,7 +2,7 @@
 //
 // Design constraints from TASK-M1-001 Part B:
 //
-//   - globally unique enough for a single-node competition platform;
+//   - globally unique enough for a single-node platform;
 //   - easy to serialize and debug;
 //   - no distributed ID service;
 //   - one well-established lightweight approach, centralized here.

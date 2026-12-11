@@ -15,7 +15,7 @@ import (
 const DefaultVulnerabilityFreshnessMaxAge = 24 * time.Hour
 
 // SupportedTrivyDatabaseVersion is the vulnerability DB schema consumed by
-// the pinned competition Trivy release line. Update this only with a reviewed
+// the pinned Trivy release line. Update this only with a reviewed
 // Trivy compatibility change.
 const SupportedTrivyDatabaseVersion = "2"
 

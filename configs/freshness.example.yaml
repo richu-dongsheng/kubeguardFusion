@@ -1,4 +1,4 @@
-# Competition defaults. Final schema will follow architecture contracts.
+# Conservative defaults. Schema changes follow the architecture contracts.
 
 workload:
   current_window_seconds: 120

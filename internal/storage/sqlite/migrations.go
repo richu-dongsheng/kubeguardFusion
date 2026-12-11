@@ -22,7 +22,7 @@ type migration struct {
 //   - never edit an applied migration; append a new one;
 //   - a migration must be safe to run on an empty database;
 //   - table and column names mirror the canonical JSON field names so that the
-//     database stays readable during a competition demo.
+	//     database stays readable during a local demo.
 var migrations = []migration{
 	{
 		Version: 1,

@@ -422,7 +422,7 @@ func (r *AnalysisRunRepo) query(ctx context.Context, stmt string, args ...any) (
 		return nil, fmt.Errorf("sqlite: iterate analysis runs: %w", err)
 	}
 
-	// Attach bases. The list is small for the competition workload count, so a
+	// Attach bases. The list is small for a single-node workload count, so a
 	// per-row lookup is clearer than a join-and-group.
 	for i := range out {
 		basis, err := r.loadBasis(ctx, out[i].AnalysisRunID)

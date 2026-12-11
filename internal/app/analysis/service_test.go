@@ -1544,7 +1544,7 @@ func TestSanitizedFailureNeverLeaksSecrets(t *testing.T) {
 	reader := &fakeReader{
 		generation: 3,
 		resVersion: "918273",
-		listErr:    errors.New("cannot read /home/competition-user/.kube/secret-kubeconfig.yaml: bearer token invalid"),
+		listErr:    errors.New("cannot read /home/kgf-test-user/.kube/secret-kubeconfig.yaml: bearer token invalid"),
 	}
 
 	discovery, err := workload.NewDiscoveryService(reader)
@@ -1599,7 +1599,7 @@ func TestSanitizedFailureNeverLeaksSecrets(t *testing.T) {
 		t.Skipf("collector unexpectedly succeeded (status=%s)", status)
 	}
 
-	for _, needle := range []string{"kubeconfig", "competition-user", "bearer", "token", "/home/"} {
+	for _, needle := range []string{"kubeconfig", "kgf-test-user", "bearer", "token", "/home/"} {
 		if containsFold(run.Error, needle) {
 			t.Errorf("failure reason leaked %q: %q", needle, run.Error)
 		}

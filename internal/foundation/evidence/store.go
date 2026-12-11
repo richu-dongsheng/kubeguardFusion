@@ -341,7 +341,7 @@ func NormalizeKey(key string) (string, error) {
 // and renames it into place.
 //
 // Rename on the same filesystem is atomic on both Windows and Linux, which is
-// strong enough for the competition platform: a reader either sees the previous
+// strong enough for the single-node platform: a reader either sees the previous
 // state (nothing) or the complete artifact, never a partial write.
 func writeFileAtomic(destination string, data []byte) error {
 	dir := filepath.Dir(destination)

@@ -381,7 +381,7 @@ func TestAnalysisAvailabilityFollowsReadPlaneHealth(t *testing.T) {
 func TestSourceHealthNeverStoresRawReaderError(t *testing.T) {
 	// 模拟一个"错误信息里带上了敏感片段"的底层错误。
 	leaky := errors.New("auth failed for Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9; " +
-		"kubeconfig=/home/competition-user/.kube/config; " +
+		"kubeconfig=/home/kgf-test-user/.kube/config; " +
 		"-----BEGIN PRIVATE KEY-----")
 
 	app := newAppWithReader(t, &fakeClusterReader{name: "demo-cluster", err: leaky})
@@ -397,7 +397,7 @@ func TestSourceHealthNeverStoresRawReaderError(t *testing.T) {
 
 	for _, needle := range []string{
 		"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9",
-		"competition-user",
+		"kgf-test-user",
 		"PRIVATE KEY",
 		"/home/",
 		"kubeconfig=",

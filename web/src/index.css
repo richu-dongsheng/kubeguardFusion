@@ -580,7 +580,7 @@ button.secondary[aria-pressed='true'] {
   overflow-wrap: anywhere;
 }
 
-/* Competition build console shell: persistent navigation, workload rail and a
+/* Product console shell: persistent navigation, workload rail and a
    single active detail workspace keep stage data from becoming one long page. */
 .app.product-console {
   width: min(100%, 1560px);
@@ -1281,7 +1281,7 @@ button.secondary[aria-pressed='true'] {
   margin-top: 7px;
 }
 
-/* Blue-violet competition console theme. Risk/status colors stay distinct. */
+/* Blue-violet product console theme. Risk/status colors stay distinct. */
 .app-header,
 .primary-navigation,
 .profile-console,

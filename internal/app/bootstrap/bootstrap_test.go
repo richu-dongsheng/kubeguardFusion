@@ -277,7 +277,7 @@ func TestStrictModeFailsOnUnusableStoragePath(t *testing.T) {
 	}
 }
 
-// TestDegradedModeSurvivesUnusableStoragePath verifies the competition default:
+// TestDegradedModeSurvivesUnusableStoragePath verifies the default:
 // a database problem disables persistence but does not stop the server.
 func TestDegradedModeSurvivesUnusableStoragePath(t *testing.T) {
 	cfg := testConfig(t)

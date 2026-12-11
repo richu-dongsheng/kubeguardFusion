@@ -221,7 +221,7 @@ func TestLoadCommittedExampleFile(t *testing.T) {
 	}
 }
 
-func TestLoadCompetitionStandaloneLiveTemplate(t *testing.T) {
+func TestLoadStandaloneLiveTemplate(t *testing.T) {
 	templatePath := filepath.Join("..", "..", "configs", "app.demo.yaml")
 	contents, err := os.ReadFile(templatePath)
 	if err != nil {
@@ -805,7 +805,7 @@ func TestValidateRejectsImpossibleValues(t *testing.T) {
 // path is treated as sensitive, so validation errors must describe the field and
 // never echo the value (agent.md §14, TASK-M1-001 security requirements).
 func TestClusterValidationNeverLeaksKubeconfigPath(t *testing.T) {
-	const secretPath = "/home/competition-user/secret-kubeconfig-prod.yaml"
+	const secretPath = "/home/kgf-test-user/secret-kubeconfig-prod.yaml"
 
 	cfg := config.Default()
 	cfg.Cluster.ReadKubeconfigPath = secretPath
@@ -819,7 +819,7 @@ func TestClusterValidationNeverLeaksKubeconfigPath(t *testing.T) {
 	if strings.Contains(err.Error(), secretPath) {
 		t.Errorf("validation error leaked the kubeconfig path: %v", err)
 	}
-	if strings.Contains(err.Error(), "competition-user") {
+	if strings.Contains(err.Error(), "kgf-test-user") {
 		t.Errorf("validation error leaked a path fragment: %v", err)
 	}
 	if !strings.Contains(err.Error(), "read_kubeconfig_path") {

@@ -53,7 +53,7 @@ func TestReaderConstructionRejectsNilClientset(t *testing.T) {
 // TestOpenWithoutUsableKubeconfigFailsClearly verifies construction fails with a
 // clear error and never echoes credential-bearing paths (agent.md §14).
 func TestOpenWithoutUsableKubeconfigFailsClearly(t *testing.T) {
-	const secretPath = "/home/competition-user/secret-kubeconfig.yaml"
+	const secretPath = "/home/kgf-test-user/secret-kubeconfig.yaml"
 
 	_, err := k8sadapter.Open(k8sadapter.Options{
 		Cluster:        "demo-cluster",
@@ -63,7 +63,7 @@ func TestOpenWithoutUsableKubeconfigFailsClearly(t *testing.T) {
 	if err == nil {
 		t.Fatal("Open succeeded with a non-existent kubeconfig")
 	}
-	if strings.Contains(err.Error(), secretPath) || strings.Contains(err.Error(), "competition-user") {
+	if strings.Contains(err.Error(), secretPath) || strings.Contains(err.Error(), "kgf-test-user") {
 		t.Errorf("Open error leaked the kubeconfig path: %v", err)
 	}
 	if !strings.Contains(err.Error(), "kubeconfig") {

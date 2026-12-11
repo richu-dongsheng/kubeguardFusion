@@ -2,7 +2,7 @@ package domain
 
 import "time"
 
-// ActionType is the initial frozen action set (01 §10.3). The competition
+// ActionType is the initial frozen action set (01 §10.3). The product
 // version deliberately keeps this list small.
 type ActionType string
 

@@ -42,7 +42,7 @@ type Options struct {
 	// if missing.
 	Path string
 	// MaxOpenConns bounds the pool. SQLite serialises writers, and the
-	// competition platform runs a tiny in-process worker pool, so a small number
+	// service runs a tiny in-process worker pool, so a small number
 	// is both sufficient and safer than an unbounded pool.
 	MaxOpenConns int
 	// BusyTimeout is how long a writer waits for a locked database before
